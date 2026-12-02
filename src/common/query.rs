@@ -3688,7 +3688,7 @@ pub async fn do_search_point_groups(
     let mut result = toc
         .group(
             collection_name,
-            GroupRequest::from(request),
+            GroupRequest::try_from(request)?,
             read_consistency,
             shard_selection,
             auth.clone(),

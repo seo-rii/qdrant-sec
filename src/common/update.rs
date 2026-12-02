@@ -9374,6 +9374,26 @@ esac
         });
     }
 
+    #[test]
+    fn ckks_grouped_search_requires_sidecar_before_native_conversion() {
+        use collection::grouping::group_by::GroupRequest;
+
+        let mut request: SearchGroupsRequestInternal = serde_json::from_value(json!({
+            "vector": [1.0, 0.0],
+            "group_by": "category",
+            "group_size": 1,
+            "limit": 2
+        }))
+        .unwrap();
+        let native = GroupRequest::try_from(request.clone()).unwrap();
+        assert_eq!(native.limit, 2);
+        assert_eq!(native.group_size, 1);
+
+        request.vector = fake_rest_named_ckks_client_query(b"test-query", 2);
+        let err = GroupRequest::try_from(request).unwrap_err();
+        assert!(err.to_string().contains("requires CKKS sidecar scoring"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn ckks_vector_search_groups_uses_sidecar_scores() {

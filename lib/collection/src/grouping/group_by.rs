@@ -23,7 +23,8 @@ use crate::lookup::WithLookup;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::types::{
-    CollectionResult, PointGroup, RecommendGroupsRequestInternal, RecommendRequestInternal,
+    CollectionError, CollectionResult, PointGroup, RecommendGroupsRequestInternal,
+    RecommendRequestInternal,
 };
 use crate::operations::universal_query::collection_query::{
     CollectionQueryGroupsRequest, CollectionQueryRequest,
@@ -182,8 +183,10 @@ impl QueryGroupRequest {
     }
 }
 
-impl From<SearchGroupsRequestInternal> for GroupRequest {
-    fn from(request: SearchGroupsRequestInternal) -> Self {
+impl TryFrom<SearchGroupsRequestInternal> for GroupRequest {
+    type Error = CollectionError;
+
+    fn try_from(request: SearchGroupsRequestInternal) -> CollectionResult<Self> {
         let SearchGroupsRequestInternal {
             vector,
             filter,
@@ -200,6 +203,12 @@ impl From<SearchGroupsRequestInternal> for GroupRequest {
                 },
         } = request;
 
+        if matches!(vector, api::rest::NamedVectorStruct::CkksEncryptedQuery(_)) {
+            return Err(CollectionError::bad_input(
+                "client CKKS query requires CKKS sidecar scoring for the selected vector",
+            ));
+        }
+
         let search = SearchRequestInternal {
             vector,
             filter,
@@ -211,13 +220,13 @@ impl From<SearchGroupsRequestInternal> for GroupRequest {
             score_threshold,
         };
 
-        GroupRequest {
+        Ok(GroupRequest {
             source: SourceRequest::Search(search),
             group_by,
             group_size: group_size as usize,
             limit: limit as usize,
             with_lookup: with_lookup_interface.map(Into::into),
-        }
+        })
     }
 }
 
