@@ -4399,6 +4399,22 @@ that it matches the requested allowlisted profile. Responses may also include
 reported security below 128 bits and rejects non-finite or negative noise budget
 metadata.
 
+To compute `context_digest` offline, pass the serialized binary OpenFHE context
+and public key files corresponding to the decoded `crypto_context_b64` and
+`public_key_b64` settings. The command prints one unpadded base64url digest.
+The default batch size for `ckks-128-n16384-d4-scale50` is 8192.
+
+```sh
+cargo run -q -p qdrant-sec --example ckks_context_digest -- context.bin public-key.bin
+```
+
+If the runtime sets a smaller `batch_size`, pass that value to compute the
+matching digest. For a runtime configured with 32 slots, run
+
+```sh
+cargo run -q -p qdrant-sec --example ckks_context_digest -- context.bin public-key.bin --batch-size 32
+```
+
 Nearest-neighbor search over an encrypted vector name is implemented for
 client-encrypted CKKS query envelopes and root direct point-id nearest `query`
 or `query/groups` requests when runtime `crypto` settings are available on the
