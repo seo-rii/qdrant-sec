@@ -61,6 +61,43 @@ impl std::fmt::Debug for CkksCiphertextSegmentSearchSnapshot {
     }
 }
 
+impl CkksCiphertextSegmentSearchSnapshot {
+    fn prepare_for_search(&mut self) {
+        if !self.complete {
+            return;
+        }
+
+        // The residual HNSW graph and its cache key both depend on record order.
+        self.residual_records
+            .sort_unstable_by_key(|record| record.id);
+        if self
+            .residual_records
+            .windows(2)
+            .any(|pair| pair[0].id == pair[1].id)
+        {
+            self.complete = false;
+            return;
+        }
+
+        // A point can temporarily exist in several segments. Let the ordinary
+        // collection read resolve its current version before scoring it.
+        let mut indexed_ids = std::collections::HashSet::new();
+        for segment in &self.indexed_segments {
+            for record in &segment.records {
+                if !indexed_ids.insert(record.id)
+                    || self
+                        .residual_records
+                        .binary_search_by_key(&record.id, |record| record.id)
+                        .is_ok()
+                {
+                    self.complete = false;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 impl Collection {
     pub async fn ckks_ciphertext_segment_search_snapshot(
         &self,
@@ -88,6 +125,7 @@ impl Collection {
             snapshot.complete &= shard_snapshot.complete;
         }
 
+        snapshot.prepare_for_search();
         Ok(snapshot)
     }
 }
@@ -111,6 +149,57 @@ mod tests {
                 ciphertext: "COLLECTION-CKKS-CIPHERTEXT-SENTINEL".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn ckks_search_snapshot_orders_residual_records_and_detects_overlapping_points() {
+        let record = |id: u64| CkksCiphertextSegmentSearchRecord {
+            id: id.into(),
+            point_id: id.to_string(),
+            shard_key: None,
+            indexed_record: CkksCiphertextIndexedRecord::new(0, vec![]),
+            encrypted: encrypted_vector(),
+        };
+        let mut snapshot = CkksCiphertextSegmentSearchSnapshot {
+            residual_records: vec![record(3), record(1), record(2)],
+            complete: true,
+            ..Default::default()
+        };
+        snapshot.prepare_for_search();
+        assert!(snapshot.complete);
+        assert_eq!(
+            snapshot
+                .residual_records
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [1.into(), 2.into(), 3.into()]
+        );
+
+        let mut duplicated = snapshot.clone();
+        duplicated.residual_records.push(record(1));
+        duplicated.prepare_for_search();
+        assert!(!duplicated.complete);
+
+        snapshot
+            .indexed_segments
+            .push(CkksCiphertextSegmentIndexSnapshot {
+                records: vec![record(4)],
+                graph: CkksCiphertextHnswGraph::from_validated_links(vec![vec![]]).unwrap(),
+            });
+        snapshot.prepare_for_search();
+        assert!(snapshot.complete);
+
+        let mut duplicate_index = snapshot.clone();
+        duplicate_index
+            .indexed_segments
+            .push(snapshot.indexed_segments[0].clone());
+        duplicate_index.prepare_for_search();
+        assert!(!duplicate_index.complete);
+
+        snapshot.residual_records.push(record(4));
+        snapshot.prepare_for_search();
+        assert!(!snapshot.complete);
     }
 
     #[test]
