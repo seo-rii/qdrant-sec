@@ -564,10 +564,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_convert_vector_input_with_client_ckks_query() {
-        let inferred = create_test_inferred_batch();
-        let vector = grpc::VectorInput {
+    fn test_ckks_vector(nonce: u8) -> grpc::VectorInput {
+        grpc::VectorInput {
             variant: Some(Variant::CkksEncryptedQuery(
                 grpc::CkksEncryptedQueryVector {
                     version: 1,
@@ -578,7 +576,7 @@ mod tests {
                     key_id: "tenant-a:vector".to_string(),
                     rk_id: "tenant-a/vector-v1".to_string(),
                     rk_epoch: 1,
-                    query_nonce: BASE64URL_NOPAD.encode(&[7_u8; 12]),
+                    query_nonce: BASE64URL_NOPAD.encode(&[nonce; 12]),
                     context_digest: BASE64URL_NOPAD.encode(&[3_u8; 32]),
                     slots: 2,
                     ciphertext_sha256: "MFUx3MUOvKMc8dWzHp_HbtUfZrO23VoDDGU5rmUy-Xk".to_string(),
@@ -588,8 +586,13 @@ mod tests {
                     signature_b64: BASE64URL_NOPAD.encode(&[4_u8; 64]),
                 },
             )),
-        };
+        }
+    }
 
+    #[test]
+    fn test_convert_vector_input_with_client_ckks_query() {
+        let inferred = create_test_inferred_batch();
+        let vector = test_ckks_vector(7);
         let result = convert_vector_input_with_inferred(vector, &inferred).unwrap();
         match result {
             VectorInputInternal::CkksEncryptedQuery(query) => {
@@ -600,6 +603,46 @@ mod tests {
                 assert_eq!(query.ciphertext, BASE64URL_NOPAD.encode(b"ciphertext"));
             }
             _ => panic!("Expected client CKKS encrypted query"),
+        }
+    }
+
+    #[test]
+    fn ckks_discovery_examples_keep_their_roles_in_grpc_queries() {
+        use grpc::query::Variant as QueryVariant;
+
+        let inferred = create_test_inferred_batch();
+        let vector =
+            |nonce| convert_vector_input_with_inferred(test_ckks_vector(nonce), &inferred).unwrap();
+        let context = grpc::ContextInput {
+            pairs: vec![grpc::ContextInputPair {
+                positive: Some(test_ckks_vector(2)),
+                negative: Some(test_ckks_vector(3)),
+            }],
+        };
+        let pairs = vec![ContextPair {
+            positive: vector(2),
+            negative: vector(3),
+        }];
+        for (variant, expected) in [
+            (
+                QueryVariant::Discover(grpc::DiscoverInput {
+                    target: Some(test_ckks_vector(1)),
+                    context: Some(context.clone()),
+                }),
+                VectorQuery::Discover(DiscoverQuery::new(vector(1), pairs.clone())),
+            ),
+            (
+                QueryVariant::Context(context),
+                VectorQuery::Context(ContextQuery::new(pairs)),
+            ),
+        ] {
+            let query = grpc::Query {
+                variant: Some(variant),
+            };
+            assert_eq!(
+                convert_query_with_inferred(query, &inferred).unwrap(),
+                Query::Vector(expected)
+            );
         }
     }
 
