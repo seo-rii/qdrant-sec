@@ -8881,6 +8881,29 @@ async fn encrypted_vector_segment_snapshot_reports_unindexed_sidecars_as_residua
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn encrypted_vector_segment_snapshot_falls_back_for_unreadable_replica() {
+    let dir = canonical_collection_tempdir();
+    let collection = encrypted_collection_fixture(dir.path(), 1, vector_encryption_config()).await;
+    let shard_holder = collection.shards_holder();
+    let holder = shard_holder.read().await;
+    let replica = holder.get_shard(0).unwrap();
+    for (state, complete) in [
+        (ReplicaState::Partial, false),
+        (ReplicaState::ActiveRead, true),
+    ] {
+        replica
+            .set_replica_state(replica.this_peer_id(), state)
+            .await
+            .unwrap();
+        let snapshot = replica
+            .ckks_ciphertext_segment_search_snapshot(DEFAULT_VECTOR_NAME, None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.complete, complete);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn encrypted_vector_segment_snapshot_recovers_unindexed_sidecars_after_reload() {
     let collection_dir = Builder::new().prefix("collection").tempdir().unwrap();
     let collection_path = collection_dir.path().to_path_buf();

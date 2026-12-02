@@ -1,5 +1,3 @@
-use std::ops::Deref as _;
-
 use segment::types::ShardKey;
 
 use super::ShardReplicaSet;
@@ -14,17 +12,11 @@ impl ShardReplicaSet {
         shard_key: Option<ShardKey>,
     ) -> CollectionResult<CkksCiphertextSegmentSearchSnapshot> {
         let local = self.local.read().await;
-        let Some(local) = local.deref() else {
-            return Ok(CkksCiphertextSegmentSearchSnapshot {
-                complete: false,
-                ..Default::default()
-            });
-        };
-        let Shard::Local(local_shard) = local else {
-            return Ok(CkksCiphertextSegmentSearchSnapshot {
-                complete: false,
-                ..Default::default()
-            });
+        if !self.peer_is_readable(self.this_peer_id()) {
+            return Ok(Default::default());
+        }
+        let Some(Shard::Local(local_shard)) = local.as_ref() else {
+            return Ok(Default::default());
         };
 
         local_shard.ckks_ciphertext_segment_search_snapshot(vector_name, shard_key)
