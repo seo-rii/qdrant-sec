@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use cancel::CancellationToken;
@@ -53,12 +53,11 @@ pub fn read_local_audit_logs(
         });
     }
 
-    let dir = &config.dir;
-    if query.limit == 0 || !dir.exists() {
+    if query.limit == 0 {
         return Ok(Vec::new());
     }
 
-    let mut log_files = list_audit_files(dir)?;
+    let mut log_files = list_audit_files(&config.dir)?;
 
     // Sort newest-first: `audit.log` (current, no date) comes first,
     // then dated files in reverse chronological order.
@@ -92,8 +91,12 @@ pub fn read_local_audit_logs(
             }
         }
 
-        let file =
-            fs_err::File::open(path).map_err(|e| StorageError::service_error(e.to_string()))?;
+        let file = match fs_err::File::open(path) {
+            Ok(file) => file,
+            // Rotation may remove an old file after the directory listing.
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(StorageError::service_error(err.to_string())),
+        };
         for (line_index, line) in BufReader::new(file).lines().enumerate() {
             if cancel.is_cancelled() {
                 break;
@@ -130,23 +133,40 @@ pub fn read_local_audit_logs(
 /// - Hourly: `audit.2024-01-15-14.log`
 /// - Also the current active file may be named `audit.log` (symlink or current)
 fn list_audit_files(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let dir = match fs_err::canonicalize(dir) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(StorageError::service_error(err.to_string())),
+    };
     let entries = fs_err::read_dir(dir).map_err(|e| StorageError::service_error(e.to_string()))?;
-
-    let mut files = Vec::new();
+    let mut files = HashSet::new();
     for entry in entries {
         let entry = entry.map_err(|e| StorageError::service_error(e.to_string()))?;
         let path = entry.path();
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.starts_with("audit") && name.ends_with(".log"))
+        if path.file_name().is_none_or(|name| name != "audit.log")
+            && (path.extension().is_none_or(|ext| ext != "log") || parse_file_date(&path).is_none())
         {
-            files.push(path);
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| StorageError::service_error(e.to_string()))?;
+        if file_type.is_file() {
+            files.insert(path);
+        } else if file_type.is_symlink() {
+            // audit.log can point at the same rotation file listed above.
+            match fs_err::canonicalize(&path) {
+                Ok(target) if target.is_file() => {
+                    files.insert(target);
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::service_error(err.to_string())),
+            }
         }
     }
 
-    Ok(files)
+    Ok(files.into_iter().collect())
 }
 
 /// Parsed audit log file timestamp with its rotation granularity.
@@ -361,6 +381,25 @@ mod tests {
             None,
         );
         assert!(!matches_query(&event, &query_before));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_log_reader_counts_the_active_rotation_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = serde_json::to_string(&make_event()).unwrap();
+        let rotated = "audit.2024-06-15.log";
+        std::fs::write(dir.path().join(rotated), &line).unwrap();
+        std::os::unix::fs::symlink(rotated, dir.path().join("audit.log")).unwrap();
+        std::fs::write(dir.path().join("audit-backup.log"), &line).unwrap();
+        let config = AuditConfig {
+            dir: dir.path().into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let query = AuditLogQuery::new(None, None, HashMap::new(), None);
+        let events = read_local_audit_logs(&config, &query, &CancellationToken::new()).unwrap();
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
