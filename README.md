@@ -1,3 +1,13 @@
+# qdrant-sec
+
+The `sec` branch extends Qdrant with encrypted payload fields and vector search over OpenFHE CKKS ciphertexts. A collection's encryption rules select the fields and named vectors to protect. The OpenFHE search provider uses a trusted bridge for scoring and returns plaintext scores.
+
+- Choose a provider and check which operations it supports in the [encryption guide](docs/ckks.md#feature-support-matrix).
+- Configure runtime keys and providers in the [server configuration](config/config.yaml). The [bridge protocol](docs/ckks.md#openfhe-bridge-protocol) describes the executable required for OpenFHE search.
+- Run the crypto crate's tests with `cargo test --locked -p qdrant-sec`. Build this branch's server with `cargo build --locked --release --bin qdrant`.
+
+The upstream Qdrant overview and quick start follow below.
+
 <p align="center">
   <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://github.com/qdrant/qdrant/raw/master/docs/logo-dark.svg">
