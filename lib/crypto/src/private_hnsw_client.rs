@@ -5191,39 +5191,37 @@ pub fn private_hnsw_f32_distance(
     if query.len() != vector.len() {
         return Err(PrivateHnswClientError::VectorDimensionMismatch);
     }
+    // Products and sums of finite f32 components can exceed f32 even when the final
+    // distance is representable (for example, cosine or cancelling dot products).
+    let pairs = query
+        .iter()
+        .zip(vector)
+        .map(|(&lhs, &rhs)| (f64::from(lhs), f64::from(rhs)));
     let value = match distance {
-        DistanceKind::Euclid => query
-            .iter()
-            .zip(vector)
+        DistanceKind::Euclid => pairs
             .map(|(lhs, rhs)| {
                 let delta = lhs - rhs;
                 delta * delta
             })
-            .sum(),
-        DistanceKind::Manhattan => query
-            .iter()
-            .zip(vector)
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .sum(),
-        DistanceKind::Dot => -query
-            .iter()
-            .zip(vector)
-            .map(|(lhs, rhs)| lhs * rhs)
-            .sum::<f32>(),
+            .sum::<f64>(),
+        DistanceKind::Manhattan => pairs.map(|(lhs, rhs)| (lhs - rhs).abs()).sum(),
+        DistanceKind::Dot => -pairs.map(|(lhs, rhs)| lhs * rhs).sum::<f64>(),
         DistanceKind::Cosine => {
-            let dot = query
-                .iter()
-                .zip(vector)
-                .map(|(lhs, rhs)| lhs * rhs)
-                .sum::<f32>();
-            let query_norm = query.iter().map(|value| value * value).sum::<f32>().sqrt();
-            let vector_norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-            if query_norm == 0.0 || vector_norm == 0.0 {
+            let mut dot = 0.0;
+            let mut query_squared = 0.0;
+            let mut vector_squared = 0.0;
+            for (lhs, rhs) in pairs {
+                dot += lhs * rhs;
+                query_squared += lhs * lhs;
+                vector_squared += rhs * rhs;
+            }
+            if query_squared == 0.0 || vector_squared == 0.0 {
                 return Err(PrivateHnswClientError::NonFiniteDistance);
             }
-            1.0 - dot / (query_norm * vector_norm)
+            let cosine = dot / (query_squared * vector_squared).sqrt();
+            1.0 - cosine.clamp(-1.0, 1.0)
         }
-    };
+    } as f32;
     if value.is_finite() {
         Ok(value)
     } else {
@@ -5235,7 +5233,7 @@ fn directional_neighbor_score(
     current_vector: &[f32],
     neighbor_vector: &[f32],
     query: &[f32],
-) -> Result<f32, PrivateHnswClientError> {
+) -> Result<f64, PrivateHnswClientError> {
     if current_vector.len() != neighbor_vector.len() || current_vector.len() != query.len() {
         return Err(PrivateHnswClientError::VectorDimensionMismatch);
     }
@@ -5243,8 +5241,11 @@ fn directional_neighbor_score(
         .iter()
         .zip(neighbor_vector)
         .zip(query)
-        .map(|((current, neighbor), query)| (neighbor - current) * (query - current))
-        .sum::<f32>();
+        .map(|((&current, &neighbor), &query)| {
+            let current = f64::from(current);
+            (f64::from(neighbor) - current) * (f64::from(query) - current)
+        })
+        .sum::<f64>();
     if score.is_finite() {
         Ok(score)
     } else {
@@ -6236,6 +6237,45 @@ mod tests {
                 "fixed_path_count"
             ))
         );
+    }
+
+    #[test]
+    fn f32_distance_handles_finite_extremes() {
+        for scale in [f32::MAX, f32::from_bits(1)] {
+            assert_eq!(
+                private_hnsw_f32_distance(&[scale], &[scale], DistanceKind::Cosine),
+                Ok(0.0)
+            );
+            assert_eq!(
+                private_hnsw_f32_distance(&[scale], &[-scale], DistanceKind::Cosine),
+                Ok(2.0)
+            );
+        }
+        assert_eq!(
+            private_hnsw_f32_distance(&[f32::MAX; 2], &[f32::MAX, -f32::MAX], DistanceKind::Dot),
+            Ok(0.0)
+        );
+        let small = 2.0f32.powi(-75);
+        assert_eq!(
+            private_hnsw_f32_distance(&[small; 2], &[0.0; 2], DistanceKind::Euclid),
+            Ok(f32::from_bits(1))
+        );
+        assert_eq!(
+            private_hnsw_f32_distance(&[f32::MAX], &[f32::MAX], DistanceKind::Dot),
+            Err(PrivateHnswClientError::NonFiniteDistance)
+        );
+        assert_eq!(
+            private_hnsw_f32_distance(&[0.0], &[1.0], DistanceKind::Cosine),
+            Err(PrivateHnswClientError::NonFiniteDistance)
+        );
+    }
+
+    #[test]
+    fn directional_neighbor_score_keeps_extreme_finite_directions() {
+        for scale in [f32::MAX, f32::from_bits(1)] {
+            assert!(directional_neighbor_score(&[0.0], &[scale], &[scale]).unwrap() > 0.0);
+            assert!(directional_neighbor_score(&[0.0], &[-scale], &[scale]).unwrap() < 0.0);
+        }
     }
 
     #[test]
