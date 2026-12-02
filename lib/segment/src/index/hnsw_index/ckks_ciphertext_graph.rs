@@ -337,25 +337,13 @@ impl CkksCiphertextHnswGraph {
         }
 
         let mut visited = vec![false; links.len()];
+        visited[0] = true;
         let mut frontier = vec![0usize];
         let mut scored = Vec::<CkksCiphertextHnswHit>::new();
         let score_budget = ef.max(top).max(1).min(links.len());
         let mut scored_candidates = 0usize;
 
-        while !frontier.is_empty() && scored_candidates < score_budget {
-            frontier.sort_unstable();
-            frontier.dedup();
-            frontier.retain(|candidate| {
-                let fresh = !visited[*candidate];
-                visited[*candidate] = true;
-                fresh
-            });
-            if frontier.is_empty() {
-                break;
-            }
-            let remaining_budget = score_budget.saturating_sub(scored_candidates);
-            frontier.truncate(remaining_budget);
-
+        while !frontier.is_empty() {
             let scores = score_candidates(&frontier).map_err(CkksCiphertextScoreError::Scoring)?;
             if scores.len() != frontier.len() {
                 return Err(CkksCiphertextScoreError::ScoreCountMismatch {
@@ -364,25 +352,27 @@ impl CkksCiphertextHnswGraph {
                 });
             }
             let mut batch = frontier
-                .into_iter()
+                .drain(..)
                 .zip(scores)
                 .map(|(point_index, score)| CkksCiphertextHnswHit { point_index, score })
                 .collect::<Vec<_>>();
-            scored_candidates = scored_candidates.saturating_add(batch.len());
+            scored_candidates += batch.len();
             sort_hits(score_order, &mut batch);
 
-            frontier = Vec::new();
+            let remaining_budget = score_budget - scored_candidates;
             for hit in batch {
                 if score_passes_threshold(score_order, hit.score, score_threshold) {
                     scored.push(hit);
                 }
-                for neighbor in &links[hit.point_index] {
-                    if !visited[*neighbor] {
-                        frontier.push(*neighbor);
+                // Fill the next batch from the best-scoring parents first.
+                for &neighbor in &links[hit.point_index] {
+                    if frontier.len() == remaining_budget {
+                        break;
                     }
-                }
-                if scored.len() >= top && scored_candidates >= score_budget {
-                    break;
+                    if !visited[neighbor] {
+                        visited[neighbor] = true;
+                        frontier.push(neighbor);
+                    }
                 }
             }
         }
@@ -1593,6 +1583,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 3],
         );
+    }
+
+    #[test]
+    fn search_ranks_every_scored_hit_in_the_final_batch() {
+        let graph =
+            CkksCiphertextHnswGraph::from_validated_links(vec![vec![1, 2], vec![0], vec![0]])
+                .unwrap();
+        for (order, scores) in [
+            (Order::LargeBetter, [0.0, 2.0, 1.0]),
+            (Order::SmallBetter, [2.0, 0.0, 1.0]),
+        ] {
+            let results = graph
+                .search(3, 2, order, None, |indices| {
+                    Ok::<_, std::convert::Infallible>(indices.iter().map(|&i| scores[i]).collect())
+                })
+                .unwrap();
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|hit| hit.point_index)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+        }
+    }
+
+    #[test]
+    fn search_spends_remaining_budget_on_neighbors_of_the_best_parent() {
+        let graph = CkksCiphertextHnswGraph::from_validated_links(vec![
+            vec![1, 2],
+            vec![0, 3],
+            vec![0, 4],
+            vec![1],
+            vec![2],
+        ])
+        .unwrap();
+        let scores = [0.0, 1.0, 5.0, 2.0, 10.0];
+        let mut scored = Vec::new();
+        let hits = graph
+            .search(4, 1, Order::LargeBetter, Some(6.0), |indices| {
+                scored.extend_from_slice(indices);
+                Ok::<_, std::convert::Infallible>(indices.iter().map(|&i| scores[i]).collect())
+            })
+            .unwrap();
+        assert_eq!(scored, [0, 1, 2, 4]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].point_index, 4);
     }
 
     #[test]
