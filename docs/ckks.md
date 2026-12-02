@@ -4628,7 +4628,9 @@ vector rule supplies the public context and allowed signers.
 | `context` | Either side of each context pair | Dot and cosine |
 
 These queries can combine signed examples with stored point IDs, and with dense
-vectors when the runtime permits plaintext queries. Each scoring source counts
+vectors when the runtime permits plaintext queries. A stored example ID can
+also appear in the CKKS results. To omit point 42 from a recommendation, include
+`"filter": {"must_not": [{"has_id": [42]}]}` in the request. Each scoring source counts
 toward `crypto.ckks_scoring_source_batch_max`. For example, discovery with a
 target and two context pairs uses five sources. The legacy recommendation and
 discovery endpoints continue to accept their existing point-ID and vector inputs.
