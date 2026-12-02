@@ -1515,7 +1515,7 @@ where
         &self,
         collection_context: &str,
         point_id: &str,
-        public_material: &CkksPublicMaterial,
+        context_digest: &str,
         slots: usize,
         ciphertext: &[u8],
     ) -> Result<EncryptedCkksVector, CkksError> {
@@ -1531,7 +1531,7 @@ where
                 key_id: self.metadata_keyring.key_id().to_string(),
                 vector_name: self.vector_name.clone(),
                 slots,
-                context_digest: public_material.digest_for(&self.parameters),
+                context_digest: context_digest.to_owned(),
                 ciphertext: BASE64URL_NOPAD.encode(ciphertext),
             })
             .map_err(|err| CkksError::MalformedEnvelope(err.to_string()))?
@@ -1568,7 +1568,7 @@ where
         self.seal_ciphertext(
             collection_context,
             point_id,
-            public_material,
+            &public_material.digest_for(&self.parameters),
             values.len(),
             &ciphertext,
         )
@@ -1650,6 +1650,7 @@ where
             });
         }
 
+        let context_digest = public_material.digest_for(&self.parameters);
         items
             .iter()
             .zip(ciphertexts)
@@ -1657,7 +1658,7 @@ where
                 self.seal_ciphertext(
                     collection_context,
                     item.point_id,
-                    public_material,
+                    &context_digest,
                     item.values.len(),
                     &ciphertext,
                 )
@@ -1672,13 +1673,28 @@ where
         expected_public_material: &CkksPublicMaterial,
         encrypted: &EncryptedCkksVector,
     ) -> Result<VerifiedCkksVector, CkksError> {
+        let (verified, _) = self.open_with_ciphertext(
+            self.collection_context(collection)?,
+            point_id,
+            &expected_public_material.digest_for(&self.parameters),
+            encrypted,
+        )?;
+        Ok(verified)
+    }
+
+    fn open_with_ciphertext(
+        &self,
+        collection_context: &str,
+        point_id: &str,
+        expected_context_digest: &str,
+        encrypted: &EncryptedCkksVector,
+    ) -> Result<(VerifiedCkksVector, Vec<u8>), CkksError> {
         if encrypted.version != VERSION {
             return Err(CkksError::UnsupportedEnvelopeVersion(encrypted.version));
         }
         if encrypted.scheme != CKKS_SCHEME {
             return Err(CkksError::UnsupportedScheme(encrypted.scheme.clone()));
         }
-        let collection_context = self.collection_context(collection)?;
         Self::validate_context_value("point_id", point_id)?;
 
         let verified: VerifiedCkksVector =
@@ -1722,18 +1738,55 @@ where
                 "stored context digest has unexpected length".to_string(),
             ));
         }
-        if verified.context_digest != expected_public_material.digest_for(&self.parameters) {
+        if verified.context_digest != expected_context_digest {
             return Err(CkksError::MalformedEnvelope(
                 "stored context digest does not match active context".to_string(),
             ));
         }
-        Self::decode_verified_ciphertext(&verified)?;
-
-        Ok(verified)
+        let ciphertext = decode_stored_ciphertext(&verified.ciphertext)?;
+        Ok((verified, ciphertext))
     }
 
-    fn decode_verified_ciphertext(verified: &VerifiedCkksVector) -> Result<Vec<u8>, CkksError> {
-        decode_stored_ciphertext(&verified.ciphertext)
+    fn open_scoring_candidate(
+        &self,
+        collection_context: &str,
+        point_id: &str,
+        context_digest: &str,
+        encrypted: &EncryptedCkksVector,
+        query_len: usize,
+    ) -> Result<Vec<u8>, CkksError> {
+        let (verified, ciphertext) =
+            self.open_with_ciphertext(collection_context, point_id, context_digest, encrypted)?;
+        if verified.slots != query_len {
+            return Err(CkksError::QueryDimensionMismatch {
+                query_len,
+                slots: verified.slots,
+            });
+        }
+        Ok(ciphertext)
+    }
+
+    fn open_scoring_batch<'a>(
+        &self,
+        collection_context: &str,
+        public_material: &CkksPublicMaterial,
+        encrypted_items: &[(&'a str, &EncryptedCkksVector)],
+        query_len: usize,
+    ) -> Result<Vec<(&'a str, Vec<u8>)>, CkksError> {
+        let context_digest = public_material.digest_for(&self.parameters);
+        encrypted_items
+            .iter()
+            .map(|&(point_id, encrypted)| {
+                let ciphertext = self.open_scoring_candidate(
+                    collection_context,
+                    point_id,
+                    &context_digest,
+                    encrypted,
+                    query_len,
+                )?;
+                Ok((point_id, ciphertext))
+            })
+            .collect()
     }
 
     pub fn score_plaintext_query(
@@ -1747,14 +1800,13 @@ where
     ) -> Result<f64, CkksError> {
         self.validate_vector_values(point_id, query_values)?;
         let collection_context = self.collection_context(collection)?;
-        let verified = self.open(collection, point_id, expected_public_material, encrypted)?;
-        if verified.slots != query_values.len() {
-            return Err(CkksError::QueryDimensionMismatch {
-                query_len: query_values.len(),
-                slots: verified.slots,
-            });
-        }
-        let ciphertext = Self::decode_verified_ciphertext(&verified)?;
+        let ciphertext = self.open_scoring_candidate(
+            collection_context,
+            point_id,
+            &expected_public_material.digest_for(&self.parameters),
+            encrypted,
+            query_values.len(),
+        )?;
         let score = self
             .backend
             .score_plaintext_query(CkksPlaintextQueryScoreInput {
@@ -1790,19 +1842,12 @@ where
 
         self.validate_vector_values(encrypted_items[0].0, query_values)?;
         let collection_context = self.collection_context(collection)?;
-        let mut ciphertexts = Vec::with_capacity(encrypted_items.len());
-
-        for (point_id, encrypted) in encrypted_items {
-            let verified = self.open(collection, point_id, expected_public_material, encrypted)?;
-            if verified.slots != query_values.len() {
-                return Err(CkksError::QueryDimensionMismatch {
-                    query_len: query_values.len(),
-                    slots: verified.slots,
-                });
-            }
-            ciphertexts.push((*point_id, Self::decode_verified_ciphertext(&verified)?));
-        }
-
+        let ciphertexts = self.open_scoring_batch(
+            collection_context,
+            expected_public_material,
+            encrypted_items,
+            query_values.len(),
+        )?;
         let items = ciphertexts
             .iter()
             .map(|(point_id, ciphertext)| CkksPlaintextQueryScoreBatchItem {
@@ -1821,20 +1866,7 @@ where
                     query_values,
                     items: &items,
                 })?;
-        if scores.len() != encrypted_items.len() {
-            return Err(CkksError::Backend(format!(
-                "OpenFHE backend returned {} scores for {} encrypted vectors",
-                scores.len(),
-                encrypted_items.len(),
-            )));
-        }
-        if scores.iter().any(|score| !score.is_finite()) {
-            return Err(CkksError::Backend(
-                "OpenFHE backend returned non-finite score".to_string(),
-            ));
-        }
-
-        Ok(scores)
+        validate_batch_scores(scores, encrypted_items.len())
     }
 
     pub fn encrypt_query(
@@ -1900,52 +1932,14 @@ where
 
         let encrypted_query =
             self.encrypt_query(collection, expected_public_material, query_values)?;
-        let collection_context = self.collection_context(collection)?;
-        let mut ciphertexts = Vec::with_capacity(encrypted_items.len());
-
-        for (point_id, encrypted) in encrypted_items {
-            let verified = self.open(collection, point_id, expected_public_material, encrypted)?;
-            if verified.slots != query_values.len() {
-                return Err(CkksError::QueryDimensionMismatch {
-                    query_len: query_values.len(),
-                    slots: verified.slots,
-                });
-            }
-            ciphertexts.push((*point_id, Self::decode_verified_ciphertext(&verified)?));
-        }
-
-        let items = ciphertexts
-            .iter()
-            .map(|(point_id, ciphertext)| CkksEncryptedQueryScoreBatchItem {
-                point_id,
-                ciphertext,
-            })
-            .collect::<Vec<_>>();
-        let scores =
-            self.backend
-                .score_encrypted_query_batch(CkksEncryptedQueryScoreBatchInput {
-                    parameters: &self.parameters,
-                    public_material: expected_public_material,
-                    collection: collection_context,
-                    vector_name: &self.vector_name,
-                    distance,
-                    encrypted_query: &encrypted_query,
-                    items: &items,
-                })?;
-        if scores.len() != encrypted_items.len() {
-            return Err(CkksError::Backend(format!(
-                "OpenFHE backend returned {} scores for {} encrypted vectors",
-                scores.len(),
-                encrypted_items.len(),
-            )));
-        }
-        if scores.iter().any(|score| !score.is_finite()) {
-            return Err(CkksError::Backend(
-                "OpenFHE backend returned non-finite score".to_string(),
-            ));
-        }
-
-        Ok(scores)
+        self.score_pre_encrypted_query_batch(
+            collection,
+            expected_public_material,
+            &encrypted_query,
+            query_values.len(),
+            encrypted_items,
+            distance,
+        )
     }
 
     pub fn score_pre_encrypted_query_batch(
@@ -1963,19 +1957,12 @@ where
         }
 
         let collection_context = self.collection_context(collection)?;
-        let mut ciphertexts = Vec::with_capacity(encrypted_items.len());
-
-        for (point_id, encrypted) in encrypted_items {
-            let verified = self.open(collection, point_id, expected_public_material, encrypted)?;
-            if verified.slots != slots {
-                return Err(CkksError::QueryDimensionMismatch {
-                    query_len: slots,
-                    slots: verified.slots,
-                });
-            }
-            ciphertexts.push((*point_id, Self::decode_verified_ciphertext(&verified)?));
-        }
-
+        let ciphertexts = self.open_scoring_batch(
+            collection_context,
+            expected_public_material,
+            encrypted_items,
+            slots,
+        )?;
         let items = ciphertexts
             .iter()
             .map(|(point_id, ciphertext)| CkksEncryptedQueryScoreBatchItem {
@@ -1994,20 +1981,7 @@ where
                     encrypted_query,
                     items: &items,
                 })?;
-        if scores.len() != encrypted_items.len() {
-            return Err(CkksError::Backend(format!(
-                "OpenFHE backend returned {} scores for {} encrypted vectors",
-                scores.len(),
-                encrypted_items.len(),
-            )));
-        }
-        if scores.iter().any(|score| !score.is_finite()) {
-            return Err(CkksError::Backend(
-                "OpenFHE backend returned non-finite score".to_string(),
-            ));
-        }
-
-        Ok(scores)
+        validate_batch_scores(scores, encrypted_items.len())
     }
 
     pub fn score_stored_query_batch(
@@ -2023,60 +1997,38 @@ where
             return Ok(Vec::new());
         }
 
-        let query_verified = self.open(
-            collection,
+        let (query_verified, encrypted_query) = self.open_with_ciphertext(
+            self.collection_context(collection)?,
             query_point_id,
-            expected_public_material,
+            &expected_public_material.digest_for(&self.parameters),
             query_encrypted,
         )?;
-        let encrypted_query = Self::decode_verified_ciphertext(&query_verified)?;
-        let collection_context = self.collection_context(collection)?;
-        let mut ciphertexts = Vec::with_capacity(encrypted_items.len());
-
-        for (point_id, encrypted) in encrypted_items {
-            let verified = self.open(collection, point_id, expected_public_material, encrypted)?;
-            if verified.slots != query_verified.slots {
-                return Err(CkksError::QueryDimensionMismatch {
-                    query_len: query_verified.slots,
-                    slots: verified.slots,
-                });
-            }
-            ciphertexts.push((*point_id, Self::decode_verified_ciphertext(&verified)?));
-        }
-
-        let items = ciphertexts
-            .iter()
-            .map(|(point_id, ciphertext)| CkksEncryptedQueryScoreBatchItem {
-                point_id,
-                ciphertext,
-            })
-            .collect::<Vec<_>>();
-        let scores =
-            self.backend
-                .score_encrypted_query_batch(CkksEncryptedQueryScoreBatchInput {
-                    parameters: &self.parameters,
-                    public_material: expected_public_material,
-                    collection: collection_context,
-                    vector_name: &self.vector_name,
-                    distance,
-                    encrypted_query: &encrypted_query,
-                    items: &items,
-                })?;
-        if scores.len() != encrypted_items.len() {
-            return Err(CkksError::Backend(format!(
-                "OpenFHE backend returned {} scores for {} encrypted vectors",
-                scores.len(),
-                encrypted_items.len(),
-            )));
-        }
-        if scores.iter().any(|score| !score.is_finite()) {
-            return Err(CkksError::Backend(
-                "OpenFHE backend returned non-finite score".to_string(),
-            ));
-        }
-
-        Ok(scores)
+        self.score_pre_encrypted_query_batch(
+            collection,
+            expected_public_material,
+            &encrypted_query,
+            query_verified.slots,
+            encrypted_items,
+            distance,
+        )
     }
+}
+
+fn validate_batch_scores(scores: Vec<f64>, expected: usize) -> Result<Vec<f64>, CkksError> {
+    if scores.len() != expected {
+        return Err(CkksError::Backend(format!(
+            "OpenFHE backend returned {} scores for {} encrypted vectors",
+            scores.len(),
+            expected,
+        )));
+    }
+    if scores.iter().any(|score| !score.is_finite()) {
+        return Err(CkksError::Backend(
+            "OpenFHE backend returned non-finite score".to_string(),
+        ));
+    }
+
+    Ok(scores)
 }
 
 fn vector_metadata_aad(version: u8, scheme: &str) -> Vec<u8> {
