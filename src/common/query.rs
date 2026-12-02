@@ -267,6 +267,7 @@ fn validate_and_record_ckks_client_queries(
         | CkksSidecarScoring::Context { .. } => return Ok(()),
     };
     let mut keys = Vec::new();
+    let mut has_dense = false;
     for source in sources {
         let CkksSidecarQuerySource::ClientEncrypted {
             collection_id,
@@ -283,6 +284,7 @@ fn validate_and_record_ckks_client_queries(
             signature_b64,
         } = source
         else {
+            has_dense |= matches!(source, CkksSidecarQuerySource::Dense(_));
             continue;
         };
         plan.validate_client_encrypted_query(
@@ -310,6 +312,10 @@ fn validate_and_record_ckks_client_queries(
             *rk_epoch,
             query_nonce,
         ));
+    }
+    if has_dense && !keys.is_empty() {
+        plan.validate_plaintext_query_policy(vector_name)?
+            .ok_or_else(ckks_search_plan_lost_rule_error)?;
     }
     record_ckks_client_query_nonces(keys, plan)
 }
@@ -6586,7 +6592,7 @@ async fn ckks_vector_input_as_query_source<'a>(
             Ok(CkksSidecarQuerySource::Dense(values))
         }
         VectorInputInternal::Vector(_) => Err(StorageError::bad_input(format!(
-            "encrypted vector context query only supports raw dense or point-id {role} examples",
+            "encrypted vector query requires a dense vector, a stored point ID, or a signed CKKS envelope for the {role} example",
         ))),
         VectorInputInternal::InferredVector(_) => Err(StorageError::bad_input(format!(
             "encrypted vector search does not allow inference-derived {role} query vectors; use a client-encrypted CKKS query envelope or stored point-id query",
@@ -8537,7 +8543,7 @@ fn vector_inputs_as_dense_vectors(
                 "encrypted vector query cannot resolve point-id {role} examples because plaintext vectors are not stored",
             ))),
             VectorInputInternal::CkksEncryptedQuery(_) => Err(StorageError::bad_input(format!(
-                "encrypted vector query does not support client CKKS encrypted {role} examples in recommend/discover/context inputs",
+                "a signed CKKS {role} example cannot be converted to a plaintext dense vector",
             ))),
         })
         .collect()

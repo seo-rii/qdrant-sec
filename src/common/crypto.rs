@@ -1410,6 +1410,34 @@ impl VectorWriteRule {
         }
     }
 
+    fn plaintext_query_material(
+        &self,
+    ) -> Result<
+        (
+            &CkksVectorEncryptor<CommandOpenFheBackend>,
+            &CkksPublicMaterial,
+        ),
+        StorageError,
+    > {
+        match self {
+            Self::TrustedBridge {
+                allow_plaintext_queries: true,
+                encryptor,
+                public_material,
+                ..
+            } => Ok((encryptor, public_material)),
+            Self::TrustedBridge { .. } => Err(StorageError::bad_input(
+                "encrypted vector search does not allow plaintext query vectors; use a client-encrypted CKKS query envelope or stored point-id query",
+            )),
+            Self::ClientEnvelope { .. } => Err(StorageError::bad_input(
+                "server-blind client CKKS envelopes cannot be scored by Qdrant",
+            )),
+            Self::PrivateHnswOram { vector_name, .. } => Err(StorageError::bad_input(
+                private_hnsw_oram_api_required_message(vector_name),
+            )),
+        }
+    }
+
     fn is_private_hnsw_oram(&self) -> bool {
         matches!(self, Self::PrivateHnswOram { .. })
     }
@@ -1638,6 +1666,17 @@ impl VectorWritePlan {
         Ok(Some(verified))
     }
 
+    pub(crate) fn validate_plaintext_query_policy(
+        &self,
+        vector_name: &str,
+    ) -> Result<Option<()>, StorageError> {
+        self.rules
+            .iter()
+            .find(|rule| rule.vector_name() == vector_name)
+            .map(|rule| rule.plaintext_query_material().map(|_| ()))
+            .transpose()
+    }
+
     pub(crate) fn score_encrypted_query_batch(
         &self,
         collection_name: &str,
@@ -1652,35 +1691,7 @@ impl VectorWritePlan {
         else {
             return Ok(None);
         };
-        let (encryptor, public_material, allow_plaintext_queries, distance) = match rule {
-            VectorWriteRule::TrustedBridge {
-                encryptor,
-                public_material,
-                allow_plaintext_queries,
-                distance,
-                ..
-            } => (
-                encryptor,
-                public_material,
-                allow_plaintext_queries,
-                distance,
-            ),
-            VectorWriteRule::ClientEnvelope { .. } => {
-                return Err(StorageError::bad_input(
-                    "server-blind client CKKS envelopes cannot be scored by Qdrant",
-                ));
-            }
-            VectorWriteRule::PrivateHnswOram { .. } => {
-                return Err(StorageError::bad_input(
-                    private_hnsw_oram_api_required_message(vector_name),
-                ));
-            }
-        };
-        if !*allow_plaintext_queries {
-            return Err(StorageError::bad_input(
-                "encrypted vector search does not allow plaintext query vectors; use a client-encrypted CKKS query envelope or stored point-id query",
-            ));
-        }
+        let (encryptor, public_material) = rule.plaintext_query_material()?;
         let query_values = query_values
             .iter()
             .map(|value| *value as f64)
@@ -1694,7 +1705,7 @@ impl VectorWritePlan {
                 collection_name,
                 public_material,
                 &encrypted_items,
-                ckks_score_distance_name(*distance),
+                ckks_score_distance_name(rule.distance()),
                 query_values.as_slice(),
             )
             .map_err(|_| {

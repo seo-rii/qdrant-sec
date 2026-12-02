@@ -15911,7 +15911,7 @@ esac
             positive: positive(),
             negative: negative(),
         };
-        let query_points = |query| {
+        let query_points = async |query, settings: &Settings, filter| {
             crate::common::query::do_query_points(
                 toc,
                 "vector_docs",
@@ -15919,7 +15919,7 @@ esac
                     prefetch: vec![],
                     query: Some(Query::Vector(query)),
                     using: DEFAULT_VECTOR_NAME.into(),
-                    filter: None,
+                    filter,
                     score_threshold: None,
                     limit: 1,
                     offset: 0,
@@ -15935,6 +15935,7 @@ esac
                 HwMeasurementAcc::disposable(),
                 Some(settings),
             )
+            .await
         };
 
         let similarity = common::math::scaled_fast_sigmoid(9.0);
@@ -15962,7 +15963,7 @@ esac
             ),
             (VectorQuery::Context(ContextQuery::new(vec![pair()])), 0.0),
         ] {
-            let hits = query_points(query).await.unwrap();
+            let hits = query_points(query, settings, None).await.unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, 1.into());
             assert_eq!(hits[0].score, expected_score);
@@ -16004,13 +16005,44 @@ esac
         assert_eq!(groups.groups[0].hits[0].id, 1.into());
         assert_eq!(groups.groups[0].hits[0].score, 0.0);
 
+        let mut signed_only = settings.clone();
+        let options = signed_only
+            .crypto
+            .instances
+            .get_mut("docs_vector_v1")
+            .unwrap()
+            .options
+            .as_object_mut()
+            .unwrap();
+        options.remove("allow_plaintext_queries");
+        options.remove("plaintext_query_tcb_ack");
+        let reusable = positive();
+        let mixed = VectorQuery::RecommendSumScores(RecoQuery::new(
+            vec![reusable.clone()],
+            vec![VectorInputInternal::Vector(VectorInternal::Dense(vec![
+                1.0, 1.0,
+            ]))],
+        ));
+        let empty_filter = segment::types::Filter::new_must(Condition::HasId(
+            [999_u64.into()].into_iter().collect(),
+        ));
+        let err = query_points(mixed, &signed_only, Some(empty_filter))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("plaintext"), "{err}");
+        let signed = VectorQuery::RecommendSumScores(RecoQuery::new(vec![reusable], vec![]));
+        assert_eq!(
+            query_points(signed, &signed_only, None).await.unwrap()[0].score,
+            9.0
+        );
+
         let retryable = positive();
         let invalid_average = VectorQuery::RecommendAverageVector(RecoQuery::new(
             vec![retryable.clone(), positive()],
             vec![],
         ));
         assert!(
-            query_points(invalid_average)
+            query_points(invalid_average, settings, None)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -16021,16 +16053,19 @@ esac
             vec![retryable.clone()],
         ));
         assert!(
-            query_points(repeated)
+            query_points(repeated, settings, None)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("nonce")
         );
         let valid = VectorQuery::RecommendSumScores(RecoQuery::new(vec![retryable], vec![]));
-        assert_eq!(query_points(valid.clone()).await.unwrap()[0].score, 9.0);
+        assert_eq!(
+            query_points(valid.clone(), settings, None).await.unwrap()[0].score,
+            9.0
+        );
         assert!(
-            query_points(valid)
+            query_points(valid, settings, None)
                 .await
                 .unwrap_err()
                 .to_string()
