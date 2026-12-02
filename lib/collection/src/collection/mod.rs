@@ -1708,7 +1708,14 @@ fn rewrite_client_payload_nonce_replay_cache(
 fn validate_client_payload_nonce_replay_cache_parent(path: &Path) -> CollectionResult<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let Some(parent) = path.parent() else {
+    // Check the working directory's ancestors for relative storage paths as well.
+    // Making the name absolute preserves symlinks for the checks below.
+    let absolute = std::path::absolute(path).map_err(|err| {
+        CollectionError::service_error(format!(
+            "failed to resolve client payload nonce replay cache path: {err}",
+        ))
+    })?;
+    let Some(parent) = absolute.parent() else {
         return Ok(());
     };
     let effective_uid = nix::unistd::Uid::effective().as_raw();
@@ -2846,6 +2853,37 @@ mod tests {
             assert!(!rendered.contains(qdrant_sec::PRIVATE_HNSW_ORAM_BINDING));
             assert!(!rendered.contains(qdrant_sec::PRIVATE_RESULT_ORAM_BINDING));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_payload_nonce_cache_reloads_with_relative_storage_path() {
+        const CHILD: &str = "QDRANT_TEST_RELATIVE_NONCE_CACHE";
+        let collection_dir = Path::new("./storage/collections/docs");
+        let key = "docs\x1fkey\x1frk\x1f1\x1fAAAAAAAAAAAAAAAA".to_string();
+
+        if std::env::var_os(CHILD).is_some() {
+            std::fs::create_dir_all(collection_dir).unwrap();
+            let cache_path = collection_dir.join(CLIENT_PAYLOAD_NONCE_REPLAY_CACHE_FILE);
+            append_client_payload_nonce_replay_cache(&cache_path, std::slice::from_ref(&key))
+                .unwrap();
+            let reloaded = ClientPayloadNonceReplayCache::load(collection_dir).unwrap();
+            assert!(reloaded.pending_keys([key]).unwrap().is_none());
+            return;
+        }
+
+        // Use a private working directory without changing it for parallel tests.
+        let dir = nonce_replay_cache_temp_dir();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("collection::tests::client_payload_nonce_cache_reloads_with_relative_storage_path")
+            .arg("--exact")
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cache = ClientPayloadNonceReplayCache::load(&dir.path().join(collection_dir)).unwrap();
+        assert!(cache.pending_keys([key]).unwrap().is_none());
     }
 
     #[cfg(unix)]
