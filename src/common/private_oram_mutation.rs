@@ -1,7 +1,6 @@
-use std::time::Duration;
-
 #[cfg(debug_assertions)]
 use std::path::Path;
+use std::time::Duration;
 
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::private_hnsw_oram_store::PrivateHnswOramStore;
