@@ -1838,7 +1838,7 @@ async fn ckks_vector_search_points_with_scoring(
                         .collect()
                 }
                 CkksSidecarScoring::Context { pairs } => {
-                    let mut rank_scores = vec![0i32; encrypted_items.len()];
+                    let mut scores = vec![0.0; encrypted_items.len()];
                     for (positive, negative) in pairs {
                         let positive_scores = plan
                             .score_encrypted_query_batch(
@@ -1856,22 +1856,12 @@ async fn ckks_vector_search_points_with_scoring(
                                 negative,
                             )?
                             .ok_or_else(ckks_search_plan_lost_rule_error)?;
-                        for ((rank, positive), negative) in rank_scores
-                            .iter_mut()
-                            .zip(positive_scores)
-                            .zip(negative_scores)
-                        {
-                            *rank += match positive.total_cmp(&negative) {
-                                std::cmp::Ordering::Greater => 1,
-                                std::cmp::Ordering::Less => -1,
-                                std::cmp::Ordering::Equal => 0,
-                            };
-                        }
+                        add_ckks_context_pair_loss(&mut scores, &positive_scores, &negative_scores);
                     }
-                    rank_scores.into_iter().map(|rank| rank as f32).collect()
+                    scores
                 }
                 CkksSidecarScoring::ContextResolved { pairs } => {
-                    let mut rank_scores = vec![0i32; encrypted_items.len()];
+                    let mut scores = vec![0.0; encrypted_items.len()];
                     for (positive, negative) in pairs {
                         let positive_scores = ckks_score_query_source_batch(
                             collection_name,
@@ -1887,19 +1877,9 @@ async fn ckks_vector_search_points_with_scoring(
                             negative,
                             &encrypted_items,
                         )?;
-                        for ((rank, positive), negative) in rank_scores
-                            .iter_mut()
-                            .zip(positive_scores)
-                            .zip(negative_scores)
-                        {
-                            *rank += match positive.total_cmp(&negative) {
-                                std::cmp::Ordering::Greater => 1,
-                                std::cmp::Ordering::Less => -1,
-                                std::cmp::Ordering::Equal => 0,
-                            };
-                        }
+                        add_ckks_context_pair_loss(&mut scores, &positive_scores, &negative_scores);
                     }
-                    rank_scores.into_iter().map(|rank| rank as f32).collect()
+                    scores
                 }
             };
             for (record, score) in encrypted_records.into_iter().zip(scores) {
@@ -2244,6 +2224,12 @@ fn ckks_hydrate_scored_points_from_records(
         }
     }
     *points = hydrated;
+}
+
+fn add_ckks_context_pair_loss(totals: &mut [f32], positives: &[f32], negatives: &[f32]) {
+    for ((total, &positive), &negative) in totals.iter_mut().zip(positives).zip(negatives) {
+        *total += ContextPair { positive, negative }.loss_by(|&score| score);
+    }
 }
 
 fn ckks_score_passes_threshold(order: Order, score: f32, score_threshold: Option<f32>) -> bool {
@@ -11073,6 +11059,18 @@ mod tests {
         );
         assert_eq!(top[0].version, 42);
         assert_eq!(top[1].version, 43);
+    }
+
+    #[test]
+    fn ckks_context_accumulates_margin_loss_across_pairs() {
+        let mut scores = [0.0; 4];
+        add_ckks_context_pair_loss(&mut scores, &[2.0, 1.0, 1.0, 0.0], &[1.0, 1.0, 2.0, 3.0]);
+        add_ckks_context_pair_loss(&mut scores, &[3.0, 2.0, 3.0, 1.0], &[2.0, 1.0, 2.0, 4.0]);
+
+        assert_eq!(scores[0], 0.0);
+        assert!(scores[1] < 0.0 && scores[1] >= -f32::EPSILON);
+        assert!((scores[2] + 0.5).abs() <= f32::EPSILON);
+        assert!((scores[3] + 1.5).abs() <= f32::EPSILON);
     }
 
     #[test]

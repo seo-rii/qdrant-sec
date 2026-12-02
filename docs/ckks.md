@@ -4600,8 +4600,12 @@ bridge exposes raw similarity scores for those metrics. Legacy and universal
 stored sidecar ciphertexts for point-id examples. Discover sidecar scoring uses
 the same rank plus scaled-sigmoid target objective as Qdrant's plaintext
 discover path. Universal `context` queries are supported for raw dense and
-point-id context pair examples and use the same pair-rank objective as Qdrant's
-plaintext context path.
+point-ID context pair examples. For a context-only query, each pair contributes
+Qdrant's native context loss. It is zero when the positive score wins by at least
+`f32::EPSILON` and negative otherwise. The sum has a maximum of zero.
+A `score_threshold` of zero therefore excludes every result. A negative threshold
+can retain the best matches. Discover queries keep their signed pair ranks and
+target similarity.
 Discover and context sidecar scoring are accepted only for large-better metrics
 (`dot`/`cosine`). Direct collection-internal calls without runtime settings
 still fail closed for encrypted vector names. The

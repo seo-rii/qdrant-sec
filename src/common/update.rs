@@ -10721,7 +10721,7 @@ esac
                     ))),
                     using: DEFAULT_VECTOR_NAME.to_string(),
                     filter: None,
-                    score_threshold: Some(0.0),
+                    score_threshold: Some(-0.5),
                     limit: 2,
                     offset: 0,
                     params: None,
@@ -10740,7 +10740,7 @@ esac
             .unwrap();
             assert_eq!(context_query.len(), 1);
             assert_eq!(context_query[0].id, 1.into());
-            assert_eq!(context_query[0].score, 1.0);
+            assert_eq!(context_query[0].score, 0.0);
 
             let context_groups = crate::common::query::do_query_point_groups(
                 &toc,
@@ -10782,9 +10782,9 @@ esac
             .unwrap();
             assert_eq!(context_groups.groups.len(), 2);
             assert_eq!(context_groups.groups[0].id, GroupId::from("a"));
-            assert_eq!(context_groups.groups[0].hits[0].score, 1.0);
+            assert_eq!(context_groups.groups[0].hits[0].score, 0.0);
             assert_eq!(context_groups.groups[1].id, GroupId::from("b"));
-            assert_eq!(context_groups.groups[1].hits[0].score, -1.0);
+            assert_eq!(context_groups.groups[1].hits[0].score, common::math::fast_sigmoid(4.0 - 7.0 - f32::EPSILON));
 
             let context_point_id_groups = crate::common::query::do_query_point_groups(
                 &toc,
@@ -10824,9 +10824,9 @@ esac
             .unwrap();
             assert_eq!(context_point_id_groups.groups.len(), 2);
             assert_eq!(context_point_id_groups.groups[0].id, GroupId::from("a"));
-            assert_eq!(context_point_id_groups.groups[0].hits[0].score, 1.0);
+            assert_eq!(context_point_id_groups.groups[0].hits[0].score, 0.0);
             assert_eq!(context_point_id_groups.groups[1].id, GroupId::from("b"));
-            assert_eq!(context_point_id_groups.groups[1].hits[0].score, -1.0);
+            assert_eq!(context_point_id_groups.groups[1].hits[0].score, common::math::fast_sigmoid(4.0 - 10.0 - f32::EPSILON));
 
             let discover_point_id_context_groups = crate::common::query::do_query_point_groups(
                 &toc,
@@ -10919,7 +10919,7 @@ esac
             .unwrap();
             assert_eq!(context_point_id_query.len(), 1);
             assert_eq!(context_point_id_query[0].id, 1.into());
-            assert_eq!(context_point_id_query[0].score, 1.0);
+            assert_eq!(context_point_id_query[0].score, 0.0);
 
             let point_id_nearest_query = crate::common::query::do_query_points(
                 &toc,
@@ -15960,7 +15960,7 @@ esac
                 VectorQuery::Discover(DiscoverQuery::new(positive(), vec![pair()])),
                 1.0 + similarity,
             ),
-            (VectorQuery::Context(ContextQuery::new(vec![pair()])), 1.0),
+            (VectorQuery::Context(ContextQuery::new(vec![pair()])), 0.0),
         ] {
             let hits = query_points(query).await.unwrap();
             assert_eq!(hits.len(), 1);
@@ -16002,7 +16002,7 @@ esac
         .unwrap();
         assert_eq!(groups.groups.len(), 1);
         assert_eq!(groups.groups[0].hits[0].id, 1.into());
-        assert_eq!(groups.groups[0].hits[0].score, 1.0);
+        assert_eq!(groups.groups[0].hits[0].score, 0.0);
 
         let retryable = positive();
         let invalid_average = VectorQuery::RecommendAverageVector(RecoQuery::new(
