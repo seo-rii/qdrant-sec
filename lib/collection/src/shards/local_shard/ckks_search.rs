@@ -11,6 +11,7 @@ use segment::entry::ReadSegmentEntry;
 use segment::id_tracker::IdTracker as _;
 use segment::index::hnsw_index::ckks_ciphertext_graph::ckks_ciphertext_indexed_record_from_payload;
 use segment::index::{PayloadIndex as _, VectorIndexEnum};
+use segment::segment::Segment;
 use segment::types::{Payload, ShardKey};
 use shard::locked_segment::LockedSegment;
 
@@ -51,47 +52,11 @@ impl LocalShard {
                 continue;
             };
             let segment = segment.read();
-            let id_tracker = segment.id_tracker.borrow();
-            let payload_index = segment.payload_index.borrow();
-            let mut sidecar_by_offset =
-                HashMap::<PointOffsetType, CkksCiphertextSegmentSearchRecord>::new();
-            for point_offset in id_tracker.point_mappings().iter_internal() {
-                let Some(id) = id_tracker.external_id(point_offset) else {
-                    continue;
-                };
-                let payload = payload_index
-                    .get_payload_sequential(point_offset, &HardwareCounterCell::disposable())
-                    .map_err(collection_error_from_operation_error)?;
-                let Some(encrypted) = ckks_encrypted_vector_from_payload(&payload, vector_name)?
-                else {
-                    continue;
-                };
-                let indexed_record = ckks_ciphertext_indexed_record_from_payload(
-                    point_offset,
-                    &payload,
-                    vector_name,
-                )
-                .map_err(|_err| {
-                    CollectionError::service_error(
-                        "stored CKKS vector sidecar entry failed validation",
-                    )
-                })?;
-                let Some(indexed_record) = indexed_record else {
-                    return Err(CollectionError::service_error(
-                        "stored CKKS vector sidecar entry disappeared during validation",
-                    ));
-                };
-                sidecar_by_offset.insert(
-                    point_offset,
-                    CkksCiphertextSegmentSearchRecord {
-                        id,
-                        shard_key: shard_key.clone(),
-                        point_id: id.to_string(),
-                        indexed_record,
-                        encrypted,
-                    },
-                );
-            }
+            let sidecar_by_offset = ckks_ciphertext_visible_sidecars_by_offset(
+                &segment,
+                vector_name,
+                shard_key.as_ref(),
+            )?;
 
             let Some(vector_data) = segment.vector_data.get(vector_name) else {
                 snapshot
@@ -162,6 +127,54 @@ impl LocalShard {
 
         Ok(snapshot)
     }
+}
+
+fn ckks_ciphertext_visible_sidecars_by_offset(
+    segment: &Segment,
+    vector_name: &str,
+    shard_key: Option<&ShardKey>,
+) -> CollectionResult<HashMap<PointOffsetType, CkksCiphertextSegmentSearchRecord>> {
+    let id_tracker = segment.id_tracker.borrow();
+    let payload_index = segment.payload_index.borrow();
+    let mut sidecar_by_offset =
+        HashMap::<PointOffsetType, CkksCiphertextSegmentSearchRecord>::new();
+    for point_offset in id_tracker.point_mappings().iter_internal() {
+        let Some(id) = id_tracker.external_id(point_offset) else {
+            continue;
+        };
+        if segment.point_is_deferred(id) {
+            continue;
+        }
+        let payload = payload_index
+            .get_payload_sequential(point_offset, &HardwareCounterCell::disposable())
+            .map_err(collection_error_from_operation_error)?;
+        let Some(encrypted) = ckks_encrypted_vector_from_payload(&payload, vector_name)? else {
+            continue;
+        };
+        let indexed_record =
+            ckks_ciphertext_indexed_record_from_payload(point_offset, &payload, vector_name)
+                .map_err(|_err| {
+                    CollectionError::service_error(
+                        "stored CKKS vector sidecar entry failed validation",
+                    )
+                })?;
+        let Some(indexed_record) = indexed_record else {
+            return Err(CollectionError::service_error(
+                "stored CKKS vector sidecar entry disappeared during validation",
+            ));
+        };
+        sidecar_by_offset.insert(
+            point_offset,
+            CkksCiphertextSegmentSearchRecord {
+                id,
+                shard_key: shard_key.cloned(),
+                point_id: id.to_string(),
+                indexed_record,
+                encrypted,
+            },
+        );
+    }
+    Ok(sidecar_by_offset)
 }
 
 fn ckks_ciphertext_residual_records_from_read_segment(
@@ -248,8 +261,8 @@ mod tests {
     use common::counter::hardware_counter::HardwareCounterCell;
     use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
     use segment::entry::SegmentEntry as _;
-    use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
-    use segment::types::{Distance, Payload};
+    use segment::segment_constructor::build_segment;
+    use segment::types::{Distance, Indexes, Payload, SegmentConfig, VectorDataConfig};
     use shard::locked_segment::LockedSegment;
     use shard::proxy_segment::ProxySegment;
     use tempfile::Builder;
@@ -306,16 +319,29 @@ mod tests {
     }
 
     #[test]
-    fn ckks_proxy_segment_visible_sidecars_are_residual_records() {
+    fn ckks_original_and_proxy_segment_snapshots_exclude_deferred_sidecars() {
         let directory = Builder::new()
             .prefix("ckks-proxy-segment")
             .tempdir()
             .unwrap();
         let hw_counter = HardwareCounterCell::new();
-        let mut segment = build_simple_segment(directory.path(), 2, Distance::Dot).unwrap();
-        segment
-            .upsert_point(1, 1.into(), only_default_vector(&[1.0, 0.0]), &hw_counter)
-            .unwrap();
+        let config = SegmentConfig {
+            vector_data: HashMap::from([(
+                DEFAULT_VECTOR_NAME.to_owned(),
+                VectorDataConfig {
+                    size: 2,
+                    distance: Distance::Dot,
+                    storage_type: Default::default(),
+                    index: Indexes::Plain {},
+                    quantization_config: None,
+                    multivector_config: None,
+                    datatype: None,
+                },
+            )]),
+            sparse_vector_data: Default::default(),
+            payload_storage_type: Default::default(),
+        };
+        let mut segment = build_segment(directory.path(), &config, Some(1), true).unwrap();
 
         let payload = Payload(
             serde_json::from_value(serde_json::json!({
@@ -340,9 +366,25 @@ mod tests {
             }))
             .unwrap(),
         );
-        segment
-            .set_full_payload(2, 1.into(), &payload, &hw_counter)
-            .unwrap();
+        for id in [1_u64, 2] {
+            segment
+                .upsert_point(
+                    id * 2,
+                    id.into(),
+                    only_default_vector(&[1.0, 0.0]),
+                    &hw_counter,
+                )
+                .unwrap();
+            segment
+                .set_full_payload(id * 2 + 1, id.into(), &payload, &hw_counter)
+                .unwrap();
+        }
+
+        let original =
+            ckks_ciphertext_visible_sidecars_by_offset(&segment, DEFAULT_VECTOR_NAME, None)
+                .unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[&0].id, 1.into());
 
         let proxy = ProxySegment::new(LockedSegment::from(segment));
         let locked_proxy = LockedSegment::from(proxy);
