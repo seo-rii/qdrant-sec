@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -39,9 +40,8 @@ impl AuditLogQuery {
 /// Read audit log entries from local files, applying time range and field filters.
 ///
 /// Returns matching entries as [`AuditEvent`]s in **descending** chronological
-/// order (newest first). Files are iterated from newest to oldest; within each
-/// file a sliding window keeps only the last (newest) `remaining` matches so
-/// memory stays O(limit) regardless of file size.
+/// order (newest first). The writer queues events from concurrent requests, so
+/// the write order and rotation period can differ from the event timestamps.
 pub fn read_local_audit_logs(
     config: &AuditConfig,
     query: &AuditLogQuery,
@@ -54,7 +54,7 @@ pub fn read_local_audit_logs(
     }
 
     let dir = &config.dir;
-    if !dir.exists() {
+    if query.limit == 0 || !dir.exists() {
         return Ok(Vec::new());
     }
 
@@ -72,24 +72,55 @@ pub fn read_local_audit_logs(
         }
     });
 
-    let log_files = filter_files_by_time_range(&log_files, query);
-
-    let mut results = Vec::new();
-
-    for file_path in log_files {
-        if cancel.is_cancelled() || results.len() >= query.limit {
+    let mut newest = BTreeMap::new();
+    for (file_index, path) in log_files.iter().enumerate() {
+        if cancel.is_cancelled() {
             break;
         }
 
-        let remaining = query.limit - results.len();
-        let mut entries = read_entries_from_file(file_path, query, remaining, cancel)?;
-        // Entries come out ascending from the file; reverse to newest-first.
-        entries.reverse();
-        results.append(&mut entries);
+        // A buffered event may have been created before the file's rotation
+        // period. Only the end of that period bounds the timestamps it holds.
+        if let Some(date) = parse_file_date(path) {
+            let end = date.start + date.span;
+            if query.time_from.is_some_and(|from| end <= from)
+                || (newest.len() == query.limit
+                    && newest
+                        .first_key_value()
+                        .is_some_and(|((time, _, _), _)| end <= *time))
+            {
+                continue;
+            }
+        }
+
+        let file =
+            fs_err::File::open(path).map_err(|e| StorageError::service_error(e.to_string()))?;
+        for (line_index, line) in BufReader::new(file).lines().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let line = line.map_err(|e| StorageError::service_error(e.to_string()))?;
+            let Ok(event) = serde_json::from_str::<AuditEvent>(&line) else {
+                continue;
+            };
+            if !matches_query(&event, query) {
+                continue;
+            }
+            // For equal timestamps prefer newer files, then later lines.
+            let key = (event.timestamp, Reverse(file_index), line_index);
+            if newest.len() == query.limit {
+                if newest
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| key <= *oldest)
+                {
+                    continue;
+                }
+                newest.pop_first();
+            }
+            newest.insert(key, event);
+        }
     }
 
-    results.truncate(query.limit);
-    Ok(results)
+    Ok(newest.into_values().rev().collect())
 }
 
 /// List all audit log files in the directory.
@@ -161,116 +192,11 @@ fn parse_file_date(path: &Path) -> Option<AuditFileDate> {
     None
 }
 
-/// Filter file list to only those whose date range may overlap the query window.
-fn filter_files_by_time_range<'a>(files: &'a [PathBuf], query: &AuditLogQuery) -> Vec<&'a PathBuf> {
-    files
-        .iter()
-        .filter(|path| {
-            let Some(file_date) = parse_file_date(path) else {
-                return true;
-            };
-
-            if let Some(ref time_to) = query.time_to
-                && file_date.start >= *time_to
-            {
-                return false;
-            }
-
-            if let Some(ref time_from) = query.time_from {
-                let file_end = file_date.start + file_date.span;
-                if file_end <= *time_from {
-                    return false;
-                }
-            }
-
-            true
-        })
-        .collect()
-}
-
-/// Read and filter entries from a single audit log file.
-///
-/// Returns the **last** (newest) `remaining` matching entries in ascending order.
-/// Uses a sliding window so memory is O(remaining), not O(file_size).
-fn read_entries_from_file(
-    path: &Path,
-    query: &AuditLogQuery,
-    remaining: usize,
-    cancel: &CancellationToken,
-) -> Result<Vec<AuditEvent>, StorageError> {
-    let file = fs_err::File::open(path).map_err(|e| StorageError::service_error(e.to_string()))?;
-    let reader = BufReader::new(file);
-
-    let mut window: VecDeque<AuditEvent> = VecDeque::with_capacity(remaining);
-
-    for line in reader.lines() {
-        if cancel.is_cancelled() {
-            break;
-        }
-
-        let line = line.map_err(|e| StorageError::service_error(e.to_string()))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let Ok(event) = serde_json::from_str::<AuditEvent>(trimmed) else {
-            continue;
-        };
-
-        match matches_query_result(&event, query) {
-            MatchResult::Match => {
-                if window.len() >= remaining {
-                    window.pop_front();
-                }
-                window.push_back(event);
-            }
-            MatchResult::NoMatch => {}
-            // Entries are chronological; once we exceed time_to, all
-            // subsequent entries will too.
-            MatchResult::PastTimeTo => break,
-        }
-    }
-
-    Ok(Vec::from(window))
-}
-
-enum MatchResult {
-    Match,
-    NoMatch,
-    /// Entry timestamp >= time_to; all subsequent entries in this file will
-    /// also exceed the bound (entries are chronological).
-    PastTimeTo,
-}
-
-/// Check whether an audit event matches the query time range and filters.
-fn matches_query_result(event: &AuditEvent, query: &AuditLogQuery) -> MatchResult {
-    let AuditLogQuery {
-        time_from,
-        time_to,
-        filters,
-        limit: _,
-    } = query;
-
-    // Time range check
-    if let Some(from) = time_from
-        && event.timestamp < *from
-    {
-        return MatchResult::NoMatch;
-    }
-    if let Some(to) = time_to
-        && event.timestamp >= *to
-    {
-        return MatchResult::PastTimeTo;
-    }
-
-    // Key=value filtering with exhaustive destructuring so that adding a new
-    // field to AuditEvent causes a compile error here until it is handled.
-    if !filters.is_empty() && !matches_filters(event, filters) {
-        return MatchResult::NoMatch;
-    }
-
-    MatchResult::Match
+/// Check the half-open time range and field filters against the event itself.
+fn matches_query(event: &AuditEvent, query: &AuditLogQuery) -> bool {
+    query.time_from.is_none_or(|from| event.timestamp >= from)
+        && query.time_to.is_none_or(|to| event.timestamp < to)
+        && matches_filters(event, &query.filters)
 }
 
 /// Check whether every filter key=value pair matches the corresponding field
@@ -386,10 +312,7 @@ mod tests {
             HashMap::from([("method".to_string(), "upsert_points".to_string())]),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query),
-            MatchResult::Match
-        ));
+        assert!(matches_query(&event, &query));
 
         let query2 = AuditLogQuery::new(
             None,
@@ -397,10 +320,7 @@ mod tests {
             HashMap::from([("method".to_string(), "delete_points".to_string())]),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query2),
-            MatchResult::NoMatch
-        ));
+        assert!(!matches_query(&event, &query2));
     }
 
     #[test]
@@ -412,10 +332,7 @@ mod tests {
             HashMap::from([("metadata.rk_id".to_string(), "tenant-a/rk-v1".to_string())]),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query),
-            MatchResult::Match
-        ));
+        assert!(matches_query(&event, &query));
 
         let query = AuditLogQuery::new(
             None,
@@ -423,10 +340,7 @@ mod tests {
             HashMap::from([("metadata.rk_id".to_string(), "tenant-a/rk-v2".to_string())]),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query),
-            MatchResult::NoMatch
-        ));
+        assert!(!matches_query(&event, &query));
     }
 
     #[test]
@@ -438,10 +352,7 @@ mod tests {
             HashMap::new(),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query),
-            MatchResult::Match
-        ));
+        assert!(matches_query(&event, &query));
 
         let query_before = AuditLogQuery::new(
             Some("2024-06-16T00:00:00Z".parse().unwrap()),
@@ -449,10 +360,61 @@ mod tests {
             HashMap::new(),
             None,
         );
-        assert!(matches!(
-            matches_query_result(&event, &query_before),
-            MatchResult::NoMatch
-        ));
+        assert!(!matches_query(&event, &query_before));
+    }
+
+    #[test]
+    fn audit_log_limits_use_event_time_across_concurrent_writes_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_log = |name: &str, times: &[&str]| {
+            let mut lines = String::new();
+            for time in times {
+                let event = AuditEvent {
+                    timestamp: time.parse().unwrap(),
+                    ..make_event()
+                };
+                lines.push_str(&serde_json::to_string(&event).unwrap());
+                lines.push('\n');
+            }
+            std::fs::write(dir.path().join(name), lines).unwrap();
+        };
+        write_log("audit.2024-06-15-10.log", &["2024-06-15T10:59:58Z"]);
+        write_log(
+            "audit.2024-06-15-11.log",
+            &[
+                "2024-06-15T11:00:01Z",
+                "2024-06-15T10:59:59Z",
+                "2024-06-15T10:59:55Z",
+            ],
+        );
+        let config = AuditConfig {
+            enabled: true,
+            dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        for (to, expected) in [
+            (None, ["2024-06-15T11:00:01Z", "2024-06-15T10:59:59Z"]),
+            (
+                Some("2024-06-15T11:00:00Z"),
+                ["2024-06-15T10:59:59Z", "2024-06-15T10:59:58Z"],
+            ),
+        ] {
+            let query = AuditLogQuery::new(
+                None,
+                to.map(|s| s.parse().unwrap()),
+                HashMap::new(),
+                Some(2),
+            );
+            let events = read_local_audit_logs(&config, &query, &cancel).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.timestamp)
+                    .collect::<Vec<_>>(),
+                expected.map(|s| s.parse::<DateTime<Utc>>().unwrap())
+            );
+        }
     }
 
     #[test]
