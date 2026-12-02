@@ -23,7 +23,10 @@ and asks the bridge to score stored ciphertexts against it without reading a
 plaintext vector. The same sidecar scorer also handles raw-dense recommend requests
 (`average_vector`, `best_score`, and `sum_scores`), legacy discover requests
 and universal discover/context requests with raw-dense or point-id
-target/context examples.
+target/context examples. Universal `query` and `query/groups` also accept signed
+client CKKS envelopes as recommendation, discovery, and context examples on a
+single node. The [example support table](#signed-ckks-examples-in-universal-queries)
+lists the supported strategies and metrics.
 REST/gRPC universal `query`/`query/groups` and REST/gRPC legacy
 `search`/`search/groups` nearest-neighbor requests may also provide a
 client-supplied CKKS encrypted query ciphertext envelope. Qdrant
@@ -41,8 +44,8 @@ Unsupported search/index features for CKKS ciphertext vectors in this branch:
 
 - reuse of the plaintext-vector `HNSWIndex` graph file format directly over CKKS ciphertext
 - quantization over CKKS ciphertext
-- recommend/discover/context flows that require client-supplied encrypted query
-  ciphertexts or server-side vector arithmetic over encrypted values
+- multi-example `average_vector` recommendations that include a client CKKS envelope
+- client CKKS examples in the legacy `recommend` and `discover` APIs
 - grouped lookup that requests encrypted vectors from the lookup collection
 - payload filtering over encrypted metadata
 - shard transfer or snapshot restore without matching runtime keys and OpenFHE
@@ -60,7 +63,7 @@ implementation.
 | `set_payload` / `overwrite_payload` | Supported for explicit point ids when Qdrant can bind AAD to each point id. Multi-point updates are fanned out into one encrypted operation per point; filter-based and key-path encrypted-field updates fail closed. | Same explicit-point-id limitation as server-side payload writes. Clients must provide one envelope per point/field; filter-based and key-path encrypted-field updates fail closed. | Not applicable. |
 | `update_vectors` | Not applicable. | Not applicable. | Supported for point-specific dense vector updates by writing the encrypted sidecar payload and omitting the plaintext vector update. Sparse and multi-dense encrypted vectors fail closed. |
 | Payload indexes, filters, facets, ordering, grouping, and formulas | Plaintext indexes, read/update filters, facet keys, order-by keys, group-by keys, and formula payload references over encrypted paths, parent paths, child paths, or `metadata/aes-256-gcm@v1` metadata value paths are rejected. Exact-match search can use a separate client-generated blind-index token field configured through `metadata/blind-index-hmac@v1`; encrypted content itself is not indexed. | Same policy. The opaque ciphertext field is not searchable, orderable, groupable, facetable, or usable in mutation filters as plaintext. Exact-match search requires a separate blind-index token field. | The reserved `$qdrant_sec_vectors` sidecar field is not indexable, filterable, orderable, groupable, facetable, or usable in formulas. Payload filtering/faceting over encrypted metadata is unsupported unless it uses a separate blind-index token field. |
-| `retrieve`, `scroll`, `search`, and `query` result payloads | Stored `$qdrant_sec` markers are returned raw by default. REST/gRPC `retrieve`, `scroll`, legacy `search`, batch search, universal `query`, batch query, `recommend`, batch recommend, `discover`, batch discover, and grouped result hits may use `{"encrypted_payload":"decrypted"}` to decrypt server-side payload text and metadata value AEAD fields only when runtime crypto settings are available and the caller has global manage access or collection `payload_decrypt` capability; the same mode fails closed without runtime settings or sufficient privilege. REST payload selectors may use `{"encrypted_payload":"redacted"}` to return payloads while replacing encrypted marker values with redaction sentinels. Group lookup payloads remain raw/redacted only because they may come from a different collection. | Stored `$qdrant_client_aead` markers are returned raw by default for SDK/client decryption, or redacted with the same `encrypted_payload` selector. Qdrant never decrypts client-side envelopes. | Stored vector sidecar payload envelopes are returned raw by default when payloads are requested, or redacted with the same `encrypted_payload` selector. Read/search/query/recommend/discover paths, including grouped variants, reject `with_vector=true` or selectors that request encrypted vector names; clients must request the payload sidecar instead. REST/gRPC nearest-neighbor dense-vector `search`, `search/groups`, REST/gRPC legacy client-encrypted nearest `search`, REST/gRPC legacy client-encrypted nearest `search/groups`, root direct `query`, root direct point-id nearest `query`, root direct REST/gRPC client-encrypted nearest `query`, root direct `query/groups`, root direct point-id nearest `query/groups`, root direct REST/gRPC client-encrypted nearest `query/groups`, root direct `NearestWithMmr` and `NearestWithMmr` query groups, `search/matrix`, raw-dense/point-id `recommend` (`average_vector`, `best_score`, `sum_scores`), legacy `discover` with raw-dense or point-id target/context examples, and universal `discover`/`discover groups`/`context`/`context groups` queries with raw-dense or point-id target/context examples are supported with runtime OpenFHE settings. Batch search/query/recommend/discover may mix encrypted vector names and plaintext vector names; each request is routed independently and output order is preserved. Nearest-neighbor requests may set `hnsw_ef` to use the ciphertext sidecar candidate graph for raw dense query vectors, client-encrypted query ciphertexts, and stored point-id query vectors; exact requests and non-HNSW requests use brute-force sidecar scoring. Matrix requests sample stored sidecars and score pairwise stored ciphertexts. Universal query prefetches over encrypted vector names are supported for RRF/DBSF fusion and as non-fusion candidate filters for encrypted or plaintext root queries. MMR uses query-to-candidate CKKS scores for relevance and candidate-to-candidate CKKS scores for diversity on large-better metrics. Client-encrypted query envelopes fail closed when `cluster.enabled=true` until a consensus-backed query nonce replay ledger exists. Quantization/ACORN/indexed-only search params remain unsupported. |
+| `retrieve`, `scroll`, `search`, and `query` result payloads | Stored `$qdrant_sec` markers are returned raw by default. REST/gRPC `retrieve`, `scroll`, legacy `search`, batch search, universal `query`, batch query, `recommend`, batch recommend, `discover`, batch discover, and grouped result hits may use `{"encrypted_payload":"decrypted"}` to decrypt server-side payload text and metadata value AEAD fields only when runtime crypto settings are available and the caller has global manage access or collection `payload_decrypt` capability; the same mode fails closed without runtime settings or sufficient privilege. REST payload selectors may use `{"encrypted_payload":"redacted"}` to return payloads while replacing encrypted marker values with redaction sentinels. Group lookup payloads remain raw/redacted only because they may come from a different collection. | Stored `$qdrant_client_aead` markers are returned raw by default for SDK/client decryption, or redacted with the same `encrypted_payload` selector. Qdrant never decrypts client-side envelopes. | Stored vector sidecar payload envelopes are returned raw by default when payloads are requested, or redacted with the same `encrypted_payload` selector. Read/search/query/recommend/discover paths, including grouped variants, reject `with_vector=true` or selectors that request encrypted vector names; clients must request the payload sidecar instead. REST/gRPC nearest-neighbor dense-vector `search`, `search/groups`, REST/gRPC legacy client-encrypted nearest `search`, REST/gRPC legacy client-encrypted nearest `search/groups`, root direct `query`, root direct point-id nearest `query`, root direct REST/gRPC client-encrypted nearest `query`, root direct `query/groups`, root direct point-id nearest `query/groups`, root direct REST/gRPC client-encrypted nearest `query/groups`, root direct `NearestWithMmr` and `NearestWithMmr` query groups, `search/matrix`, raw-dense/point-id `recommend` (`average_vector`, `best_score`, `sum_scores`), legacy `discover` with raw-dense or point-id target/context examples, and universal `discover`/`discover groups`/`context`/`context groups` queries with raw-dense or point-id target/context examples are supported with runtime OpenFHE settings. Universal queries and query groups also accept signed client CKKS examples as described in the [example support table](#signed-ckks-examples-in-universal-queries). Batch search/query/recommend/discover may mix encrypted vector names and plaintext vector names; each request is routed independently and output order is preserved. Nearest-neighbor requests may set `hnsw_ef` to use the ciphertext sidecar candidate graph for raw dense query vectors, client-encrypted query ciphertexts, and stored point-id query vectors; exact requests and non-HNSW requests use brute-force sidecar scoring. Matrix requests sample stored sidecars and score pairwise stored ciphertexts. Universal query prefetches over encrypted vector names are supported for RRF/DBSF fusion and as non-fusion candidate filters for encrypted or plaintext root queries. MMR uses query-to-candidate CKKS scores for relevance and candidate-to-candidate CKKS scores for diversity on large-better metrics. Client-encrypted query envelopes fail closed when `cluster.enabled=true` until a consensus-backed query nonce replay ledger exists. Quantization/ACORN/indexed-only search params remain unsupported. |
 | Snapshots | Snapshot archives are expected to contain envelopes only; payload sentinel snapshot leakage is covered by integration tests. Collection, shard, and CLI startup snapshot recover paths preflight runtime crypto settings, including missing material, wrong wrapped-RK key, and provider key-id mismatch cases. | Same stored-value behavior as server-side payloads. Qdrant cannot validate client AEAD tags without client keys. | Restore requires matching OpenFHE context/runtime material. Missing runtime instance/material/backend and invalid OpenFHE public-material preflight are covered; valid-but-different context drift is enforced by runtime capability parity and envelope `context_digest` checks when sidecars are opened/scored. |
 | Shard transfer / replication | Encrypted collection data-movement operations require matching non-secret crypto runtime capability fingerprints in peer metadata. Operations fail closed if any involved peer has missing or mismatched metadata. Automatic dead-replica recovery only proposes encrypted shard transfers from source peers with matching parity metadata. | Same policy; client-envelope verifier policy must match across nodes before encrypted transfers are allowed. | Same policy; matching OpenFHE context and metadata AEAD material must be enforced before encrypted transfers are allowed. |
 | Metadata encryption | `metadata/aes-256-gcm@v1` supports selected JSON string metadata values with `metadata-value/v1`; these values use the same server-side AEAD envelope, fail closed for plaintext indexing/filtering, and participate in `encrypted_payload:"decrypted"` reads under the same `payload_decrypt` access policy. `metadata_keys` selectors also support client-generated exact-match blind-index token fields with `metadata-exact-match-token/v1`. | Client-side metadata value encryption should use `payload/client-aead@v1` on the metadata field plus a separate blind-index token field for exact match. Qdrant stores opaque blind-index tokens and never computes them. | CKKS vector metadata sealing is separate from payload metadata value encryption. |
@@ -4470,13 +4473,13 @@ must regenerate it when retrying a request body. Qdrant also records
 `collection_id`, `vector_name`, `key_id`, `rk_id`, `rk_epoch`, and
 `query_nonce` in a bounded process-local TTL replay cache before bridge scoring,
 rejecting recent replays with an error that instructs clients to create a fresh
-envelope. The signer key is still validated and included in non-secret warning
-metadata, but it is not part of the freshness key; the same CKKS resource-key
-lineage cannot reuse a query nonce by switching signers. This is a replay guard,
-not a cluster-wide ledger. When `cluster.enabled=true`, client-supplied CKKS
-encrypted query envelopes fail closed until a consensus-backed query nonce
-ledger exists, so local replay caches are not silently treated as a distributed
-freshness guarantee. The
+envelope. Each signed example within one scoring operation needs its own nonce,
+even if two examples contain the same ciphertext. After checking all the
+signatures, Qdrant registers the nonces together. A duplicate within that
+operation or a nonce still in the cache rejects the set before any new nonce
+in it is recorded. All signers for the same resource-key lineage share this
+cache. When `cluster.enabled=true`, client-supplied CKKS encrypted query
+envelopes are rejected until a consensus-backed query nonce ledger exists. The
 `context_digest` must match the active OpenFHE public material and CKKS parameter profile for that rule,
 `slots` must match each stored sidecar envelope being scored,
 `ciphertext_sha256` must match the decoded ciphertext bytes, and `ciphertext` is
@@ -4606,6 +4609,34 @@ still fail closed for encrypted vector names. The
 clients may receive it raw when payloads are requested, but Qdrant rejects
 payload indexes, filters, ordering, grouping, facets, and formula references
 that target the sidecar field.
+
+### Signed CKKS examples in universal queries
+
+On a single node, REST and gRPC `query` and `query/groups` can score a signed
+client CKKS envelope wherever the following operations accept one. The active
+vector rule supplies the public context and allowed signers.
+
+| Operation | Signed example positions | Metrics |
+| --- | --- | --- |
+| `recommend` with `average_vector` (default) | Exactly one positive example and no negatives. Its average is the example itself. | Same as nearest search |
+| `recommend` with `best_score` or `sum_scores` | Positive examples, negative examples, or both | Dot and cosine |
+| `discover` | Target and either side of each context pair | Dot and cosine |
+| `context` | Either side of each context pair | Dot and cosine |
+
+These queries can combine signed examples with stored point IDs, and with dense
+vectors when the runtime permits plaintext queries. Each scoring source counts
+toward `crypto.ckks_scoring_source_batch_max`. For example, discovery with a
+target and two context pairs uses five sources. The legacy recommendation and
+discovery endpoints continue to accept their existing point-ID and vector inputs.
+
+For a REST recommendation, save two freshly signed `$qdrant_sec_ckks_query`
+objects for the `text` vector in `positive.json` and `negative.json`. This
+command builds the request body for `POST /collections/{collection}/points/query`.
+
+```sh
+jq -n --slurpfile pos positive.json --slurpfile neg negative.json \
+  '{using: "text", query: {recommend: {strategy: "sum_scores", positive: $pos, negative: $neg}}, limit: 5}'
+```
 
 ## OpenFHE bridge protocol
 

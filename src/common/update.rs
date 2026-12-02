@@ -15895,6 +15895,150 @@ esac
     }
 
     #[cfg(target_os = "linux")]
+    async fn assert_client_ckks_example_queries(
+        toc: &TableOfContent,
+        auth: &Auth,
+        settings: &Settings,
+    ) {
+        use segment::vector_storage::query::{ContextPair, ContextQuery, DiscoverQuery, RecoQuery};
+
+        let example = |bytes: &[u8]| {
+            VectorInputInternal::CkksEncryptedQuery(fake_ckks_client_query(bytes, 2))
+        };
+        let positive = || example(b"fake-ckks-query:2");
+        let negative = || example(b"fake-ckks-query:1");
+        let pair = || ContextPair {
+            positive: positive(),
+            negative: negative(),
+        };
+        let query_points = |query| {
+            crate::common::query::do_query_points(
+                toc,
+                "vector_docs",
+                CollectionQueryRequest {
+                    prefetch: vec![],
+                    query: Some(Query::Vector(query)),
+                    using: DEFAULT_VECTOR_NAME.into(),
+                    filter: None,
+                    score_threshold: None,
+                    limit: 1,
+                    offset: 0,
+                    params: None,
+                    with_vector: WithVector::Bool(false),
+                    with_payload: WithPayloadInterface::Bool(false),
+                    lookup_from: None,
+                },
+                None,
+                ShardSelectorInternal::All,
+                auth.clone(),
+                None,
+                HwMeasurementAcc::disposable(),
+                Some(settings),
+            )
+        };
+
+        let similarity = common::math::scaled_fast_sigmoid(9.0);
+        for (query, expected_score) in [
+            (
+                VectorQuery::RecommendAverageVector(RecoQuery::new(vec![positive()], vec![])),
+                9.0,
+            ),
+            (
+                VectorQuery::RecommendBestScore(RecoQuery::new(vec![positive()], vec![])),
+                similarity,
+            ),
+            (
+                VectorQuery::RecommendSumScores(RecoQuery::new(
+                    vec![positive()],
+                    vec![VectorInputInternal::Vector(VectorInternal::Dense(vec![
+                        1.0, 1.0,
+                    ]))],
+                )),
+                8.0,
+            ),
+            (
+                VectorQuery::Discover(DiscoverQuery::new(positive(), vec![pair()])),
+                1.0 + similarity,
+            ),
+            (VectorQuery::Context(ContextQuery::new(vec![pair()])), 1.0),
+        ] {
+            let hits = query_points(query).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, 1.into());
+            assert_eq!(hits[0].score, expected_score);
+        }
+
+        let groups = crate::common::query::do_query_point_groups(
+            toc,
+            "vector_docs",
+            CollectionQueryGroupsRequest {
+                prefetch: vec![],
+                query: Some(Query::Vector(VectorQuery::Context(ContextQuery::new(
+                    vec![ContextPair {
+                        positive: positive(),
+                        negative: VectorInputInternal::Id(2.into()),
+                    }],
+                )))),
+                using: DEFAULT_VECTOR_NAME.into(),
+                filter: None,
+                params: None,
+                score_threshold: None,
+                with_vector: WithVector::Bool(false),
+                with_payload: WithPayloadInterface::Bool(false),
+                lookup_from: None,
+                group_by: "group".parse().unwrap(),
+                group_size: 1,
+                limit: 1,
+                with_lookup: None,
+            },
+            None,
+            ShardSelectorInternal::All,
+            auth.clone(),
+            None,
+            HwMeasurementAcc::disposable(),
+            Some(settings),
+        )
+        .await
+        .unwrap();
+        assert_eq!(groups.groups.len(), 1);
+        assert_eq!(groups.groups[0].hits[0].id, 1.into());
+        assert_eq!(groups.groups[0].hits[0].score, 1.0);
+
+        let retryable = positive();
+        let invalid_average = VectorQuery::RecommendAverageVector(RecoQuery::new(
+            vec![retryable.clone(), positive()],
+            vec![],
+        ));
+        assert!(
+            query_points(invalid_average)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("average")
+        );
+        let repeated = VectorQuery::RecommendSumScores(RecoQuery::new(
+            vec![retryable.clone()],
+            vec![retryable.clone()],
+        ));
+        assert!(
+            query_points(repeated)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("nonce")
+        );
+        let valid = VectorQuery::RecommendSumScores(RecoQuery::new(vec![retryable], vec![]));
+        assert_eq!(query_points(valid.clone()).await.unwrap()[0].score, 9.0);
+        assert!(
+            query_points(valid)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("nonce")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn do_upsert_points_encrypts_payload_before_storage() {
         if std::env::var_os("QDRANT_SEC_LONG_UPDATE_TEST_STACK").is_none() {
@@ -17682,6 +17826,8 @@ esac
             assert_eq!(client_encrypted_query.len(), 1);
             assert_eq!(client_encrypted_query[0].id, 1.into());
             assert_eq!(client_encrypted_query[0].score, 9.0);
+
+            Box::pin(assert_client_ckks_example_queries(&toc, &auth, &vector_settings)).await;
 
             let client_encrypted_hnsw_query = crate::common::query::do_query_points(
                 &toc,

@@ -219,34 +219,126 @@ fn ckks_sidecar_scoring_source_batches(scoring: &CkksSidecarScoring<'_>) -> usiz
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_ckks_client_query_nonce(
+fn ckks_client_query_nonce_key(
     collection_id: &str,
     vector_name: &str,
     key_id: &str,
     rk_id: &str,
     rk_epoch: u64,
     query_nonce: &str,
-    _signature_key_id: &str,
+) -> String {
+    format!(
+        "{collection_id}\x1f{vector_name}\x1f{key_id}\x1f{rk_id}\x1f{rk_epoch}\x1f{query_nonce}"
+    )
+}
+
+fn validate_and_record_ckks_client_queries(
+    scoring: &CkksSidecarScoring<'_>,
+    collection_name: &str,
+    vector_name: &str,
     plan: &crate::common::crypto::VectorWritePlan,
 ) -> Result<(), StorageError> {
-    let key = format!(
-        "{collection_id}\x1f{vector_name}\x1f{key_id}\x1f{rk_id}\x1f{rk_epoch}\x1f{query_nonce}"
-    );
+    let sources: Box<dyn Iterator<Item = &CkksSidecarQuerySource<'_>> + '_> = match scoring {
+        CkksSidecarScoring::NearestResolved { query }
+        | CkksSidecarScoring::NearestMmr { query, .. } => Box::new(std::iter::once(query)),
+        CkksSidecarScoring::RecommendAverageVectorResolved {
+            positives,
+            negatives,
+        }
+        | CkksSidecarScoring::RecommendBestScoreResolved {
+            positives,
+            negatives,
+        }
+        | CkksSidecarScoring::RecommendSumScoresResolved {
+            positives,
+            negatives,
+        } => Box::new(positives.iter().chain(negatives)),
+        CkksSidecarScoring::DiscoverResolved { target, pairs } => {
+            Box::new(std::iter::once(target).chain(pairs.iter().flat_map(|(p, n)| [p, n])))
+        }
+        CkksSidecarScoring::ContextResolved { pairs } => {
+            Box::new(pairs.iter().flat_map(|(p, n)| [p, n]))
+        }
+        CkksSidecarScoring::Nearest { .. }
+        | CkksSidecarScoring::StoredNearest { .. }
+        | CkksSidecarScoring::RecommendBestScore { .. }
+        | CkksSidecarScoring::RecommendSumScores { .. }
+        | CkksSidecarScoring::Discover { .. }
+        | CkksSidecarScoring::Context { .. } => return Ok(()),
+    };
+    let mut keys = Vec::new();
+    for source in sources {
+        let CkksSidecarQuerySource::ClientEncrypted {
+            collection_id,
+            vector_name: envelope_vector_name,
+            key_id,
+            rk_id,
+            rk_epoch,
+            query_nonce,
+            context_digest,
+            slots,
+            ciphertext,
+            signature_alg,
+            signature_key_id,
+            signature_b64,
+        } = source
+        else {
+            continue;
+        };
+        plan.validate_client_encrypted_query(
+            collection_name,
+            vector_name,
+            collection_id,
+            envelope_vector_name,
+            key_id,
+            rk_id,
+            *rk_epoch,
+            query_nonce,
+            context_digest,
+            *slots,
+            ciphertext,
+            signature_alg,
+            signature_key_id,
+            signature_b64,
+        )?
+        .ok_or_else(ckks_search_plan_lost_rule_error)?;
+        keys.push(ckks_client_query_nonce_key(
+            collection_id,
+            envelope_vector_name,
+            key_id,
+            rk_id,
+            *rk_epoch,
+            query_nonce,
+        ));
+    }
+    record_ckks_client_query_nonces(keys, plan)
+}
+
+fn record_ckks_client_query_nonces(
+    keys: Vec<String>,
+    plan: &crate::common::crypto::VectorWritePlan,
+) -> Result<(), StorageError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let max_entries = plan.ckks_query_nonce_replay_cache_max_entries();
+    if keys.len() > max_entries {
+        return Err(StorageError::bad_input(
+            "encrypted query uses more client envelopes than the nonce replay cache can hold",
+        ));
+    }
     let mut cache = CKKS_CLIENT_QUERY_NONCE_REPLAY_CACHE.lock().map_err(|_| {
         StorageError::service_error("CKKS client query nonce replay cache mutex was poisoned")
     })?;
-    if cache.record(
-        key,
+    if cache.record_batch(
+        keys,
         Instant::now(),
         plan.ckks_query_nonce_replay_ttl(),
-        plan.ckks_query_nonce_replay_cache_max_entries(),
+        max_entries,
     ) {
         return Ok(());
     }
-
     log::warn!("rejected replayed client CKKS query nonce for encrypted vector query");
-
     Err(StorageError::bad_input(
         "encrypted query nonce was already used recently; regenerate the client-side CKKS query envelope with a fresh query_nonce before retrying",
     ))
@@ -284,19 +376,30 @@ struct CkksClientQueryNonceReplayCache {
 }
 
 impl CkksClientQueryNonceReplayCache {
-    fn record(&mut self, key: String, now: Instant, ttl: Duration, max_entries: usize) -> bool {
+    fn record_batch(
+        &mut self,
+        mut keys: Vec<String>,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) -> bool {
         self.prune(now);
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|expires_at| *expires_at > now)
+        keys.sort_unstable();
+        if keys.windows(2).any(|pair| pair[0] == pair[1])
+            || keys.iter().any(|key| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|expires_at| *expires_at > now)
+            })
         {
             return false;
         }
 
         let expires_at = now + ttl;
-        self.entries.insert(key.clone(), expires_at);
-        self.order.push_back((key, expires_at));
+        for key in keys {
+            self.entries.insert(key.clone(), expires_at);
+            self.order.push_back((key, expires_at));
+        }
         while self.entries.len() > max_entries {
             let Some((old_key, old_expires_at)) = self.order.pop_front() else {
                 break;
@@ -327,12 +430,6 @@ impl CkksClientQueryNonceReplayCache {
             }
         }
     }
-}
-
-#[cfg(test)]
-fn clear_ckks_client_query_nonce_replay_cache_for_tests() {
-    *CKKS_CLIENT_QUERY_NONCE_REPLAY_CACHE.lock().unwrap() =
-        CkksClientQueryNonceReplayCache::default();
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1191,59 +1288,7 @@ async fn ckks_vector_search_points_with_scoring(
             Order::LargeBetter
         }
     };
-    let source_batches = ckks_sidecar_scoring_source_batches(&scoring);
-    let source_batch_max = plan.ckks_scoring_source_batch_max();
-    if source_batches > source_batch_max {
-        return Err(StorageError::bad_input(format!(
-            "encrypted vector CKKS query uses {source_batches} scoring source batches; maximum is {source_batch_max}",
-        )));
-    }
-    if let CkksSidecarScoring::NearestResolved {
-        query:
-            CkksSidecarQuerySource::ClientEncrypted {
-                collection_id,
-                vector_name: envelope_vector_name,
-                key_id,
-                rk_id,
-                rk_epoch,
-                query_nonce,
-                context_digest,
-                slots,
-                ciphertext,
-                signature_alg,
-                signature_key_id,
-                signature_b64,
-            },
-    } = &scoring
-    {
-        plan.validate_client_encrypted_query(
-            collection_name,
-            vector_name,
-            collection_id,
-            envelope_vector_name,
-            key_id,
-            rk_id,
-            *rk_epoch,
-            query_nonce,
-            context_digest,
-            *slots,
-            ciphertext,
-            signature_alg,
-            signature_key_id,
-            signature_b64,
-        )?
-        .ok_or_else(ckks_search_plan_lost_rule_error)?;
-        record_ckks_client_query_nonce(
-            collection_id,
-            envelope_vector_name,
-            key_id,
-            rk_id,
-            *rk_epoch,
-            query_nonce,
-            signature_key_id,
-            plan,
-        )?;
-    }
+    check_ckks_scoring_source_budget(ckks_sidecar_scoring_source_batches(&scoring), plan)?;
     let with_vector = with_vector.unwrap_or_default();
     if with_vector.is_enabled() {
         return Err(StorageError::bad_input(
@@ -1274,6 +1319,7 @@ async fn ckks_vector_search_points_with_scoring(
             "encrypted vector HNSW sidecar search currently supports only dense, client-encrypted, or point-id nearest-neighbor queries",
         ));
     }
+    validate_and_record_ckks_client_queries(&scoring, collection_name, vector_name, plan)?;
     if let Some(hnsw_ef) = hnsw_ef
         && filter.is_none()
         && read_consistency.is_none()
@@ -6621,10 +6667,42 @@ async fn ckks_context_query_as_scoring<'a>(
     Ok(CkksSidecarScoring::ContextResolved { pairs })
 }
 
-fn vector_inputs_contain_point_id(inputs: &[VectorInputInternal]) -> bool {
-    inputs
-        .iter()
-        .any(|input| matches!(input, VectorInputInternal::Id(_)))
+// Check the count before decoding ciphertexts or retrieving point-ID examples.
+fn check_ckks_client_example_request(
+    query: Option<&Query>,
+    plan: &crate::common::crypto::VectorWritePlan,
+) -> Result<(), StorageError> {
+    let Some(Query::Vector(query)) = query else {
+        return Ok(());
+    };
+    if !query
+        .flat_iter()
+        .any(|input| matches!(input, VectorInputInternal::CkksEncryptedQuery(_)))
+    {
+        return Ok(());
+    }
+    plan.require_cluster_wide_ckks_query_nonce_ledger()?;
+    if let VectorQuery::RecommendAverageVector(recommend) = query
+        && (recommend.positives.len() != 1 || !recommend.negatives.is_empty())
+    {
+        return Err(StorageError::bad_input(
+            "a client CKKS average_vector recommendation requires a single positive example and no negatives; use best_score or sum_scores for multiple examples",
+        ));
+    }
+    check_ckks_scoring_source_budget(query.flat_iter().count(), plan)
+}
+
+fn check_ckks_scoring_source_budget(
+    source_batches: usize,
+    plan: &crate::common::crypto::VectorWritePlan,
+) -> Result<(), StorageError> {
+    let source_batch_max = plan.ckks_scoring_source_batch_max();
+    if source_batches > source_batch_max {
+        return Err(StorageError::bad_input(format!(
+            "encrypted vector CKKS query uses {source_batches} scoring source batches; maximum is {source_batch_max}",
+        )));
+    }
+    Ok(())
 }
 
 fn reco_query_single_positive_point_id(
@@ -6642,8 +6720,12 @@ fn reco_query_single_positive_point_id(
 fn reco_query_needs_sidecar_resolution(
     recommend: &segment::vector_storage::query::RecoQuery<VectorInputInternal>,
 ) -> bool {
-    vector_inputs_contain_point_id(&recommend.positives)
-        || vector_inputs_contain_point_id(&recommend.negatives)
+    recommend.flat_iter().any(|input| {
+        matches!(
+            input,
+            VectorInputInternal::Id(_) | VectorInputInternal::CkksEncryptedQuery(_)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6687,6 +6769,14 @@ async fn ckks_reco_query_as_scoring<'a>(
     timeout: Option<Duration>,
     hw_measurement_acc: HwMeasurementAcc,
 ) -> Result<CkksSidecarScoring<'a>, StorageError> {
+    // The average of one positive example is the example itself, for every distance.
+    if matches!(strategy, RecommendStrategy::AverageVector)
+        && let [VectorInputInternal::CkksEncryptedQuery(input)] = recommend.positives.as_slice()
+        && recommend.negatives.is_empty()
+    {
+        let query = ckks_client_encrypted_query_source(vector_name, input)?;
+        return Ok(CkksSidecarScoring::NearestResolved { query });
+    }
     let positives = vector_inputs_as_ckks_query_sources(
         collection,
         vector_name,
@@ -6961,6 +7051,9 @@ pub async fn do_query_batch_points(
                 let root_uses_encrypted_vector = plan.contains_vector_name(&request.using);
                 if let Some(err) = plan.private_hnsw_oram_api_required_error(&request.using) {
                     return Err(err);
+                }
+                if root_uses_encrypted_vector {
+                    check_ckks_client_example_request(request.query.as_ref(), &plan)?;
                 }
                 let mut prefetches = request.prefetch.iter().collect::<Vec<_>>();
                 let mut has_encrypted_prefetch = false;
@@ -7707,6 +7800,9 @@ async fn try_ckks_vector_query_groups(
     let root_uses_encrypted_vector = plan.contains_vector_name(&request.using);
     if let Some(err) = plan.private_hnsw_oram_api_required_error(&request.using) {
         return Err(err);
+    }
+    if root_uses_encrypted_vector {
+        check_ckks_client_example_request(request.query.as_ref(), &plan)?;
     }
     if has_encrypted_prefetch {
         if let Some(Query::Fusion(fusion)) = &request.query {
@@ -12412,9 +12508,44 @@ mod tests {
         assert!(!rendered.contains("encrypted vector '"));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_ckks_client_query_nonce(
+        collection_id: &str,
+        vector_name: &str,
+        key_id: &str,
+        rk_id: &str,
+        rk_epoch: u64,
+        query_nonce: &str,
+        _signature_key_id: &str,
+        plan: &crate::common::crypto::VectorWritePlan,
+    ) -> Result<(), StorageError> {
+        let key = ckks_client_query_nonce_key(
+            collection_id,
+            vector_name,
+            key_id,
+            rk_id,
+            rk_epoch,
+            query_nonce,
+        );
+        record_ckks_client_query_nonces(vec![key], plan)
+    }
+
+    #[test]
+    fn ckks_client_nonce_batch_reservation_is_atomic() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let mut cache = CkksClientQueryNonceReplayCache::default();
+        let keys = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
+        assert!(cache.record_batch(keys(&["used"]), now, ttl, 2));
+        assert!(!cache.record_batch(keys(&["fresh", "used"]), now, ttl, 2));
+        assert!(!cache.record_batch(keys(&["fresh", "fresh"]), now, ttl, 2));
+        assert!(cache.record_batch(keys(&["fresh", "other"]), now, ttl, 2));
+        assert!(!cache.record_batch(keys(&["fresh"]), now, ttl, 2));
+        assert!(!cache.record_batch(keys(&["other"]), now, ttl, 2));
+    }
+
     #[test]
     fn ckks_client_query_nonce_replay_cache_rejects_recent_reuse() {
-        clear_ckks_client_query_nonce_replay_cache_for_tests();
         let plan = crate::common::crypto::VectorWritePlan::empty_for_test();
 
         record_ckks_client_query_nonce(
@@ -12494,7 +12625,6 @@ mod tests {
 
     #[test]
     fn ckks_client_query_nonce_replay_cache_rejects_same_nonce_across_signers() {
-        clear_ckks_client_query_nonce_replay_cache_for_tests();
         let plan = crate::common::crypto::VectorWritePlan::empty_for_test();
 
         record_ckks_client_query_nonce(
