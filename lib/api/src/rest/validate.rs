@@ -18,9 +18,6 @@ const CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN: usize = 43;
 const CKKS_ENCRYPTED_QUERY_SHA256_B64_LEN: usize = 43;
 const CKKS_ENCRYPTED_QUERY_NONCE_B64_LEN: usize = 16;
 const CKKS_ENCRYPTED_QUERY_SIGNATURE_B64_LEN: usize = 86;
-const CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
-const CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES: usize =
-    (CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES + 2) / 3 * 4;
 
 impl Validate for NamedVectorStruct {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
@@ -35,10 +32,7 @@ impl Validate for NamedVectorStruct {
 
 impl Validate for NamedCkksEncryptedQueryVector {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
-        CkksEncryptedQueryVector {
-            envelope: self.envelope.clone(),
-        }
-        .validate()
+        self.envelope.validate()
     }
 }
 
@@ -85,61 +79,67 @@ impl Validate for VectorInput {
 
 impl Validate for CkksEncryptedQueryVector {
     fn validate(&self) -> Result<(), validator::ValidationErrors> {
+        self.envelope.validate()
+    }
+}
+
+impl Validate for super::CkksEncryptedQueryVectorEnvelope {
+    fn validate(&self) -> Result<(), validator::ValidationErrors> {
         let mut errors = ValidationErrors::new();
-        if self.envelope.version != 1 {
+        if self.version != 1 {
             errors.add(
                 "version",
                 ValidationError::new("unsupported_ckks_encrypted_query_version"),
             );
         }
-        if self.envelope.scheme != CKKS_ENCRYPTED_QUERY_SCHEME {
+        if self.scheme != CKKS_ENCRYPTED_QUERY_SCHEME {
             errors.add(
                 "scheme",
                 ValidationError::new("unsupported_ckks_encrypted_query_scheme"),
             );
         }
-        if self.envelope.security_profile != CKKS_ENCRYPTED_QUERY_SECURITY_PROFILE {
+        if self.security_profile != CKKS_ENCRYPTED_QUERY_SECURITY_PROFILE {
             errors.add(
                 "security_profile",
                 ValidationError::new("unsupported_ckks_encrypted_query_security_profile"),
             );
         }
-        if self.envelope.collection_id.is_empty() {
+        if self.collection_id.is_empty() {
             errors.add(
                 "collection_id",
                 ValidationError::new("empty_ckks_encrypted_query_collection_id"),
             );
         }
-        if self.envelope.key_id.is_empty() {
+        if self.key_id.is_empty() {
             errors.add(
                 "key_id",
                 ValidationError::new("empty_ckks_encrypted_query_key_id"),
             );
         }
-        if self.envelope.rk_id.is_empty() {
+        if self.rk_id.is_empty() {
             errors.add(
                 "rk_id",
                 ValidationError::new("empty_ckks_encrypted_query_rk_id"),
             );
         }
-        if self.envelope.rk_epoch == 0 {
+        if self.rk_epoch == 0 {
             errors.add(
                 "rk_epoch",
                 ValidationError::new("empty_ckks_encrypted_query_rk_epoch"),
             );
         }
-        if self.envelope.query_nonce.is_empty() {
+        if self.query_nonce.is_empty() {
             errors.add(
                 "query_nonce",
                 ValidationError::new("empty_ckks_encrypted_query_nonce"),
             );
-        } else if self.envelope.query_nonce.len() != CKKS_ENCRYPTED_QUERY_NONCE_B64_LEN {
+        } else if self.query_nonce.len() != CKKS_ENCRYPTED_QUERY_NONCE_B64_LEN {
             errors.add(
                 "query_nonce",
                 ValidationError::new("invalid_ckks_encrypted_query_nonce_length"),
             );
         } else if BASE64URL_NOPAD
-            .decode(self.envelope.query_nonce.as_bytes())
+            .decode(self.query_nonce.as_bytes())
             .map(|nonce| nonce.len() != 12)
             .unwrap_or(true)
         {
@@ -148,30 +148,30 @@ impl Validate for CkksEncryptedQueryVector {
                 ValidationError::new("invalid_ckks_encrypted_query_nonce_base64url"),
             );
         }
-        if self.envelope.signature.alg != "ed25519" {
+        if self.signature.alg != "ed25519" {
             errors.add(
                 "signature.alg",
                 ValidationError::new("unsupported_ckks_encrypted_query_signature_alg"),
             );
         }
-        if self.envelope.signature.key_id.is_empty() {
+        if self.signature.key_id.is_empty() {
             errors.add(
                 "signature.key_id",
                 ValidationError::new("empty_ckks_encrypted_query_signature_key_id"),
             );
         }
-        if self.envelope.signature.sig.is_empty() {
+        if self.signature.sig.is_empty() {
             errors.add(
                 "signature.sig",
                 ValidationError::new("empty_ckks_encrypted_query_signature"),
             );
-        } else if self.envelope.signature.sig.len() != CKKS_ENCRYPTED_QUERY_SIGNATURE_B64_LEN {
+        } else if self.signature.sig.len() != CKKS_ENCRYPTED_QUERY_SIGNATURE_B64_LEN {
             errors.add(
                 "signature.sig",
                 ValidationError::new("invalid_ckks_encrypted_query_signature_length"),
             );
         } else if BASE64URL_NOPAD
-            .decode(self.envelope.signature.sig.as_bytes())
+            .decode(self.signature.sig.as_bytes())
             .map(|signature| signature.len() != 64)
             .unwrap_or(true)
         {
@@ -180,19 +180,18 @@ impl Validate for CkksEncryptedQueryVector {
                 ValidationError::new("invalid_ckks_encrypted_query_signature_base64url"),
             );
         }
-        if self.envelope.context_digest.is_empty() {
+        if self.context_digest.is_empty() {
             errors.add(
                 "context_digest",
                 ValidationError::new("empty_ckks_encrypted_query_context_digest"),
             );
-        } else if self.envelope.context_digest.len() != CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN
-        {
+        } else if self.context_digest.len() != CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN {
             errors.add(
                 "context_digest",
                 ValidationError::new("invalid_ckks_encrypted_query_context_digest_length"),
             );
         } else {
-            match BASE64URL_NOPAD.decode(self.envelope.context_digest.as_bytes()) {
+            match BASE64URL_NOPAD.decode(self.context_digest.as_bytes()) {
                 Ok(decoded) if decoded.len() == 32 => {}
                 Ok(_) => errors.add(
                     "context_digest",
@@ -204,24 +203,24 @@ impl Validate for CkksEncryptedQueryVector {
                 ),
             }
         }
-        if self.envelope.slots == 0 {
+        if self.slots == 0 {
             errors.add(
                 "slots",
                 ValidationError::new("empty_ckks_encrypted_query_slots"),
             );
         }
-        if self.envelope.ciphertext_sha256.is_empty() {
+        if self.ciphertext_sha256.is_empty() {
             errors.add(
                 "ciphertext_sha256",
                 ValidationError::new("empty_ckks_encrypted_query_ciphertext_sha256"),
             );
-        } else if self.envelope.ciphertext_sha256.len() != CKKS_ENCRYPTED_QUERY_SHA256_B64_LEN {
+        } else if self.ciphertext_sha256.len() != CKKS_ENCRYPTED_QUERY_SHA256_B64_LEN {
             errors.add(
                 "ciphertext_sha256",
                 ValidationError::new("invalid_ckks_encrypted_query_ciphertext_sha256_length"),
             );
         } else {
-            match BASE64URL_NOPAD.decode(self.envelope.ciphertext_sha256.as_bytes()) {
+            match BASE64URL_NOPAD.decode(self.ciphertext_sha256.as_bytes()) {
                 Ok(decoded) if decoded.len() == 32 => {}
                 Ok(_) => errors.add(
                     "ciphertext_sha256",
@@ -235,29 +234,8 @@ impl Validate for CkksEncryptedQueryVector {
                 ),
             }
         }
-        if self.envelope.ciphertext.is_empty() {
-            errors.add(
-                "ciphertext",
-                ValidationError::new("empty_ckks_encrypted_query_ciphertext"),
-            );
-        } else if self.envelope.ciphertext.len() > CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES
-        {
-            errors.add(
-                "ciphertext",
-                ValidationError::new("oversized_ckks_encrypted_query_ciphertext"),
-            );
-        } else {
-            match BASE64URL_NOPAD.decode(self.envelope.ciphertext.as_bytes()) {
-                Ok(decoded) if decoded.len() <= CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES => {}
-                Ok(_) => errors.add(
-                    "ciphertext",
-                    ValidationError::new("oversized_ckks_encrypted_query_ciphertext"),
-                ),
-                Err(_) => errors.add(
-                    "ciphertext",
-                    ValidationError::new("invalid_ckks_encrypted_query_ciphertext_base64url"),
-                ),
-            }
+        if let Err(error) = crate::ckks_query::validate_ciphertext(&self.ciphertext) {
+            errors.add("ciphertext", error);
         }
         if errors.is_empty() {
             Ok(())
@@ -500,6 +478,7 @@ mod tests {
     use validator::Validate;
 
     use super::*;
+    use crate::ckks_query::CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES;
     use crate::rest::{
         CkksEncryptedQueryVectorEnvelope, Prefetch, QueryBaseGroupRequest, QueryGroupsRequest,
         QueryGroupsRequestInternal, QueryRequest, QueryRequestBatch, QueryRequestInternal,

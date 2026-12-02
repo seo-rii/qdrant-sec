@@ -16,9 +16,6 @@ const CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN: usize = 43;
 const CKKS_ENCRYPTED_QUERY_SHA256_B64_LEN: usize = 43;
 const CKKS_ENCRYPTED_QUERY_NONCE_B64_LEN: usize = 16;
 const CKKS_ENCRYPTED_QUERY_SIGNATURE_B64_LEN: usize = 86;
-const CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
-const CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES: usize =
-    (CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES + 2) / 3 * 4;
 
 pub trait ValidateExt {
     fn validate(&self) -> Result<(), ValidationErrors>;
@@ -554,30 +551,9 @@ impl Validate for grpc::CkksEncryptedQueryVector {
                 ),
             }
         }
-        if self.ciphertext.is_empty() {
-            errors.add(
-                "ciphertext",
-                ValidationError::new("empty_ckks_encrypted_query_ciphertext"),
-            );
-        } else if self.ciphertext.len() > CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES {
-            errors.add(
-                "ciphertext",
-                ValidationError::new("oversized_ckks_encrypted_query_ciphertext"),
-            );
-        } else {
-            match BASE64URL_NOPAD.decode(self.ciphertext.as_bytes()) {
-                Ok(decoded) if decoded.len() <= CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_BYTES => {}
-                Ok(_) => errors.add(
-                    "ciphertext",
-                    ValidationError::new("oversized_ckks_encrypted_query_ciphertext"),
-                ),
-                Err(_) => errors.add(
-                    "ciphertext",
-                    ValidationError::new("invalid_ckks_encrypted_query_ciphertext_base64url"),
-                ),
-            }
+        if let Err(error) = crate::ckks_query::validate_ciphertext(&self.ciphertext) {
+            errors.add("ciphertext", error);
         }
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -721,10 +697,8 @@ mod tests {
     use data_encoding::BASE64URL_NOPAD;
     use validator::Validate;
 
-    use super::{
-        CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES,
-        CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN,
-    };
+    use super::CKKS_ENCRYPTED_QUERY_CONTEXT_DIGEST_B64_LEN;
+    use crate::ckks_query::CKKS_ENCRYPTED_QUERY_CIPHERTEXT_MAX_ENCODED_BYTES;
     use crate::grpc::qdrant::{
         CkksEncryptedQueryVector, CreateCollection, CreateFieldIndexCollection, GeoLineString,
         GeoPoint, GeoPolygon, PrefetchQuery, Query, QueryBatchPoints, QueryPointGroups,
