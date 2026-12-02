@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use data_encoding::BASE64URL_NOPAD;
 use fs_err as fs;
-use qdrant_sec::CommandOpenFheBackend;
 use qdrant_sec::vector::CkksPlaintextQueryScoreBatchItem;
 use qdrant_sec::{
     AeadCipher, CKKS_PROFILE_OPENFHE_128_N16384_D4_SCALE50,
@@ -25,8 +24,8 @@ use qdrant_sec::{
     CkksPlaintextQueryScoreBatchInput, CkksPlaintextQueryScoreInput, CkksPublicMaterial,
     CkksQueryEncryptionInput, CkksVectorBackend, CkksVectorBatchItem, CkksVectorEncryptor,
     CkksVectorSidecarDeleteTarget, ClientCkksVectorSignatureVerification,
-    ClientCkksVectorValidationContext, ENCRYPTED_CKKS_VECTOR_MARKER, EncryptedCkksVector,
-    EncryptionContext, EncryptionError, SecretKey, VerifiedCkksVector,
+    ClientCkksVectorValidationContext, CommandOpenFheBackend, ENCRYPTED_CKKS_VECTOR_MARKER,
+    EncryptedCkksVector, EncryptionContext, EncryptionError, SecretKey, VerifiedCkksVector,
     ckks_vector_sidecar_envelope_key, ckks_vector_verified_sidecar_delete_key,
     client_ckks_vector_signature_message, validate_client_ckks_vector_payload_value_for_runtime,
 };
@@ -3170,12 +3169,14 @@ fn command_openfhe_backend_timeout_does_not_wait_for_stdout_holder() {
     let script_path = dir.path().join("stdout-held-openfhe-bridge.sh");
     fs::write(
         &script_path,
-        r"#!/usr/bin/env bash
+        r#"#!/usr/bin/env bash
 set -euo pipefail
+IFS= read -r _warmup
+sleep 30 &
+printf '{"version":1,"security_profile":"ckks-128-n16384-d4-scale50","ciphertext":"YQ"}\n'
 IFS= read -r _request
-(sleep 2) &
-sleep 10
-",
+wait
+"#,
     )
     .unwrap();
     let mut permissions = fs::metadata(&script_path).unwrap().permissions();
@@ -3184,7 +3185,7 @@ sleep 10
 
     let backend = test_bash_backend()
         .with_args([script_path.display().to_string()])
-        .with_timeout(Duration::from_millis(50));
+        .with_timeout(Duration::from_secs(2));
     let encryptor = test_ckks_encryptor(
         "tenant-a:ckks",
         "embedding",
@@ -3194,13 +3195,25 @@ sleep 10
     )
     .unwrap();
 
+    // The warm-up confirms the worker has spawned the stdout holder. Time only the
+    // unanswered request so executable validation and process startup are excluded.
+    encryptor
+        .encrypt("docs", "warmup", &public_material(), &[1.0])
+        .expect("bridge should acknowledge warm-up after starting its stdout holder");
     let started = Instant::now();
     let err = encryptor
         .encrypt("docs", "point-1", &public_material(), &[1.0])
         .unwrap_err();
 
-    assert!(matches!(err, CkksError::Backend(message) if message.contains("timed out")));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&err, CkksError::Backend(message) if message.contains("timed out")),
+        "expected a response timeout, got {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "response timeout took {elapsed:?} with a 30-second stdout holder"
+    );
 }
 
 #[cfg(target_os = "linux")]
