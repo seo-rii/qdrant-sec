@@ -6987,7 +6987,7 @@ fn ckks_prefetch_candidate_filter(sources: &[Vec<ScoredPoint>]) -> Option<Filter
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn do_query_batch_points(
+pub fn do_query_batch_points(
     toc: &TableOfContent,
     collection_name: &str,
     requests: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,
@@ -6996,7 +6996,7 @@ pub async fn do_query_batch_points(
     timeout: Option<Duration>,
     hw_measurement_acc: HwMeasurementAcc,
     runtime_settings: Option<&Settings>,
-) -> Result<Vec<Vec<ScoredPoint>>, StorageError> {
+) -> impl Future<Output = Result<Vec<Vec<ScoredPoint>>, StorageError>> {
     do_query_batch_points_with_references(
         toc,
         collection_name,
@@ -7008,7 +7008,6 @@ pub async fn do_query_batch_points(
         runtime_settings,
         QueryReferences::Collect,
     )
-    .await
 }
 
 #[derive(Clone, Copy)]
