@@ -351,6 +351,7 @@ crypto:
   # signed query nonce within this window is rejected before bridge scoring.
   ckks_query_nonce_replay_ttl_secs: 300
   # Maximum process-local client CKKS query nonce replay entries retained.
+  # When full, new signed queries are rate-limited until expired entries free space.
   ckks_query_nonce_replay_cache_max_entries: 100000
   instances: {}
   materials: {}

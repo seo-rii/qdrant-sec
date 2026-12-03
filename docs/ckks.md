@@ -4478,7 +4478,10 @@ even if two examples contain the same ciphertext. After checking all the
 signatures, Qdrant registers the nonces together. A duplicate within that
 operation or a nonce still in the cache rejects the set before any new nonce
 in it is recorded. All signers for the same resource-key lineage share this
-cache. When `cluster.enabled=true`, client-supplied CKKS encrypted query
+cache. Each nonce is retained for its configured TTL while the process is
+running. At capacity, a signed query that needs additional entries receives a
+rate-limit error with a retry delay based on when enough entries will expire.
+When `cluster.enabled=true`, client-supplied CKKS encrypted query
 envelopes are rejected until a consensus-backed query nonce ledger exists. The
 `context_digest` must match the active OpenFHE public material and CKKS parameter profile for that rule,
 `slots` must match each stored sidecar envelope being scored,

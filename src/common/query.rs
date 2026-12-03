@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::fs::DirBuilder;
 use std::fs::{self, OpenOptions};
@@ -337,18 +337,29 @@ fn record_ckks_client_query_nonces(
     let mut cache = CKKS_CLIENT_QUERY_NONCE_REPLAY_CACHE.lock().map_err(|_| {
         StorageError::service_error("CKKS client query nonce replay cache mutex was poisoned")
     })?;
-    if cache.record_batch(
+    match cache.record_batch(
         keys,
         Instant::now(),
         plan.ckks_query_nonce_replay_ttl(),
         max_entries,
     ) {
-        return Ok(());
+        Ok(()) => Ok(()),
+        Err(CkksNonceReservationError::Replay) => {
+            log::warn!("rejected replayed client CKKS query nonce for encrypted vector query");
+            Err(StorageError::bad_input(
+                "encrypted query nonce was already used recently; regenerate the client-side CKKS query envelope with a fresh query_nonce before retrying",
+            ))
+        }
+        Err(CkksNonceReservationError::Full { retry_after }) => {
+            Err(StorageError::rate_limit_exceeded(
+                "CKKS client query nonce replay cache is full",
+                retry_after,
+            ))
+        }
+        Err(CkksNonceReservationError::InvalidTtl) => Err(StorageError::service_error(
+            "CKKS client query nonce replay TTL is out of range",
+        )),
     }
-    log::warn!("rejected replayed client CKKS query nonce for encrypted vector query");
-    Err(StorageError::bad_input(
-        "encrypted query nonce was already used recently; regenerate the client-side CKKS query envelope with a fresh query_nonce before retrying",
-    ))
 }
 
 const CKKS_SIDECAR_HNSW_GRAPH_CACHE_CAPACITY: usize = 16;
@@ -376,10 +387,17 @@ static CKKS_SIDECAR_HNSW_GRAPH_CACHE: LazyLock<Mutex<CkksSidecarHnswGraphCache>>
 static CKKS_CLIENT_QUERY_NONCE_REPLAY_CACHE: LazyLock<Mutex<CkksClientQueryNonceReplayCache>> =
     LazyLock::new(|| Mutex::new(CkksClientQueryNonceReplayCache::default()));
 
+#[derive(Debug, PartialEq, Eq)]
+enum CkksNonceReservationError {
+    Replay,
+    Full { retry_after: Option<Duration> },
+    InvalidTtl,
+}
+
 #[derive(Default)]
 struct CkksClientQueryNonceReplayCache {
-    entries: HashMap<String, Instant>,
-    order: VecDeque<(String, Instant)>,
+    entries: HashSet<String>,
+    expirations: BTreeMap<Instant, Vec<String>>,
 }
 
 impl CkksClientQueryNonceReplayCache {
@@ -389,50 +407,47 @@ impl CkksClientQueryNonceReplayCache {
         now: Instant,
         ttl: Duration,
         max_entries: usize,
-    ) -> bool {
+    ) -> Result<(), CkksNonceReservationError> {
         self.prune(now);
         keys.sort_unstable();
         if keys.windows(2).any(|pair| pair[0] == pair[1])
-            || keys.iter().any(|key| {
-                self.entries
-                    .get(key)
-                    .is_some_and(|expires_at| *expires_at > now)
-            })
+            || keys.iter().any(|key| self.entries.contains(key))
         {
-            return false;
+            return Err(CkksNonceReservationError::Replay);
         }
 
-        let expires_at = now + ttl;
-        for key in keys {
-            self.entries.insert(key.clone(), expires_at);
-            self.order.push_back((key, expires_at));
+        let mut slots_needed = self
+            .entries
+            .len()
+            .saturating_add(keys.len())
+            .saturating_sub(max_entries);
+        if slots_needed > 0 {
+            let retry_after = self.expirations.iter().find_map(|(expires_at, expiring)| {
+                slots_needed = slots_needed.saturating_sub(expiring.len());
+                (slots_needed == 0).then(|| expires_at.duration_since(now))
+            });
+            return Err(CkksNonceReservationError::Full { retry_after });
         }
-        while self.entries.len() > max_entries {
-            let Some((old_key, old_expires_at)) = self.order.pop_front() else {
-                break;
-            };
-            if self
-                .entries
-                .get(&old_key)
-                .is_some_and(|expires_at| *expires_at == old_expires_at)
-            {
-                self.entries.remove(&old_key);
-            }
-        }
-        true
+
+        let expires_at = now
+            .checked_add(ttl)
+            .ok_or(CkksNonceReservationError::InvalidTtl)?;
+        self.entries.extend(keys.iter().cloned());
+        self.expirations.entry(expires_at).or_default().extend(keys);
+        Ok(())
     }
 
     fn prune(&mut self, now: Instant) {
-        while let Some((key, expires_at)) = self.order.front().cloned() {
-            if expires_at > now {
-                break;
-            }
-            self.order.pop_front();
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|current| *current == expires_at)
-            {
+        while self
+            .expirations
+            .first_key_value()
+            .is_some_and(|(expires_at, _)| *expires_at <= now)
+        {
+            let (_, expired) = self
+                .expirations
+                .pop_first()
+                .expect("checked that an entry exists");
+            for key in expired {
                 self.entries.remove(&key);
             }
         }
@@ -12800,12 +12815,69 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let mut cache = CkksClientQueryNonceReplayCache::default();
         let keys = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
-        assert!(cache.record_batch(keys(&["used"]), now, ttl, 2));
-        assert!(!cache.record_batch(keys(&["fresh", "used"]), now, ttl, 2));
-        assert!(!cache.record_batch(keys(&["fresh", "fresh"]), now, ttl, 2));
-        assert!(cache.record_batch(keys(&["fresh", "other"]), now, ttl, 2));
-        assert!(!cache.record_batch(keys(&["fresh"]), now, ttl, 2));
-        assert!(!cache.record_batch(keys(&["other"]), now, ttl, 2));
+        assert_eq!(cache.record_batch(keys(&["used"]), now, ttl, 2), Ok(()));
+        assert_eq!(
+            cache.record_batch(keys(&["fresh", "used"]), now, ttl, 2),
+            Err(CkksNonceReservationError::Replay),
+        );
+        assert_eq!(
+            cache.record_batch(keys(&["fresh", "fresh"]), now, ttl, 2),
+            Err(CkksNonceReservationError::Replay),
+        );
+        assert_eq!(
+            cache.record_batch(keys(&["fresh", "other"]), now, ttl, 2),
+            Err(CkksNonceReservationError::Full {
+                retry_after: Some(ttl)
+            }),
+        );
+        assert_eq!(
+            cache.record_batch(keys(&["used"]), now, ttl, 2),
+            Err(CkksNonceReservationError::Replay),
+        );
+        assert_eq!(cache.record_batch(keys(&["fresh"]), now, ttl, 2), Ok(()));
+        assert_eq!(
+            cache.record_batch(keys(&["fresh"]), now, ttl, 2),
+            Err(CkksNonceReservationError::Replay),
+        );
+    }
+
+    #[test]
+    fn ckks_client_nonce_reservation_waits_for_enough_expirations() {
+        let now = Instant::now();
+        let short = Duration::from_secs(15);
+        let long = Duration::from_secs(60);
+        let mut cache = CkksClientQueryNonceReplayCache::default();
+        let keys = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
+        assert_eq!(cache.record_batch(keys(&["first"]), now, long, 2), Ok(()));
+        assert_eq!(cache.record_batch(keys(&["second"]), now, short, 2), Ok(()));
+        assert_eq!(
+            cache.record_batch(keys(&["third", "fourth"]), now, short, 2),
+            Err(CkksNonceReservationError::Full {
+                retry_after: Some(long)
+            }),
+        );
+        assert_eq!(
+            cache.record_batch(keys(&["second"]), now + short, long, 2),
+            Ok(()),
+        );
+        assert_eq!(
+            cache.record_batch(keys(&["third"]), now + long, long, 2),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn ckks_client_nonce_reservation_rejects_unrepresentable_ttl() {
+        let now = Instant::now();
+        let mut cache = CkksClientQueryNonceReplayCache::default();
+        assert_eq!(
+            cache.record_batch(vec!["nonce".to_owned()], now, Duration::MAX, 1),
+            Err(CkksNonceReservationError::InvalidTtl),
+        );
+        assert_eq!(
+            cache.record_batch(vec!["nonce".to_owned()], now, Duration::from_secs(1), 1),
+            Ok(()),
+        );
     }
 
     #[test]
