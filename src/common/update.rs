@@ -9495,7 +9495,16 @@ esac
         let dispatcher = Dispatcher::new(toc.clone());
         let auth = Auth::new_internal(Access::full("For test"));
 
-        runtime.block_on(async {
+        let bridge = fake_openfhe_bridge();
+        let vector_settings = vector_runtime_settings(&bridge.path().join("openfhe-bridge"));
+
+        // Construct each phase in its own frame so the test thread only passes
+        // a pinned pointer to the runtime while it polls the query handlers.
+        fn boxed_phase<F: Future<Output = ()>>(phase: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+            Box::pin(phase())
+        }
+
+        runtime.block_on(boxed_phase(|| async {
             dispatcher
                 .submit_collection_meta_op(
                     CollectionMetaOperations::CreateCollection(
@@ -9552,8 +9561,6 @@ esac
                 .await
                 .unwrap();
 
-            let bridge = fake_openfhe_bridge();
-            let vector_settings = vector_runtime_settings(&bridge.path().join("openfhe-bridge"));
             dispatcher
                 .submit_collection_meta_op(
                     CollectionMetaOperations::CreateCollection(
@@ -9669,7 +9676,9 @@ esac
             )
             .await
             .unwrap();
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let small_better_recommend_err = crate::common::query::do_query_points(
                 &toc,
                 "vector_small_better",
@@ -9850,7 +9859,9 @@ esac
             )
             .await
             .unwrap();
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let groups = crate::common::query::do_search_point_groups(
                 &toc,
                 "vector_groups",
@@ -10026,7 +10037,9 @@ esac
                     if description.contains("cannot group lookup encrypted vector")
                         && description.contains("payload sidecar only")
             ));
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let query_groups_with_lookup = crate::common::query::do_query_point_groups(
                 &toc,
                 "vector_groups",
@@ -10182,7 +10195,9 @@ esac
             assert_eq!(fusion_query_groups.groups[0].hits[0].id, 2.into());
             assert_eq!(fusion_query_groups.groups[1].id, GroupId::from("a"));
             assert_eq!(fusion_query_groups.groups[1].hits[0].id, 1.into());
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             // Both collections contain IDs 1 and 2. Only the local reference (1)
             // is excluded, so both prefetches contribute local point 2 to RRF.
             let foreign_reference = serde_json::from_value(json!({
@@ -10204,10 +10219,12 @@ esac
                 "limit": 2
             }))
             .unwrap();
-            let request =
-                convert_query_groups_request_from_rest(foreign_reference, InferenceParams::default())
-                    .await
-                    .unwrap();
+            let request = convert_query_groups_request_from_rest(
+                foreign_reference,
+                InferenceParams::default(),
+            )
+            .await
+            .unwrap();
             let groups = crate::common::query::do_query_point_groups(
                 &toc,
                 "vector_groups",
@@ -10286,7 +10303,9 @@ esac
                 assert_eq!(grouped.len(), 1);
                 assert_eq!((grouped[0].id, grouped[0].score), (2.into(), 1.0));
             }
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let prefetched_query_groups = crate::common::query::do_query_point_groups(
                 &toc,
                 "vector_groups",
@@ -10449,7 +10468,9 @@ esac
             assert_eq!(point_id_average_query_groups.groups.len(), 1);
             assert_eq!(point_id_average_query_groups.groups[0].id, GroupId::from("b"));
             assert_eq!(point_id_average_query_groups.groups[0].hits[0].score, 6.0);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let recommend_query = crate::common::query::do_query_points(
                 &toc,
                 "vector_groups",
@@ -10704,7 +10725,9 @@ esac
             .unwrap();
             assert_eq!(recommend_sum_point_id_query[0].id, 1.into());
             assert_eq!(recommend_sum_point_id_query[0].score, -1.0);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let discover_query = crate::common::query::do_query_points(
                 &toc,
                 "vector_groups",
@@ -10864,7 +10887,9 @@ esac
             assert_eq!(context_query.len(), 1);
             assert_eq!(context_query[0].id, 1.into());
             assert_eq!(context_query[0].score, 0.0);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let context_groups = crate::common::query::do_query_point_groups(
                 &toc,
                 "vector_groups",
@@ -11033,7 +11058,9 @@ esac
             assert_eq!(context_point_id_query.len(), 1);
             assert_eq!(context_point_id_query[0].id, 1.into());
             assert_eq!(context_point_id_query[0].score, 0.0);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let point_id_nearest_query = crate::common::query::do_query_points(
                 &toc,
                 "vector_groups",
@@ -11097,7 +11124,9 @@ esac
             assert_eq!(point_id_nearest_groups.groups.len(), 1);
             assert_eq!(point_id_nearest_groups.groups[0].id, GroupId::from("a"));
             assert_eq!(point_id_nearest_groups.groups[0].hits[0].score, 8.0);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let recommend = crate::common::query::do_recommend_points(
                 &toc,
                 "vector_groups",
@@ -11274,10 +11303,7 @@ esac
             .await
             .unwrap();
             assert_eq!(discover[0].id, 1.into());
-            assert_eq!(
-                discover[0].score,
-                common::math::scaled_fast_sigmoid(9.0)
-            );
+            assert_eq!(discover[0].score, common::math::scaled_fast_sigmoid(9.0));
 
             let recommend_batch = crate::common::query::do_recommend_batch_points(
                 &toc,
@@ -11382,7 +11408,9 @@ esac
             assert_eq!(mixed_recommend_batch[0][0].score, 9.0);
             assert_eq!(mixed_recommend_batch[1][0].id, 2.into());
             assert_eq!(mixed_recommend_batch[1][0].score, 0.5);
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let recommend_groups = crate::common::query::do_recommend_point_groups(
                 &toc,
                 "vector_groups",
@@ -11513,57 +11541,50 @@ esac
             assert_eq!(point_id_recommend_groups.groups[1].id, GroupId::from("a"));
             assert_eq!(point_id_recommend_groups.groups[1].hits[0].score, 8.0);
 
-            let mixed_point_id_recommend_groups =
-                crate::common::query::do_recommend_point_groups(
-                    &toc,
-                    "vector_groups",
-                    RecommendGroupsRequestInternal {
-                        positive: vec![
-                            RecommendExample::PointId(1.into()),
-                            RecommendExample::Dense(vec![0.0, 0.0]),
-                        ],
-                        negative: Vec::new(),
-                        strategy: Some(api::rest::RecommendStrategy::AverageVector),
-                        filter: None,
-                        params: None,
-                        with_payload: Some(WithPayloadInterface::Bool(false)),
-                        with_vector: Some(WithVector::Bool(false)),
-                        score_threshold: None,
-                        using: Some(DEFAULT_VECTOR_NAME.to_string().into()),
-                        lookup_from: None,
-                        group_request: BaseGroupRequest {
-                            group_by: "group".parse().unwrap(),
-                            group_size: 1,
-                            limit: 2,
-                            with_lookup: None,
-                        },
+            let mixed_point_id_recommend_groups = crate::common::query::do_recommend_point_groups(
+                &toc,
+                "vector_groups",
+                RecommendGroupsRequestInternal {
+                    positive: vec![
+                        RecommendExample::PointId(1.into()),
+                        RecommendExample::Dense(vec![0.0, 0.0]),
+                    ],
+                    negative: Vec::new(),
+                    strategy: Some(api::rest::RecommendStrategy::AverageVector),
+                    filter: None,
+                    params: None,
+                    with_payload: Some(WithPayloadInterface::Bool(false)),
+                    with_vector: Some(WithVector::Bool(false)),
+                    score_threshold: None,
+                    using: Some(DEFAULT_VECTOR_NAME.to_string().into()),
+                    lookup_from: None,
+                    group_request: BaseGroupRequest {
+                        group_by: "group".parse().unwrap(),
+                        group_size: 1,
+                        limit: 2,
+                        with_lookup: None,
                     },
-                    None,
-                    ShardSelectorInternal::All,
-                    auth.clone(),
-                    None,
-                    HwMeasurementAcc::disposable(),
-                    Some(&vector_settings),
-                )
-                .await
-                .unwrap();
+                },
+                None,
+                ShardSelectorInternal::All,
+                auth.clone(),
+                None,
+                HwMeasurementAcc::disposable(),
+                Some(&vector_settings),
+            )
+            .await
+            .unwrap();
             assert_eq!(mixed_point_id_recommend_groups.groups.len(), 2);
             assert_eq!(
                 mixed_point_id_recommend_groups.groups[0].id,
                 GroupId::from("a")
             );
-            assert_eq!(
-                mixed_point_id_recommend_groups.groups[0].hits[0].score,
-                9.5
-            );
+            assert_eq!(mixed_point_id_recommend_groups.groups[0].hits[0].score, 9.5);
             assert_eq!(
                 mixed_point_id_recommend_groups.groups[1].id,
                 GroupId::from("b")
             );
-            assert_eq!(
-                mixed_point_id_recommend_groups.groups[1].hits[0].score,
-                6.0
-            );
+            assert_eq!(mixed_point_id_recommend_groups.groups[1].hits[0].score, 6.0);
 
             let recommend_best_groups = crate::common::query::do_recommend_point_groups(
                 &toc,
@@ -11646,7 +11667,9 @@ esac
                 recommend_best_point_id_groups.groups[1].hits[0].score,
                 common::math::scaled_fast_sigmoid(8.0)
             );
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let discover_batch = crate::common::query::do_discover_batch_points(
                 &toc,
                 "vector_groups",
@@ -11748,7 +11771,9 @@ esac
                 mixed_discover[1][0].score,
                 common::math::scaled_fast_sigmoid(0.5)
             );
+        }));
 
+        runtime.block_on(boxed_phase(|| async {
             let point_id_recommend_request = RecommendRequestInternal {
                 positive: vec![RecommendExample::PointId(1.into())],
                 negative: Vec::new(),
@@ -11970,7 +11995,7 @@ esac
                 discover_context[0].score,
                 1.0 + common::math::scaled_fast_sigmoid(9.0)
             );
-        });
+        }));
     }
 
     #[test]
