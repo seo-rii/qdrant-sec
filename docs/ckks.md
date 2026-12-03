@@ -4566,8 +4566,10 @@ candidate index until distributed rebuild and recovery coverage is broader.
 supported when the group field is plaintext payload and runtime OpenFHE settings
 are available. `with_lookup` is supported for lookup payloads and plaintext
 vectors; lookup payloads use their own `with_payload` encrypted read policy,
-and lookup requests that ask for encrypted vectors fail closed. Grouped paths
-still use brute-force sidecar scoring.
+and lookup requests that ask for encrypted vectors fail closed. Grouped nearest
+queries can use the ciphertext candidate graph when `hnsw_ef` is set. During
+capped grouped scoring, a same-collection point reference selects a filtered
+scan. Only eligible candidates count toward `crypto.ckks_grouped_max_candidates`.
 REST and gRPC search matrix requests over an encrypted vector name sample stored
 sidecar envelopes and use stored-ciphertext-to-stored-ciphertext bridge scoring
 for pairwise nearests inside the sample; encrypted matrix sampling is
@@ -4628,12 +4630,19 @@ vector rule supplies the public context and allowed signers.
 | `context` | Either side of each context pair | Dot and cosine |
 
 These queries can combine signed examples with stored point IDs, and with dense
-vectors when the runtime permits plaintext queries. A stored example ID can
-also appear in the CKKS results. To omit point 42 from a recommendation, include
-`"filter": {"must_not": [{"has_id": [42]}]}` in the request. Each scoring source counts
-toward `crypto.ckks_scoring_source_batch_max`. For example, discovery with a
-target and two context pairs uses five sources. The legacy recommendation and
-discovery endpoints continue to accept their existing point-ID and vector inputs.
+vectors when the runtime permits plaintext queries. Universal `query` and
+`query/groups` exclude every point ID used as a vector example from the searched
+collection. For example, a recommendation using point 42 as its positive example
+returns other points. The exclusion applies to the root and all prefetch
+branches before their limits, including branches that use plaintext vectors.
+A point looked up from another collection by a plaintext stage leaves the
+same ID in the searched collection eligible. HNSW can still traverse an
+excluded point to reach eligible neighbors.
+
+Each scoring source counts toward `crypto.ckks_scoring_source_batch_max`.
+For example, discovery with a target and two context pairs uses five sources.
+The legacy recommendation and discovery endpoints continue to accept their
+existing point-ID and vector inputs.
 
 For a REST recommendation, save two freshly signed `$qdrant_sec_ckks_query`
 objects for the `text` vector in `positive.json` and `negative.json`. This
