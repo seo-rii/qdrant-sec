@@ -7152,7 +7152,12 @@ async fn do_query_batch_points_with_references(
                     }
                     QueryReferences::Collect => None,
                 };
-                if has_encrypted_prefetch {
+                // Fusion consumes the ranked prefetches even when the default vector is encrypted.
+                if has_encrypted_prefetch
+                    || (root_uses_encrypted_vector
+                        && request.using == DEFAULT_VECTOR_NAME
+                        && !request.prefetch.is_empty())
+                {
                     if let Some(Query::Fusion(fusion)) = &request.query {
                         if request.with_vector.is_enabled() {
                             return Err(StorageError::bad_input(
@@ -7907,7 +7912,12 @@ async fn try_ckks_vector_query_groups(
     } else {
         None
     };
-    if has_encrypted_prefetch {
+    // Fusion consumes the ranked prefetches even when the default vector is encrypted.
+    if has_encrypted_prefetch
+        || (root_uses_encrypted_vector
+            && request.using == DEFAULT_VECTOR_NAME
+            && !request.prefetch.is_empty())
+    {
         if let Some(Query::Fusion(fusion)) = &request.query {
             if request.with_vector.is_enabled() {
                 return Err(StorageError::bad_input(

@@ -4576,6 +4576,9 @@ for pairwise nearests inside the sample; encrypted matrix sampling is
 deterministic over the filtered sidecar scan rather than the plaintext random
 vector sampler. Universal query prefetches over encrypted vector names may feed
 root RRF/DBSF fusion, including mixed plaintext and encrypted prefetch sources.
+In a collection with an encrypted default vector, you can also fuse results from
+plaintext vectors alone. Name the vector in each prefetch and omit `using` on
+the fusion query. This applies to both `query` and `query/groups`.
 Non-fusion prefetches are evaluated first and converted to a candidate-id filter
 before the encrypted or plaintext root query is rescored. Quantization,
 ACORN/indexed-only params remain unsupported. Root direct

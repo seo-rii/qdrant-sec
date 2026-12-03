@@ -9428,7 +9428,9 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn ckks_vector_search_groups_uses_sidecar_scores() {
-        use crate::common::inference::query_requests_rest::convert_query_groups_request_from_rest;
+        use crate::common::inference::query_requests_rest::{
+            convert_query_groups_request_from_rest, convert_query_request_from_rest,
+        };
 
         let runtime = Runtime::new().unwrap();
         let storage_dir = Builder::new().prefix("vector-groups").tempdir().unwrap();
@@ -10223,6 +10225,67 @@ esac
             assert_eq!(groups.groups[0].id, GroupId::from("b"));
             assert_eq!(groups.groups[0].hits[0].id, 2.into());
             assert_eq!(groups.groups[0].hits[0].score, 1.0);
+
+            // Fusion does not score the encrypted default vector. The two plain
+            // leaves must exclude the first leaf's reference before taking top 1.
+            for fusion in ["rrf", "dbsf"] {
+                let mut body = json!({
+                    "prefetch": [
+                        {"query": 1, "using": "plain", "limit": 1},
+                        {"query": [-1.0, 0.0], "using": "plain", "limit": 1}
+                    ],
+                    "query": {"fusion": fusion},
+                    "limit": 2
+                });
+                let request = convert_query_request_from_rest(
+                    serde_json::from_value(body.clone()).unwrap(),
+                    &InferenceParams::default(),
+                )
+                .await
+                .unwrap();
+                let hits = crate::common::query::do_query_points(
+                    &toc,
+                    "vector_groups",
+                    request.request,
+                    None,
+                    ShardSelectorInternal::All,
+                    auth.clone(),
+                    None,
+                    HwMeasurementAcc::disposable(),
+                    Some(&vector_settings),
+                )
+                .await
+                .unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!((hits[0].id, hits[0].score), (2.into(), 1.0));
+
+                body["group_by"] = json!("group");
+                body["group_size"] = json!(1);
+                let request = convert_query_groups_request_from_rest(
+                    serde_json::from_value(body).unwrap(),
+                    InferenceParams::default(),
+                )
+                .await
+                .unwrap();
+                let groups = crate::common::query::do_query_point_groups(
+                    &toc,
+                    "vector_groups",
+                    request.request,
+                    None,
+                    ShardSelectorInternal::All,
+                    auth.clone(),
+                    None,
+                    HwMeasurementAcc::disposable(),
+                    Some(&vector_settings),
+                )
+                .await
+                .unwrap();
+                assert_eq!(groups.groups.len(), 1);
+                assert_eq!(groups.groups[0].id, GroupId::from("b"));
+                let grouped = &groups.groups[0].hits;
+                assert_eq!(grouped.len(), 1);
+                assert_eq!((grouped[0].id, grouped[0].score), (2.into(), 1.0));
+            }
 
             let prefetched_query_groups = crate::common::query::do_query_point_groups(
                 &toc,
