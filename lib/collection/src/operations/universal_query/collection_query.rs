@@ -8,8 +8,8 @@ use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorIntern
 use segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, ExtendedPointId, Filter, HasIdCondition, PointIdType, SearchParams, VectorName,
-    VectorNameBuf, WithPayloadInterface, WithVector,
+    Condition, Filter, HasIdCondition, PointIdType, SearchParams, VectorName, VectorNameBuf,
+    WithPayloadInterface, WithVector,
 };
 use segment::vector_storage::query::{
     ContextPair, ContextQuery, DiscoverQuery, FeedbackItem, NaiveFeedbackCoefficients, RecoQuery,
@@ -546,15 +546,35 @@ pub struct CollectionPrefetch {
     pub lookup_from: Option<LookupLocation>,
 }
 
-/// Exclude the referenced ids by editing the filter.
-fn exclude_referenced_ids(ids: Vec<ExtendedPointId>, filter: Option<Filter>) -> Option<Filter> {
-    let ids: AHashSet<_> = ids.into_iter().collect();
-
-    if ids.is_empty() {
-        return filter;
+/// Collect IDs used as examples on the searched collection across all query stages.
+pub fn query_reference_exclusion(
+    collection: &str,
+    query: Option<&Query>,
+    lookup_from: Option<&LookupLocation>,
+    prefetches: &[CollectionPrefetch],
+) -> Option<HasIdCondition> {
+    let mut ids = AHashSet::new();
+    if lookup_from.is_none_or(|lookup| lookup.collection == collection)
+        && let Some(query) = query
+    {
+        ids.extend(query.get_referenced_ids());
+    }
+    for prefetch in prefetches {
+        ids.extend(prefetch.get_referenced_point_ids_on_collection(collection));
     }
 
-    let id_filter = Filter::new_must_not(Condition::HasId(HasIdCondition::from(ids)));
+    (!ids.is_empty()).then(|| HasIdCondition::from(ids))
+}
+
+/// Apply the reference exclusion before a native query or filtered scan selects its candidates.
+pub fn with_query_reference_exclusion(
+    filter: Option<Filter>,
+    reference_exclusion: Option<&HasIdCondition>,
+) -> Option<Filter> {
+    let Some(ids) = reference_exclusion else {
+        return filter;
+    };
+    let id_filter = Filter::new_must_not(Condition::HasId(ids.clone()));
     Some(id_filter.merge_owned(filter.unwrap_or_default()))
 }
 
@@ -678,28 +698,6 @@ impl CollectionQueryRequest {
             .to_owned()
     }
 
-    fn get_referenced_point_ids_on_collection(&self, collection: &str) -> Vec<PointIdType> {
-        let mut refs = Vec::new();
-
-        let mut lookup_other_collection = false;
-        if let Some(lookup_collection) = self.get_lookup_collection() {
-            lookup_other_collection = lookup_collection != collection
-        };
-
-        if !lookup_other_collection && let Some(Query::Vector(vector_query)) = &self.query {
-            if let VectorQuery::Nearest(VectorInputInternal::Id(id)) = vector_query {
-                refs.push(*id);
-            }
-            refs.extend(vector_query.get_referenced_ids())
-        };
-
-        for prefetch in &self.prefetch {
-            refs.extend(prefetch.get_referenced_point_ids_on_collection(collection))
-        }
-
-        refs
-    }
-
     /// Substitutes all the point ids in the request with the actual vectors, as well as editing filters so that ids are not included in the response.
     pub fn try_into_shard_request(
         self,
@@ -725,11 +723,13 @@ impl CollectionQueryRequest {
         let query_lookup_vector_name = self.get_lookup_vector_name();
         let using = self.using.clone();
 
-        // Edit filter to exclude all referenced point ids (root and nested) on the searched collection
-        // We do not want to exclude vector ids from different collection via lookup_from.
-        let referenced_point_ids = self.get_referenced_point_ids_on_collection(collection_name);
-
-        let filter = exclude_referenced_ids(referenced_point_ids, self.filter);
+        let reference_exclusion = query_reference_exclusion(
+            collection_name,
+            self.query.as_ref(),
+            self.lookup_from.as_ref(),
+            &self.prefetch,
+        );
+        let filter = with_query_reference_exclusion(self.filter, reference_exclusion.as_ref());
 
         let query = self
             .query

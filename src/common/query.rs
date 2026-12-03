@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::fs::DirBuilder;
@@ -55,9 +56,9 @@ use segment::index::hnsw_index::ckks_ciphertext_graph::{
 };
 use segment::json_path::JsonPath;
 use segment::types::{
-    Condition, Distance, EncryptedPayloadReadMode, Filter, Order, Payload, PayloadContainer,
-    PayloadEncryptedReadPolicy, PayloadSelector, PointIdType, ScoredPoint, SearchParams, ShardKey,
-    WithPayloadInterface, WithVector,
+    Condition, Distance, EncryptedPayloadReadMode, Filter, HasIdCondition, Order, Payload,
+    PayloadContainer, PayloadEncryptedReadPolicy, PayloadSelector, PointIdType, ScoredPoint,
+    SearchParams, ShardKey, WithPayloadInterface, WithVector,
 };
 use segment::utils::scored_point_ties::ScoredPointTies;
 use segment::vector_storage::query::ContextPair;
@@ -1016,6 +1017,7 @@ async fn try_ckks_vector_search_batch_points(
                     shard_selection,
                     timeout,
                     None,
+                    None,
                     hw_measurement_acc.clone(),
                 )
                 .await?,
@@ -1065,6 +1067,7 @@ async fn ckks_vector_search_points(
     shard_selection: &ShardSelectorInternal,
     timeout: Option<Duration>,
     candidate_scan_limit: Option<usize>,
+    reference_exclusion: Option<&HasIdCondition>,
     hw_measurement_acc: HwMeasurementAcc,
 ) -> Result<Vec<ScoredPoint>, StorageError> {
     let (vector_name, scoring) = match &search.query {
@@ -1155,6 +1158,7 @@ async fn ckks_vector_search_points(
         search.with_vector.clone(),
         search.score_threshold,
         candidate_scan_limit,
+        reference_exclusion,
         plan,
         read_consistency,
         shard_selection,
@@ -1179,6 +1183,7 @@ async fn ckks_vector_search_points_with_scoring(
     with_vector: Option<WithVector>,
     score_threshold: Option<f32>,
     candidate_scan_limit: Option<usize>,
+    reference_exclusion: Option<&HasIdCondition>,
     plan: &crate::common::crypto::VectorWritePlan,
     read_consistency: Option<ReadConsistency>,
     shard_selection: &ShardSelectorInternal,
@@ -1326,8 +1331,10 @@ async fn ckks_vector_search_points_with_scoring(
         ));
     }
     validate_and_record_ckks_client_queries(&scoring, collection_name, vector_name, plan)?;
+    let (hnsw_ef, scroll_filter) =
+        ckks_hnsw_search_filter(hnsw_ef, candidate_scan_limit, filter, reference_exclusion);
     if let Some(hnsw_ef) = hnsw_ef
-        && filter.is_none()
+        && scroll_filter.is_none()
         && read_consistency.is_none()
     {
         let segment_snapshot = collection
@@ -1384,15 +1391,21 @@ async fn ckks_vector_search_points_with_scoring(
             let hnsw_top = ckks_scored_fill_candidate_limit(offset, limit, candidate_scan_limit);
             let mut segment_scored_by_id = HashMap::<_, ScoredPoint>::new();
             let indexed_points = ckks_sidecar_hnsw_search_segment_snapshots(
-                collection_name,
-                vector_name,
-                plan,
                 &segment_snapshot.indexed_segments,
-                hnsw_query,
                 score_order,
                 score_threshold,
                 hnsw_ef,
                 hnsw_top,
+                reference_exclusion,
+                |items| {
+                    ckks_sidecar_score_hnsw_query_batch(
+                        collection_name,
+                        vector_name,
+                        plan,
+                        hnsw_query,
+                        items,
+                    )
+                },
             )?;
             let residual_records = segment_snapshot
                 .residual_records
@@ -1425,6 +1438,7 @@ async fn ckks_vector_search_points_with_scoring(
                 score_threshold,
                 hnsw_ef,
                 hnsw_top,
+                reference_exclusion,
             )?;
 
             for scored_point in indexed_points.into_iter().chain(residual_points) {
@@ -1471,13 +1485,13 @@ async fn ckks_vector_search_points_with_scoring(
     let mut hnsw_records = Vec::new();
     const BATCH_SIZE: usize = 512;
 
-    loop {
+    while remaining_candidate_scan_limit != Some(0) {
         let scroll_result = collection
             .scroll_by(
                 ScrollRequestInternal {
                     offset: next_offset,
                     limit: Some(BATCH_SIZE),
-                    filter: filter.clone(),
+                    filter: scroll_filter.clone(),
                     with_payload: Some(encrypted_vector_sidecar_payload_selector()),
                     with_vector: WithVector::Bool(false),
                     order_by: None,
@@ -1491,12 +1505,18 @@ async fn ckks_vector_search_points_with_scoring(
 
         let mut encrypted_records = Vec::new();
         for record in scroll_result.points {
+            if remaining_candidate_scan_limit == Some(0) {
+                break;
+            }
             let Some(payload) = record.payload.as_ref() else {
                 continue;
             };
             let Some(encrypted) = encrypted_vector_from_payload(payload, vector_name)? else {
                 continue;
             };
+            if let Some(remaining) = remaining_candidate_scan_limit.as_mut() {
+                *remaining -= 1;
+            }
             let point_id = record.id.to_string();
             encrypted_records.push(CkksSidecarSearchRecord {
                 id: record.id,
@@ -1505,21 +1525,8 @@ async fn ckks_vector_search_points_with_scoring(
                 encrypted,
             });
         }
-        if let Some(remaining) = remaining_candidate_scan_limit.as_mut() {
-            if *remaining == 0 {
-                break;
-            }
-            if encrypted_records.len() > *remaining {
-                encrypted_records.truncate(*remaining);
-            }
-            *remaining = remaining.saturating_sub(encrypted_records.len());
-        }
-
         if hnsw_ef.is_some() {
             hnsw_records.extend(encrypted_records);
-            if matches!(remaining_candidate_scan_limit, Some(0)) {
-                break;
-            }
             let Some(offset) = scroll_result.next_page_offset else {
                 break;
             };
@@ -1988,6 +1995,7 @@ async fn ckks_vector_search_points_with_scoring(
             score_threshold,
             hnsw_ef,
             hnsw_top,
+            reference_exclusion,
         )?;
 
         for scored_point in hnsw_points {
@@ -2124,6 +2132,34 @@ async fn ckks_vector_search_points_with_scoring(
         hw_measurement_acc,
     )
     .await
+}
+
+fn ckks_hnsw_search_filter(
+    hnsw_ef: Option<usize>,
+    candidate_scan_limit: Option<usize>,
+    filter: Option<Filter>,
+    reference_exclusion: Option<&HasIdCondition>,
+) -> (Option<usize>, Option<Filter>) {
+    // A grouped candidate cap also bounds bridge work. Use the filtered scan so reference
+    // vertices do not consume the score budget while navigating the graph.
+    let hnsw_ef =
+        hnsw_ef.filter(|_| candidate_scan_limit.is_none() || reference_exclusion.is_none());
+    let scroll_filter = if hnsw_ef.is_none() {
+        with_query_reference_exclusion(filter, reference_exclusion)
+    } else {
+        // Keep the graph built for the original user-filtered corpus, including connector vertices.
+        filter
+    };
+    (hnsw_ef, scroll_filter)
+}
+
+fn ckks_hnsw_excluded_record_count(
+    record_ids: impl Iterator<Item = PointIdType>,
+    reference_exclusion: Option<&HasIdCondition>,
+) -> usize {
+    reference_exclusion.map_or(0, |excluded| {
+        record_ids.filter(|id| excluded.has_id.contains(id)).count()
+    })
 }
 
 fn ckks_scored_fill_candidate_limit(
@@ -3284,17 +3320,14 @@ fn ckks_ciphertext_score_error_to_storage_error(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ckks_sidecar_hnsw_search_segment_snapshots(
-    collection_name: &str,
-    vector_name: &str,
-    plan: &crate::common::crypto::VectorWritePlan,
     snapshots: &[CkksCiphertextSegmentIndexSnapshot],
-    query: CkksSidecarHnswQuery<'_>,
     score_order: Order,
     score_threshold: Option<f32>,
     hnsw_ef: usize,
     top: usize,
+    reference_exclusion: Option<&HasIdCondition>,
+    mut score_candidates: impl FnMut(&[(String, EncryptedCkksVector)]) -> Result<Vec<f32>, StorageError>,
 ) -> Result<Vec<ScoredPoint>, StorageError> {
     if snapshots.is_empty() || top == 0 {
         return Ok(Vec::new());
@@ -3310,7 +3343,15 @@ fn ckks_sidecar_hnsw_search_segment_snapshots(
                 "optimizer-candidate CKKS ciphertext graphs must be searched through the residual query-side HNSW path",
             ));
         }
-        let ef = hnsw_ef.max(top).max(1).min(snapshot.records.len());
+        let excluded_count = ckks_hnsw_excluded_record_count(
+            snapshot.records.iter().map(|record| record.id),
+            reference_exclusion,
+        );
+        if excluded_count == snapshot.records.len() {
+            continue;
+        }
+        let graph_top = top.saturating_add(excluded_count);
+        let ef = hnsw_ef.max(graph_top).max(1).min(snapshot.records.len());
         let indexed_records = snapshot
             .records
             .iter()
@@ -3331,7 +3372,7 @@ fn ckks_sidecar_hnsw_search_segment_snapshots(
         let hits = index
             .search_ciphertext_records(
                 ef,
-                top,
+                graph_top,
                 score_order,
                 score_threshold,
                 |candidates| {
@@ -3349,13 +3390,7 @@ fn ckks_sidecar_hnsw_search_segment_snapshots(
                             Ok((record.point_id.clone(), record.encrypted.clone()))
                         })
                         .collect::<Result<Vec<_>, StorageError>>()?;
-                    ckks_sidecar_score_hnsw_query_batch(
-                        collection_name,
-                        vector_name,
-                        plan,
-                        query,
-                        &encrypted_items,
-                    )
+                    score_candidates(&encrypted_items)
                 },
             )
             .map_err(ckks_ciphertext_score_error_to_storage_error)?;
@@ -3367,6 +3402,9 @@ fn ckks_sidecar_hnsw_search_segment_snapshots(
                     hit.record.point_offset,
                 )));
             };
+            if reference_exclusion.is_some_and(|excluded| excluded.has_id.contains(&record.id)) {
+                continue;
+            }
             let scored_point = ScoredPoint {
                 id: record.id,
                 version: 0,
@@ -3409,40 +3447,28 @@ fn ckks_sidecar_hnsw_search_points(
     score_threshold: Option<f32>,
     hnsw_ef: usize,
     top: usize,
+    reference_exclusion: Option<&HasIdCondition>,
 ) -> Result<Vec<ScoredPoint>, StorageError> {
     if records.is_empty() || top == 0 {
         return Ok(Vec::new());
     }
-    if records.len() == 1 {
-        let encrypted_items = [(records[0].point_id.clone(), records[0].encrypted.clone())];
-        let scores = ckks_sidecar_score_hnsw_query_batch(
-            collection_name,
-            vector_name,
-            plan,
-            query,
-            &encrypted_items,
-        )?;
-        let score = scores[0];
-        if !ckks_score_passes_threshold(score_order, score, score_threshold) {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![ScoredPoint {
-            id: records[0].id,
-            version: 0,
-            score,
-            payload: None,
-            vector: None,
-            shard_key: records[0].shard_key.clone(),
-            order_value: None,
-        }]);
-    }
-
-    let ef = hnsw_ef.max(top).max(1).min(records.len());
-    if records.len() <= ef {
-        let encrypted_items = records
-            .iter()
+    let eligible =
+        |id: &PointIdType| reference_exclusion.is_none_or(|excluded| !excluded.has_id.contains(id));
+    let excluded_count = ckks_hnsw_excluded_record_count(
+        records.iter().map(|record| record.id),
+        reference_exclusion,
+    );
+    let graph_top = top.saturating_add(excluded_count);
+    let ef = hnsw_ef.max(graph_top).max(1).min(records.len());
+    if records.len() - excluded_count <= hnsw_ef.max(top).max(1) {
+        let eligible = records.iter().filter(|record| eligible(&record.id));
+        let encrypted_items = eligible
+            .clone()
             .map(|record| (record.point_id.clone(), record.encrypted.clone()))
             .collect::<Vec<_>>();
+        if encrypted_items.is_empty() {
+            return Ok(Vec::new());
+        }
         let scores = ckks_sidecar_score_hnsw_query_batch(
             collection_name,
             vector_name,
@@ -3450,8 +3476,7 @@ fn ckks_sidecar_hnsw_search_points(
             query,
             &encrypted_items,
         )?;
-        let mut scored = records
-            .iter()
+        let mut scored = eligible
             .zip(scores)
             .filter_map(|(record, score)| {
                 ckks_score_passes_threshold(score_order, score, score_threshold).then(|| {
@@ -3534,7 +3559,7 @@ fn ckks_sidecar_hnsw_search_points(
         ));
     };
     let hits = index
-        .search_ciphertext_records(ef, top, score_order, score_threshold, |candidates| {
+        .search_ciphertext_records(ef, graph_top, score_order, score_threshold, |candidates| {
             let encrypted_items = candidates
                 .iter()
                 .map(|candidate| {
@@ -3566,6 +3591,8 @@ fn ckks_sidecar_hnsw_search_points(
                 order_value: None,
             }
         })
+        .filter(|point| eligible(&point.id))
+        .take(top)
         .collect())
 }
 
@@ -3817,6 +3844,7 @@ async fn try_ckks_vector_search_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            None,
             &group_by,
             request.group_request.limit as usize,
             request.group_request.group_size as usize,
@@ -3863,6 +3891,7 @@ async fn try_ckks_vector_search_groups(
         &collection_crypto_id,
         &search_request,
         &plan,
+        None,
         &group_by,
         request.group_request.limit as usize,
         request.group_request.group_size as usize,
@@ -4055,6 +4084,7 @@ async fn ckks_vector_group_points(
     collection_crypto_id: &str,
     search_request: &CoreSearchRequest,
     plan: &crate::common::crypto::VectorWritePlan,
+    reference_exclusion: Option<&HasIdCondition>,
     group_by: &JsonPath,
     group_limit: usize,
     group_size: usize,
@@ -4079,6 +4109,7 @@ async fn ckks_vector_group_points(
         shard_selection,
         timeout,
         Some(candidate_limit),
+        reference_exclusion,
         hw_measurement_acc.clone(),
     )
     .await?;
@@ -4109,6 +4140,7 @@ async fn ckks_vector_group_points_with_scoring(
     params: Option<SearchParams>,
     score_threshold: Option<f32>,
     plan: &crate::common::crypto::VectorWritePlan,
+    reference_exclusion: Option<&HasIdCondition>,
     group_by: &JsonPath,
     group_limit: usize,
     group_size: usize,
@@ -4136,6 +4168,7 @@ async fn ckks_vector_group_points_with_scoring(
         Some(WithVector::Bool(false)),
         score_threshold,
         Some(candidate_limit),
+        reference_exclusion,
         plan,
         read_consistency,
         shard_selection,
@@ -4595,6 +4628,7 @@ async fn try_ckks_vector_recommend_batch_points(
                     &shard_selection,
                     timeout,
                     None,
+                    None,
                     hw_measurement_acc.clone(),
                 )
                 .await?
@@ -4629,6 +4663,7 @@ async fn try_ckks_vector_recommend_batch_points(
                     with_vector,
                     score_threshold,
                     None,
+                    None,
                     &plan,
                     read_consistency,
                     &shard_selection,
@@ -4662,6 +4697,7 @@ async fn try_ckks_vector_recommend_batch_points(
                     with_payload,
                     with_vector,
                     score_threshold,
+                    None,
                     None,
                     &plan,
                     read_consistency,
@@ -5091,6 +5127,7 @@ async fn try_ckks_vector_recommend_groups(
             recommend_request.params.clone(),
             recommend_request.score_threshold,
             &plan,
+            None,
             &request.group_request.group_by,
             request.group_request.limit as usize,
             request.group_request.group_size as usize,
@@ -5140,6 +5177,7 @@ async fn try_ckks_vector_recommend_groups(
             recommend_request.params.clone(),
             recommend_request.score_threshold,
             &plan,
+            None,
             &request.group_request.group_by,
             request.group_request.limit as usize,
             request.group_request.group_size as usize,
@@ -5175,6 +5213,7 @@ async fn try_ckks_vector_recommend_groups(
         &collection_crypto_id,
         &core_request,
         &plan,
+        None,
         &request.group_request.group_by,
         request.group_request.limit as usize,
         request.group_request.group_size as usize,
@@ -5490,6 +5529,7 @@ async fn try_ckks_vector_discover_batch_points(
                     &shard_selection,
                     timeout,
                     None,
+                    None,
                     hw_measurement_acc.clone(),
                 )
                 .await?
@@ -5519,6 +5559,7 @@ async fn try_ckks_vector_discover_batch_points(
                     with_payload,
                     with_vector,
                     score_threshold,
+                    None,
                     None,
                     &plan,
                     read_consistency,
@@ -6868,6 +6909,7 @@ async fn ckks_resolve_query_prefetches(
     collection_name: &str,
     prefetches: &[CollectionPrefetch],
     parent_filter: Option<&Filter>,
+    reference_exclusion: Option<&HasIdCondition>,
     read_consistency: Option<ReadConsistency>,
     shard_selection: &ShardSelectorInternal,
     auth: &Auth,
@@ -6909,18 +6951,21 @@ async fn ckks_resolve_query_prefetches(
             lookup_from: prefetch.lookup_from.clone(),
         };
         intermediates.push(
-            Box::pin(do_query_points(
+            Box::pin(do_query_batch_points_with_references(
                 toc,
                 collection_name,
-                prefetch_request,
+                vec![(prefetch_request, shard_selection.clone())],
                 read_consistency,
-                shard_selection.clone(),
                 auth.clone(),
                 timeout,
                 hw_measurement_acc.clone(),
                 runtime_settings,
+                QueryReferences::Inherited(reference_exclusion),
             ))
-            .await?,
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StorageError::service_error("Empty query result"))?,
         );
     }
 
@@ -6945,12 +6990,45 @@ fn ckks_prefetch_candidate_filter(sources: &[Vec<ScoredPoint>]) -> Option<Filter
 pub async fn do_query_batch_points(
     toc: &TableOfContent,
     collection_name: &str,
+    requests: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,
+    read_consistency: Option<ReadConsistency>,
+    auth: Auth,
+    timeout: Option<Duration>,
+    hw_measurement_acc: HwMeasurementAcc,
+    runtime_settings: Option<&Settings>,
+) -> Result<Vec<Vec<ScoredPoint>>, StorageError> {
+    do_query_batch_points_with_references(
+        toc,
+        collection_name,
+        requests,
+        read_consistency,
+        auth,
+        timeout,
+        hw_measurement_acc,
+        runtime_settings,
+        QueryReferences::Collect,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum QueryReferences<'a> {
+    Collect,
+    // Every descendant uses the whole query tree's IDs, even across siblings.
+    Inherited(Option<&'a HasIdCondition>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn do_query_batch_points_with_references(
+    toc: &TableOfContent,
+    collection_name: &str,
     mut requests: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,
     read_consistency: Option<ReadConsistency>,
     auth: Auth,
     timeout: Option<Duration>,
     hw_measurement_acc: HwMeasurementAcc,
     runtime_settings: Option<&Settings>,
+    references: QueryReferences<'_>,
 ) -> Result<Vec<Vec<ScoredPoint>>, StorageError> {
     let encrypted_payload_read_modes = requests
         .iter_mut()
@@ -7059,6 +7137,21 @@ pub async fn do_query_batch_points(
                     }
                     prefetches.extend(prefetch.prefetch.iter());
                 }
+                let reference_exclusion = match references {
+                    QueryReferences::Inherited(ids) => ids.map(Cow::Borrowed),
+                    QueryReferences::Collect
+                        if root_uses_encrypted_vector || has_encrypted_prefetch =>
+                    {
+                        query_reference_exclusion(
+                            collection.name(),
+                            request.query.as_ref(),
+                            request.lookup_from.as_ref(),
+                            &request.prefetch,
+                        )
+                        .map(Cow::Owned)
+                    }
+                    QueryReferences::Collect => None,
+                };
                 if has_encrypted_prefetch {
                     if let Some(Query::Fusion(fusion)) = &request.query {
                         if request.with_vector.is_enabled() {
@@ -7072,6 +7165,7 @@ pub async fn do_query_batch_points(
                             collection_name,
                             &request.prefetch,
                             request.filter.as_ref(),
+                            reference_exclusion.as_deref(),
                             read_consistency,
                             shard_selection,
                             &auth,
@@ -7116,7 +7210,7 @@ pub async fn do_query_batch_points(
                         )
                         .await?;
                         has_encrypted_query = true;
-                        core_requests.push(Some(CkksResolvedQueryRequest::Ready(top)));
+                        core_requests.push((CkksResolvedQueryRequest::Ready(top), None));
                         continue;
                     }
                 }
@@ -7129,6 +7223,7 @@ pub async fn do_query_batch_points(
                         collection_name,
                         &request.prefetch,
                         request.filter.as_ref(),
+                        reference_exclusion.as_deref(),
                         read_consistency,
                         shard_selection,
                         &auth,
@@ -7152,10 +7247,10 @@ pub async fn do_query_batch_points(
                         request.prefetch.clear();
                         request.filter = effective_filter;
                     }
-                    core_requests.push(Some(CkksResolvedQueryRequest::Plain(
-                        request,
-                        shard_selection.clone(),
-                    )));
+                    core_requests.push((
+                        CkksResolvedQueryRequest::Plain(request, shard_selection.clone()),
+                        reference_exclusion,
+                    ));
                     continue;
                 }
 
@@ -7425,20 +7520,19 @@ pub async fn do_query_batch_points(
                     }
                 };
 
-                core_requests.push(Some(resolved_request));
+                core_requests.push((resolved_request, reference_exclusion));
             }
 
             if has_encrypted_query {
                 let mut results = Vec::with_capacity(core_requests.len());
-                for request in core_requests {
-                    let Some(request) = request else {
-                        return Err(StorageError::service_error(
-                            "CKKS query batch contained an unresolved request slot",
-                        ));
-                    };
+                for (request, reference_exclusion) in core_requests {
                     let result = match request {
                         CkksResolvedQueryRequest::Ready(result) => result,
-                        CkksResolvedQueryRequest::Plain(request, shard_selection) => {
+                        CkksResolvedQueryRequest::Plain(mut request, shard_selection) => {
+                            request.filter = with_query_reference_exclusion(
+                                request.filter,
+                                reference_exclusion.as_deref(),
+                            );
                             ensure_with_vector_does_not_request_encrypted_vectors(
                                 toc,
                                 collection_name,
@@ -7474,6 +7568,7 @@ pub async fn do_query_batch_points(
                                 &shard_selection,
                                 timeout,
                                 None,
+                                reference_exclusion.as_deref(),
                                 hw_measurement_acc.clone(),
                             )
                             .await?
@@ -7508,6 +7603,7 @@ pub async fn do_query_batch_points(
                                 Some(with_vector),
                                 score_threshold,
                                 None,
+                                reference_exclusion.as_deref(),
                                 &plan,
                                 read_consistency,
                                 &shard_selection,
@@ -7542,6 +7638,7 @@ pub async fn do_query_batch_points(
                                 Some(with_vector),
                                 score_threshold,
                                 None,
+                                reference_exclusion.as_deref(),
                                 &plan,
                                 read_consistency,
                                 &shard_selection,
@@ -7567,7 +7664,10 @@ pub async fn do_query_batch_points(
         }
     }
 
-    for (request, _) in &requests {
+    for (request, _) in &mut requests {
+        if let QueryReferences::Inherited(Some(ids)) = references {
+            request.filter = with_query_reference_exclusion(request.filter.take(), Some(ids));
+        }
         ensure_with_vector_does_not_request_encrypted_vectors(
             toc,
             collection_name,
@@ -7797,6 +7897,16 @@ async fn try_ckks_vector_query_groups(
     if root_uses_encrypted_vector {
         check_ckks_client_example_request(request.query.as_ref(), &plan)?;
     }
+    let reference_exclusion = if root_uses_encrypted_vector || has_encrypted_prefetch {
+        query_reference_exclusion(
+            collection.name(),
+            request.query.as_ref(),
+            request.lookup_from.as_ref(),
+            &request.prefetch,
+        )
+    } else {
+        None
+    };
     if has_encrypted_prefetch {
         if let Some(Query::Fusion(fusion)) = &request.query {
             if request.with_vector.is_enabled() {
@@ -7814,6 +7924,7 @@ async fn try_ckks_vector_query_groups(
                 collection_name,
                 &request.prefetch,
                 request.filter.as_ref(),
+                reference_exclusion.as_ref(),
                 read_consistency,
                 shard_selection,
                 auth,
@@ -7889,6 +8000,7 @@ async fn try_ckks_vector_query_groups(
                 collection_name,
                 &request.prefetch,
                 request.filter.as_ref(),
+                reference_exclusion.as_ref(),
                 read_consistency,
                 shard_selection,
                 auth,
@@ -7910,7 +8022,10 @@ async fn try_ckks_vector_query_groups(
                 prefetch: Vec::new(),
                 query: request.query.clone(),
                 using: request.using.clone(),
-                filter: effective_filter,
+                filter: with_query_reference_exclusion(
+                    effective_filter,
+                    reference_exclusion.as_ref(),
+                ),
                 params: request.params.clone(),
                 score_threshold: request.score_threshold,
                 with_vector: request.with_vector.clone(),
@@ -7976,6 +8091,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8025,6 +8141,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8074,6 +8191,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8123,6 +8241,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8169,6 +8288,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8215,6 +8335,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8255,6 +8376,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8306,6 +8428,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8364,6 +8487,7 @@ async fn try_ckks_vector_query_groups(
             request.params.clone(),
             request.score_threshold,
             &plan,
+            reference_exclusion.as_ref(),
             &request.group_by,
             request.limit,
             request.group_size,
@@ -8407,6 +8531,7 @@ async fn try_ckks_vector_query_groups(
         &collection_crypto_id,
         &search_request,
         &plan,
+        reference_exclusion.as_ref(),
         &request.group_by,
         request.limit,
         request.group_size,
@@ -11069,6 +11194,45 @@ mod tests {
     }
 
     #[test]
+    fn ckks_reference_filter_uses_each_stages_lookup_collection() {
+        let lookup = |collection: &str| api::rest::LookupLocation {
+            collection: collection.to_owned(),
+            vector: None,
+            shard_key: None,
+        };
+        let nearest =
+            |id: u64| Query::Vector(VectorQuery::Nearest(VectorInputInternal::Id(id.into())));
+        let leaf = |id, lookup_from| CollectionPrefetch {
+            prefetch: vec![],
+            query: Some(nearest(id)),
+            using: DEFAULT_VECTOR_NAME.to_owned(),
+            filter: None,
+            score_threshold: None,
+            limit: 1,
+            params: None,
+            lookup_from,
+        };
+        let mut foreign = leaf(2, Some(lookup("foreign")));
+        foreign.prefetch = vec![leaf(3, None), leaf(4, Some(lookup("local")))];
+        let include = Filter::new().with_point_ids([1.into(), 2.into(), 3.into(), 4.into()]);
+        let prefetch = [foreign];
+
+        for (location, expected) in [
+            (None, vec![1_u64, 3, 4]),
+            (Some(lookup("foreign")), vec![3, 4]),
+        ] {
+            let ids =
+                query_reference_exclusion("local", Some(&nearest(1)), location.as_ref(), &prefetch);
+            let actual = with_query_reference_exclusion(Some(include.clone()), ids.as_ref());
+            let expected = Filter::new_must_not(Condition::HasId(
+                expected.into_iter().map(PointIdType::from).collect(),
+            ))
+            .merge_owned(include.clone());
+            assert_eq!(actual, Some(expected));
+        }
+    }
+
+    #[test]
     fn ckks_context_accumulates_margin_loss_across_pairs() {
         let mut scores = [0.0; 4];
         add_ckks_context_pair_loss(&mut scores, &[2.0, 1.0, 1.0, 0.0], &[1.0, 1.0, 2.0, 3.0]);
@@ -11206,11 +11370,95 @@ mod tests {
     }
 
     #[test]
+    fn ckks_hnsw_preserves_user_filter_and_applies_generated_exclusions_before_capped_scans() {
+        let user_filter: Filter = serde_json::from_value(json!({
+            "must": [{"key": "tag", "match": {"value": true}}],
+            "must_not": [{"has_id": [90]}],
+            "should": [{"has_id": [10, 11]}]
+        }))
+        .unwrap();
+        let excluded = [10.into()].into_iter().collect::<HasIdCondition>();
+        assert_eq!(
+            ckks_hnsw_search_filter(Some(8), None, Some(user_filter.clone()), Some(&excluded)),
+            (Some(8), Some(user_filter.clone())),
+        );
+        assert_eq!(
+            ckks_hnsw_search_filter(Some(8), Some(2), Some(user_filter.clone()), None),
+            (Some(8), Some(user_filter.clone())),
+        );
+        let expected = with_query_reference_exclusion(Some(user_filter.clone()), Some(&excluded));
+        assert_eq!(
+            ckks_hnsw_search_filter(Some(8), Some(2), Some(user_filter.clone()), Some(&excluded)),
+            (None, expected.clone()),
+        );
+        assert_eq!(
+            ckks_hnsw_search_filter(None, None, Some(user_filter), Some(&excluded)),
+            (None, expected),
+        );
+    }
+
+    #[test]
+    fn ckks_sidecar_segment_search_traverses_excluded_ids_before_filling_the_requested_page() {
+        let records = (10..14)
+            .map(|id| ckks_sidecar_test_segment_record(id, "ciphertext"))
+            .collect();
+        let graph = CkksCiphertextHnswGraph::from_validated_links(vec![
+            vec![1],
+            vec![0, 2],
+            vec![1, 3],
+            vec![2],
+        ])
+        .unwrap();
+        let excluded = [10.into(), 11.into(), 999.into()].into_iter().collect();
+        let top = ckks_scored_fill_candidate_limit(1, 1, Some(2));
+        let mut visited = Vec::new();
+        let snapshots = [CkksCiphertextSegmentIndexSnapshot { records, graph }];
+        let points = ckks_sidecar_hnsw_search_segment_snapshots(
+            &snapshots,
+            Order::LargeBetter,
+            None,
+            1,
+            top,
+            Some(&excluded),
+            |candidates| {
+                Ok(candidates
+                    .iter()
+                    .map(|(id, _)| {
+                        let id: u64 = id.parse().unwrap();
+                        visited.push(id);
+                        (14 - id) as f32
+                    })
+                    .collect())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(visited, [10, 11, 12, 13]);
+        assert_eq!(
+            points.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [12.into(), 13.into()]
+        );
+        assert_eq!(points.into_iter().nth(1).unwrap().id, 13.into());
+
+        let all_excluded = (10..14).map(PointIdType::from).collect();
+        assert!(
+            ckks_sidecar_hnsw_search_segment_snapshots(
+                &snapshots,
+                Order::LargeBetter,
+                None,
+                1,
+                top,
+                Some(&all_excluded),
+                |_| panic!("the graph contains no eligible results"),
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn ckks_sidecar_segment_search_rejects_optimizer_candidate_graph_snapshots() {
         let err = ckks_sidecar_hnsw_search_segment_snapshots(
-            "test",
-            "embedding",
-            &crate::common::crypto::VectorWritePlan::empty_for_test(),
             &[CkksCiphertextSegmentIndexSnapshot {
                 records: vec![
                     ckks_sidecar_test_segment_record(0, "ciphertext-a"),
@@ -11218,11 +11466,12 @@ mod tests {
                 ],
                 graph: CkksCiphertextHnswGraph::build_optimizer_candidate_graph(2, 16),
             }],
-            CkksSidecarHnswQuery::Dense(&[1.0, 0.0]),
             Distance::Dot.distance_order(),
             None,
             1,
             1,
+            None,
+            |_| panic!("optimizer candidate graph should be rejected before scoring"),
         )
         .expect_err("optimizer-candidate segment graphs must not be searched as indexed HNSW");
 
@@ -11472,6 +11721,7 @@ mod tests {
             None,
             1,
             1,
+            None,
         )
         .expect_err("query-time CKKS graph cache miss must fail fast");
 

@@ -3759,6 +3759,12 @@ case "$request" in
   *'"operation":"score_encrypted_query_batch"'*'"distance":"dot"'*'"point_id":"1"'*)
     printf '{"version":1,"security_profile":"ckks-128-n16384-d4-scale50","scores":[9.0]}\n'
     ;;
+  *'"operation":"score_encrypted_query"'*'"distance":"dot"'*'"encrypted_query":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6Mg"'*'"ciphertext":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6MQ"'*|*'"operation":"score_encrypted_query"'*'"distance":"dot"'*'"encrypted_query":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6MQ"'*'"ciphertext":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6Mg"'*)
+    printf '{"version":1,"security_profile":"ckks-128-n16384-d4-scale50","score":8.0}\n'
+    ;;
+  *'"operation":"score_encrypted_query"'*'"distance":"dot"'*'"encrypted_query":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6Mg"'*'"ciphertext":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6Mg"'*|*'"operation":"score_encrypted_query"'*'"distance":"dot"'*'"encrypted_query":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6MQ"'*'"ciphertext":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6MQ"'*)
+    printf '{"version":1,"security_profile":"ckks-128-n16384-d4-scale50","score":10.0}\n'
+    ;;
   *'"operation":"score_encrypted_query"'*'"distance":"dot"'*'"ciphertext":"ZmFrZS1ja2tzLWNpcGhlcnRleHQ6MQ"'*)
     printf '{"version":1,"security_profile":"ckks-128-n16384-d4-scale50","score":9.0}\n'
     ;;
@@ -9355,6 +9361,31 @@ esac
                 }
             }
 
+            // An ID referenced in one branch is excluded from both branches before
+            // their limit of one. Both must contribute point 2 to the RRF score.
+            for (source, sibling) in [("embedding", "plain"), ("plain", "embedding")] {
+                let mut by_id = leaf(source);
+                by_id.query = Some(Query::Vector(VectorQuery::Nearest(
+                    VectorInputInternal::Id(1.into()),
+                )));
+                let fused = request(
+                    Query::Fusion(FusionInternal::Rrf {
+                        k: 2,
+                        weights: None,
+                    }),
+                    vec![by_id, leaf(sibling)],
+                    None,
+                );
+                let hits = query_points(fused.clone()).await.unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].id, 2.into());
+                assert_eq!(hits[0].score, 1.0);
+                let groups = query_groups(fused).await.unwrap();
+                assert_eq!(groups.groups.len(), 1);
+                assert_eq!(groups.groups[0].hits[0].id, 2.into());
+                assert_eq!(groups.groups[0].hits[0].score, 1.0);
+            }
+
             let rerank = request(nearest(), vec![leaf("embedding")], Some(eligible));
             let result = query_points(rerank.clone()).await.unwrap();
             assert_eq!(result.len(), 1);
@@ -9397,6 +9428,8 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn ckks_vector_search_groups_uses_sidecar_scores() {
+        use crate::common::inference::query_requests_rest::convert_query_groups_request_from_rest;
+
         let runtime = Runtime::new().unwrap();
         let storage_dir = Builder::new().prefix("vector-groups").tempdir().unwrap();
         let storage_config = StorageConfig {
@@ -10148,6 +10181,49 @@ esac
             assert_eq!(fusion_query_groups.groups[1].id, GroupId::from("a"));
             assert_eq!(fusion_query_groups.groups[1].hits[0].id, 1.into());
 
+            // Both collections contain IDs 1 and 2. Only the local reference (1)
+            // is excluded, so both prefetches contribute local point 2 to RRF.
+            let foreign_reference = serde_json::from_value(json!({
+                "prefetch": [
+                    {"query": 1, "limit": 1},
+                    {
+                        "query": 2,
+                        "using": "plain",
+                        "lookup_from": {
+                            "collection": "vector_group_lookup",
+                            "vector": DEFAULT_VECTOR_NAME
+                        },
+                        "limit": 1
+                    }
+                ],
+                "query": {"rrf": {"k": 2}},
+                "group_by": "group",
+                "group_size": 1,
+                "limit": 2
+            }))
+            .unwrap();
+            let request =
+                convert_query_groups_request_from_rest(foreign_reference, InferenceParams::default())
+                    .await
+                    .unwrap();
+            let groups = crate::common::query::do_query_point_groups(
+                &toc,
+                "vector_groups",
+                request.request,
+                None,
+                ShardSelectorInternal::All,
+                auth.clone(),
+                None,
+                HwMeasurementAcc::disposable(),
+                Some(&vector_settings),
+            )
+            .await
+            .unwrap();
+            assert_eq!(groups.groups.len(), 1);
+            assert_eq!(groups.groups[0].id, GroupId::from("b"));
+            assert_eq!(groups.groups[0].hits[0].id, 2.into());
+            assert_eq!(groups.groups[0].hits[0].score, 1.0);
+
             let prefetched_query_groups = crate::common::query::do_query_point_groups(
                 &toc,
                 "vector_groups",
@@ -10307,23 +10383,9 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(point_id_average_query_groups.groups.len(), 2);
-            assert_eq!(
-                point_id_average_query_groups.groups[0].id,
-                GroupId::from("a")
-            );
-            assert_eq!(
-                point_id_average_query_groups.groups[0].hits[0].score,
-                9.5
-            );
-            assert_eq!(
-                point_id_average_query_groups.groups[1].id,
-                GroupId::from("b")
-            );
-            assert_eq!(
-                point_id_average_query_groups.groups[1].hits[0].score,
-                6.0
-            );
+            assert_eq!(point_id_average_query_groups.groups.len(), 1);
+            assert_eq!(point_id_average_query_groups.groups[0].id, GroupId::from("b"));
+            assert_eq!(point_id_average_query_groups.groups[0].hits[0].score, 6.0);
 
             let recommend_query = crate::common::query::do_query_points(
                 &toc,
@@ -10393,11 +10455,9 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(point_id_average_query.len(), 2);
-            assert_eq!(point_id_average_query[0].id, 1.into());
-            assert_eq!(point_id_average_query[0].score, 9.5);
-            assert_eq!(point_id_average_query[1].id, 2.into());
-            assert_eq!(point_id_average_query[1].score, 6.0);
+            assert_eq!(point_id_average_query.len(), 1);
+            assert_eq!(point_id_average_query[0].id, 2.into());
+            assert_eq!(point_id_average_query[0].score, 6.0);
 
             let mmr_query = crate::common::query::do_query_points(
                 &toc,
@@ -10505,10 +10565,10 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(recommend_best_point_id_query[0].id, 2.into());
+            assert_eq!(recommend_best_point_id_query[0].id, 1.into());
             assert_eq!(
                 recommend_best_point_id_query[0].score,
-                common::math::scaled_fast_sigmoid(10.0)
+                common::math::scaled_fast_sigmoid(8.0)
             );
 
             let recommend_sum_query = crate::common::query::do_query_points(
@@ -10579,8 +10639,8 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(recommend_sum_point_id_query[0].id, 2.into());
-            assert_eq!(recommend_sum_point_id_query[0].score, 6.0);
+            assert_eq!(recommend_sum_point_id_query[0].id, 1.into());
+            assert_eq!(recommend_sum_point_id_query[0].score, -1.0);
 
             let discover_query = crate::common::query::do_query_points(
                 &toc,
@@ -10822,11 +10882,9 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(context_point_id_groups.groups.len(), 2);
+            assert_eq!(context_point_id_groups.groups.len(), 1);
             assert_eq!(context_point_id_groups.groups[0].id, GroupId::from("a"));
             assert_eq!(context_point_id_groups.groups[0].hits[0].score, 0.0);
-            assert_eq!(context_point_id_groups.groups[1].id, GroupId::from("b"));
-            assert_eq!(context_point_id_groups.groups[1].hits[0].score, common::math::fast_sigmoid(4.0 - 10.0 - f32::EPSILON));
 
             let discover_point_id_context_groups = crate::common::query::do_query_point_groups(
                 &toc,
@@ -10865,7 +10923,7 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(discover_point_id_context_groups.groups.len(), 2);
+            assert_eq!(discover_point_id_context_groups.groups.len(), 1);
             assert_eq!(
                 discover_point_id_context_groups.groups[0].id,
                 GroupId::from("a")
@@ -10873,14 +10931,6 @@ esac
             assert_eq!(
                 discover_point_id_context_groups.groups[0].hits[0].score,
                 1.0 + common::math::scaled_fast_sigmoid(9.0)
-            );
-            assert_eq!(
-                discover_point_id_context_groups.groups[1].id,
-                GroupId::from("b")
-            );
-            assert_eq!(
-                discover_point_id_context_groups.groups[1].hits[0].score,
-                -1.0 + common::math::scaled_fast_sigmoid(4.0)
             );
 
             let context_point_id_query = crate::common::query::do_query_points(
@@ -10949,8 +10999,8 @@ esac
             .await
             .unwrap();
             assert_eq!(point_id_nearest_query.len(), 1);
-            assert_eq!(point_id_nearest_query[0].id, 2.into());
-            assert_eq!(point_id_nearest_query[0].score, 10.0);
+            assert_eq!(point_id_nearest_query[0].id, 1.into());
+            assert_eq!(point_id_nearest_query[0].score, 8.0);
 
             let point_id_nearest_groups = crate::common::query::do_query_point_groups(
                 &toc,
@@ -10981,11 +11031,9 @@ esac
             )
             .await
             .unwrap();
-            assert_eq!(point_id_nearest_groups.groups.len(), 2);
-            assert_eq!(point_id_nearest_groups.groups[0].id, GroupId::from("b"));
-            assert_eq!(point_id_nearest_groups.groups[0].hits[0].score, 10.0);
-            assert_eq!(point_id_nearest_groups.groups[1].id, GroupId::from("a"));
-            assert_eq!(point_id_nearest_groups.groups[1].hits[0].score, 8.0);
+            assert_eq!(point_id_nearest_groups.groups.len(), 1);
+            assert_eq!(point_id_nearest_groups.groups[0].id, GroupId::from("a"));
+            assert_eq!(point_id_nearest_groups.groups[0].hits[0].score, 8.0);
 
             let recommend = crate::common::query::do_recommend_points(
                 &toc,
@@ -17660,8 +17708,8 @@ esac
             .await
             .unwrap();
             assert_eq!(point_id_hnsw_query_result.len(), 1);
-            assert_eq!(point_id_hnsw_query_result[0].id, 2.into());
-            assert_eq!(point_id_hnsw_query_result[0].score, 10.0);
+            assert_eq!(point_id_hnsw_query_result[0].id, 1.into());
+            assert_eq!(point_id_hnsw_query_result[0].score, 8.0);
 
             let vector_cache_dir = vector_collection.path().join("ckks_sidecar_hnsw_graphs");
             if vector_cache_dir.exists() {
