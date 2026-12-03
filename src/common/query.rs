@@ -2032,6 +2032,7 @@ async fn ckks_vector_search_points_with_scoring(
             // incrementally: every newly selected point is scored against all remaining
             // candidates in batched bridge calls, so a selection of k points costs O(k)
             // batched round trips instead of O(k^2 * candidates) single-item calls.
+            let batch_size = plan.ckks_scoring_source_batch_max().max(1);
             let mut max_similarity = vec![f32::NEG_INFINITY; candidates.len()];
             let mut remaining = (1..candidates.len()).collect::<Vec<_>>();
             let mut newly_selected = 0usize;
@@ -2045,7 +2046,7 @@ async fn ckks_vector_search_points_with_scoring(
                         .copied()
                         .filter(|idx| encrypted_by_id.contains_key(&candidates[*idx].id))
                         .collect::<Vec<_>>();
-                    for chunk in scoreable.chunks(source_batch_max.max(1)) {
+                    for chunk in scoreable.chunks(batch_size) {
                         let batch = chunk
                             .iter()
                             .filter_map(|idx| encrypted_by_id.get(&candidates[*idx].id).cloned())
