@@ -4660,6 +4660,12 @@ The bridge reads newline-delimited JSON requests from stdin and writes one
 newline-delimited JSON response per request to stdout. The backend reuses the
 same child process while the bridge stays healthy and respawns it if the worker
 exits between requests.
+
+Cloning a configured `CommandOpenFheBackend` shares its running workers and
+pool limit across the clones. Applying a builder such as `with_timeout`,
+`with_args`, or `with_pool_size` gives the returned backend a fresh pool.
+Configure the backend before cloning it to share one worker budget.
+
 Single vector encryption requests use `operation: encrypt`; batch vector
 encryption requests use `operation: encrypt_batch`; query-vector encryption
 requests use `operation: encrypt_query`. Encrypted-query scoring requests use
