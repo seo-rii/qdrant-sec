@@ -1,13 +1,14 @@
 use data_encoding::BASE64URL_NOPAD;
 use proptest::prelude::*;
 use qdrant_sec::{
-    AeadCipher, AeadKeyring, CLIENT_ENCRYPTED_PAYLOAD_MARKER, ClientPayloadNonceReplayKey,
-    ClientPayloadSignatureVerification, ClientPayloadValidationContext, ENCRYPTED_PAYLOAD_MARKER,
-    EncryptionError, ExistingPayloadMode, PAYLOAD_TEXT_ENVELOPE_KIND, PayloadEncryptionError,
-    PayloadEncryptionPolicy, PayloadTextEncryptor, SecretKey, ServerPayloadValidationContext,
-    client_payload_nonce_replay_key, client_payload_signature_key_id,
-    client_payload_signature_message, is_client_encrypted_payload_value,
-    is_encrypted_payload_value, validate_client_payload_value,
+    AeadCipher, AeadKeyring, CLIENT_ENCRYPTED_PAYLOAD_MARKER, ClientPayloadBlindIndexContext,
+    ClientPayloadNonceReplayKey, ClientPayloadSignatureVerification,
+    ClientPayloadValidationContext, ENCRYPTED_PAYLOAD_MARKER, EncryptionError, ExistingPayloadMode,
+    PAYLOAD_TEXT_ENVELOPE_KIND, PayloadEncryptionError, PayloadEncryptionPolicy,
+    PayloadTextEncryptor, SecretKey, ServerPayloadValidationContext,
+    client_payload_blind_index_token, client_payload_nonce_replay_key,
+    client_payload_signature_key_id, client_payload_signature_message,
+    is_client_encrypted_payload_value, is_encrypted_payload_value, validate_client_payload_value,
     validate_client_payload_value_after_runtime_verification,
     validate_client_payload_value_for_runtime,
     validate_server_payload_value_after_runtime_encryption, validate_server_payload_value_metadata,
@@ -298,8 +299,7 @@ fn client_blind_index_token_matches_sdk_test_vector() {
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("test vector must define string field {key}"))
     };
-    let normalized = get("plaintext").trim().to_lowercase();
-    assert_eq!(normalized, get("normalized_plaintext"));
+    assert_eq!(get("normalization"), "unicode-nfc-trim-lowercase-v1");
 
     let version = fixture["version"].as_u64().unwrap().to_string();
     let rk_epoch = fixture["rk_epoch"].as_u64().unwrap().to_string();
@@ -313,7 +313,7 @@ fn client_blind_index_token_matches_sdk_test_vector() {
         get("key_id").as_bytes(),
         get("rk_id").as_bytes(),
         rk_epoch.as_bytes(),
-        normalized.as_bytes(),
+        get("normalized_plaintext").as_bytes(),
     ] {
         message.extend_from_slice(&(field.len() as u32).to_be_bytes());
         message.extend_from_slice(field);
@@ -331,12 +331,127 @@ fn client_blind_index_token_matches_sdk_test_vector() {
     let token = hmac::sign(&key, &message);
     assert_eq!(BASE64URL_NOPAD.encode(token.as_ref()), get("token_b64"));
 
-    let mut changed = message.clone();
-    changed.extend_from_slice(b"!");
-    assert_ne!(
-        BASE64URL_NOPAD.encode(hmac::sign(&key, &changed).as_ref()),
+    let context = ClientPayloadBlindIndexContext {
+        tenant_id: get("tenant_id"),
+        collection_id: get("collection_id"),
+        field_path: get("field_path"),
+        key_id: get("key_id"),
+        rk_id: get("rk_id"),
+        rk_epoch: fixture["rk_epoch"].as_u64().unwrap(),
+    };
+    let key = SecretKey::try_from_slice(&key_bytes).unwrap();
+    assert_eq!(
+        client_payload_blind_index_token(&key, context, get("plaintext")).unwrap(),
         get("token_b64"),
     );
+}
+
+const BLIND_INDEX_CONTEXT: ClientPayloadBlindIndexContext<'static> =
+    ClientPayloadBlindIndexContext {
+        tenant_id: "tenant-a",
+        collection_id: "32345678-90ab-cdef-1234-567890abcdef",
+        field_path: "contact.name",
+        key_id: "tenant-a:payload",
+        rk_id: "tenant-a/client-payload-rk",
+        rk_epoch: 3,
+    };
+
+#[test]
+fn client_blind_index_normalizes_unicode_without_folding_internal_whitespace() {
+    let key = SecretKey::from_bytes([11; 32]);
+    let token = |text| client_payload_blind_index_token(&key, BLIND_INDEX_CONTEXT, text).unwrap();
+    assert_eq!(token("\u{2003}CAFE\u{301} 서울\t"), token("café 서울"));
+    assert_eq!(token("İ"), token("i\u{307}"));
+    assert_ne!(token("café 서울"), token("café  서울"));
+    assert_ne!(token("café"), token("cafe"));
+}
+
+#[test]
+fn client_blind_index_separates_keys_and_each_context_field() {
+    let key = SecretKey::from_bytes([11; 32]);
+    let base = BLIND_INDEX_CONTEXT;
+    let token = client_payload_blind_index_token(&key, base, "value").unwrap();
+    for changed in [
+        ClientPayloadBlindIndexContext {
+            tenant_id: "tenant-b",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            collection_id: "42345678-90ab-cdef-1234-567890abcdef",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            field_path: "contact.address",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            key_id: "tenant-a:other",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            rk_id: "tenant-a/other",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            rk_epoch: 4,
+            ..base
+        },
+    ] {
+        assert_ne!(
+            token,
+            client_payload_blind_index_token(&key, changed, "value").unwrap()
+        );
+    }
+    let other_key = SecretKey::from_bytes([12; 32]);
+    assert_ne!(
+        token,
+        client_payload_blind_index_token(&other_key, base, "value").unwrap()
+    );
+}
+
+#[test]
+fn client_blind_index_rejects_invalid_context_and_redacts_identifiers() {
+    let key = SecretKey::from_bytes([11; 32]);
+    let base = BLIND_INDEX_CONTEXT;
+    for invalid in [
+        ClientPayloadBlindIndexContext {
+            tenant_id: "",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            collection_id: "docs",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            collection_id: "32345678-90AB-CDEF-1234-567890ABCDEF",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            field_path: "contact..name",
+            ..base
+        },
+        ClientPayloadBlindIndexContext {
+            key_id: "bad id",
+            ..base
+        },
+        ClientPayloadBlindIndexContext { rk_id: "", ..base },
+        ClientPayloadBlindIndexContext {
+            rk_epoch: 0,
+            ..base
+        },
+    ] {
+        assert!(client_payload_blind_index_token(&key, invalid, "value").is_err());
+    }
+    let debug = format!("{base:?}");
+    for field in [
+        base.tenant_id,
+        base.collection_id,
+        base.field_path,
+        base.key_id,
+        base.rk_id,
+    ] {
+        assert!(!debug.contains(field));
+    }
 }
 
 #[test]

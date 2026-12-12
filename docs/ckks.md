@@ -2138,6 +2138,56 @@ outside Qdrant:
   `metadata-exact-match-token/v1` field. Plain Qdrant payload indexes remain
   unsupported for encrypted fields themselves.
 
+#### Rust client example
+
+Run the [client payload example](../lib/crypto/examples/client_payload.rs) with
+`cargo run --locked -p qdrant-sec --example client_payload`. It uses temporary
+keys and a local JSON round trip. For a live collection, provision the Ed25519
+public key in the registry above and keep the private signing key, resource key
+and separate blind-index key in client storage.
+
+1. Construct `ClientPayloadCipher` with the persisted collection UUID, the
+   collection's `key_id`, its nonzero encryption epoch and the client resource key.
+   This profile uses the same identifier for `key_id` and `rk_id`.
+2. For exact matching, compute `client_payload_blind_index_token` over the source
+   field (for example `body`). Pass the destination path and token to `seal` and
+   include that token in the payload at `body__blind_eq`. Use an empty slice for
+   fields without indexes. The token helper applies Unicode NFC, trims surrounding
+   whitespace and lowercases the text in that order. Encryption preserves the
+   original UTF-8 text.
+3. Call `seal` for each write attempt. Put the returned marker at the source field.
+   The maximum text size is 1,048,560 bytes, leaving 16 bytes for the GCM tag.
+   Use the decimal point ID or its lowercase hyphenated UUID string.
+4. Retrieve the field in raw mode. Call `open` with the requested point and field
+   and a trusted signing key ID and public key. It verifies the signature and
+   authenticates the ciphertext before returning a zeroizing string. Select keys
+   and allowed epochs from trusted client configuration. An authentic older value
+   for the same location and epoch can still verify. Applications that require
+   read freshness need an independent version check.
+
+#### Client payload interoperability
+
+The [AEAD test vector](qdrant-sec-client-payload-aead-test-vector.json) defines the
+Rust client's byte format. Its fixed keys and nonce are for testing only. The
+server still treats client ciphertext as opaque. Other clients can use this
+format to open values written by the reference client.
+
+- Derive 32 bytes with HKDF-SHA256 from the resource key and the ASCII salt
+  `qdrant-sec-aead-master-key-v1`. The info consists of six fields, each prefixed
+  with its byte length as a big-endian u64. In order, they are
+  `qdrant-sec/hkdf-context-info/v1`, `qdrant-sec/client-payload-text/v1`,
+  `qdrant-sec/client-payload-key/v1`, the lowercase hyphenated collection UUID,
+  the key ID and the epoch encoded as a big-endian u64.
+- Construct AES-256-GCM AAD using the [signature byte format](qdrant-sec-client-payload-signature-test-vector.json)
+  with domain `qdrant-sec/client-payload-aad/v1`. Omit both the ciphertext length
+  and the ciphertext. Retain the sorted blind-index manifest, encoded nonce,
+  signature algorithm and signing key ID.
+- Append the GCM tag to the ciphertext and encode with unpadded base64url. Sign
+  the complete signature message including this field, using the original
+  `qdrant-sec/client-payload-signature/v1` domain. The per-key random-nonce
+  invocation counter is process-local. Account for all clients and restarts when
+  setting the key rotation schedule.
+
 Collection encryption rules are configured only through the canonical
 `params.encryption` section. The old `params.ckks` shape is no longer accepted
 on public REST/gRPC create/update paths; use explicit provider bindings instead:

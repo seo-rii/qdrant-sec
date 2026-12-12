@@ -8,6 +8,12 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+mod blind_index;
+mod client;
+
+pub use blind_index::{ClientPayloadBlindIndexContext, client_payload_blind_index_token};
+pub use client::ClientPayloadCipher;
+
 use crate::aead::{
     AeadCipher, AeadKeyring, EncryptedEnvelope, EncryptionContext, EncryptionError,
     EncryptionPurpose, METADATA_VALUE_KEY_DOMAIN, PAYLOAD_TEXT_KEY_DOMAIN, SecretKey,
@@ -1830,8 +1836,17 @@ fn validate_client_payload_signature(
 }
 
 fn client_payload_signature_message_for_envelope(envelope: &ClientPayloadEnvelope) -> Vec<u8> {
+    let mut message = client_payload_message_prefix(envelope, CLIENT_PAYLOAD_SIGNATURE_DOMAIN);
+    push_len_prefixed(&mut message, envelope.ciphertext.as_bytes());
+    push_client_payload_signer(&mut message, envelope);
+    message
+}
+
+// The client AEAD and the existing wire signature bind the same canonical metadata.
+// Their domains differ, and only the signature can include the resulting ciphertext.
+fn client_payload_message_prefix(envelope: &ClientPayloadEnvelope, domain: &str) -> Vec<u8> {
     let mut message = Vec::new();
-    push_len_prefixed(&mut message, CLIENT_PAYLOAD_SIGNATURE_DOMAIN.as_bytes());
+    push_len_prefixed(&mut message, domain.as_bytes());
     push_u16(&mut message, envelope.version);
     push_len_prefixed(&mut message, envelope.kind.as_bytes());
     push_len_prefixed(&mut message, envelope.algorithm.as_bytes());
@@ -1855,15 +1870,17 @@ fn client_payload_signature_message_for_envelope(envelope: &ClientPayloadEnvelop
         push_len_prefixed(&mut message, binding.token.as_bytes());
     }
     push_len_prefixed(&mut message, envelope.nonce.as_bytes());
-    push_len_prefixed(&mut message, envelope.ciphertext.as_bytes());
-    if let Some(signature) = &envelope.signature {
-        push_len_prefixed(&mut message, signature.alg.as_bytes());
-        push_len_prefixed(&mut message, signature.key_id.as_bytes());
-    } else {
-        push_len_prefixed(&mut message, &[]);
-        push_len_prefixed(&mut message, &[]);
-    }
     message
+}
+
+fn push_client_payload_signer(message: &mut Vec<u8>, envelope: &ClientPayloadEnvelope) {
+    if let Some(signature) = &envelope.signature {
+        push_len_prefixed(message, signature.alg.as_bytes());
+        push_len_prefixed(message, signature.key_id.as_bytes());
+    } else {
+        push_len_prefixed(message, &[]);
+        push_len_prefixed(message, &[]);
+    }
 }
 
 fn push_len_prefixed(message: &mut Vec<u8>, value: &[u8]) {

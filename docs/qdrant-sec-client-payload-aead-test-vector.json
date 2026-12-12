@@ -1,0 +1,43 @@
+{
+  "resource_key_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "signing_seed_b64": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "signing_public_key_b64": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc",
+  "plaintext": "서울에서 보낸 편지 📬",
+  "derived_key_b64": "FzUy1D2qTezbg9PzXL19pyWFXS3x1fPYtPrZ6ISAdHw",
+  "aad_b64": "AAAAIHFkcmFudC1zZWMvY2xpZW50LXBheWxvYWQtYWFkL3YxAAEAAAAMcGF5bG9hZF90ZXh0AAAAC0FFUy0yNTYtR0NNAQAAABp0ZW5hbnQtYS9jbGllbnQtcmstMjAyNi0wNAEAAAAadGVuYW50LWEvY2xpZW50LXJrLTIwMjYtMDQBAAAAAAAAAAMBAAAAIXFkcmFudC1zZWMvY2xpZW50LXBheWxvYWQtdGV4dC92MQAAACQzMjM0NTY3OC05MGFiLTRkZWYtOTIzNC01Njc4OTBhYmNkZWYAAAACNDIAAAANZG9jdW1lbnQuYm9keQABAAAAAgAAAA5ib2R5X19ibGluZF9lcQAAACtnSUdDZzRTRmhvZUlpWXFMakkyT2o1Q1JrcE9VbFphWG1KbWFtNXlkbnA4AAAAF2RvY3VtZW50LmJvZHlfX2JsaW5kX2VxAAAAK1lHRmlZMlJsWm1kb2FXcHJiRzF1YjNCeGNuTjBkWFozZUhsNmUzeDlmbjgAAAAQUUVGQ1EwUkZSa2RJU1VwTAAAAAdlZDI1NTE5AAAAGnRlbmFudC1hL2NsaWVudC1zaWduaW5nLXYx",
+  "signature_message_b64": "AAAAJnFkcmFudC1zZWMvY2xpZW50LXBheWxvYWQtc2lnbmF0dXJlL3YxAAEAAAAMcGF5bG9hZF90ZXh0AAAAC0FFUy0yNTYtR0NNAQAAABp0ZW5hbnQtYS9jbGllbnQtcmstMjAyNi0wNAEAAAAadGVuYW50LWEvY2xpZW50LXJrLTIwMjYtMDQBAAAAAAAAAAMBAAAAIXFkcmFudC1zZWMvY2xpZW50LXBheWxvYWQtdGV4dC92MQAAACQzMjM0NTY3OC05MGFiLTRkZWYtOTIzNC01Njc4OTBhYmNkZWYAAAACNDIAAAANZG9jdW1lbnQuYm9keQABAAAAAgAAAA5ib2R5X19ibGluZF9lcQAAACtnSUdDZzRTRmhvZUlpWXFMakkyT2o1Q1JrcE9VbFphWG1KbWFtNXlkbnA4AAAAF2RvY3VtZW50LmJvZHlfX2JsaW5kX2VxAAAAK1lHRmlZMlJsWm1kb2FXcHJiRzF1YjNCeGNuTjBkWFozZUhsNmUzeDlmbjgAAAAQUUVGQ1EwUkZSa2RJU1VwTAAAAD9PVGR0ZE1obVZJYXVqdW1vVEFwZjMxYlpkY2ZIZ2t4b1ZHRDZ1aVpRbjMtZ2ZLQWl6bzlKaEhRQ2ZDSUd6RWsAAAAHZWQyNTUxOQAAABp0ZW5hbnQtYS9jbGllbnQtc2lnbmluZy12MQ",
+  "value": {
+    "$qdrant_client_aead": {
+      "version": 1,
+      "kind": "payload_text",
+      "algorithm": "AES-256-GCM",
+      "key_id": "tenant-a/client-rk-2026-04",
+      "rk_id": "tenant-a/client-rk-2026-04",
+      "rk_epoch": 3,
+      "kdf_domain": "qdrant-sec/client-payload-text/v1",
+      "aad": {
+        "collection_id": "32345678-90ab-4def-9234-567890abcdef",
+        "point_id": "42",
+        "field_path": "document.body",
+        "schema_version": 1
+      },
+      "nonce": "QEFCQ0RFRkdISUpL",
+      "ciphertext": "OTdtdMhmVIaujumoTApf31bZdcfHgkxoVGD6uiZQn3-gfKAizo9JhHQCfCIGzEk",
+      "blind_indexes": [
+        {
+          "field_path": "document.body__blind_eq",
+          "token": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8"
+        },
+        {
+          "field_path": "body__blind_eq",
+          "token": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8"
+        }
+      ],
+      "signature": {
+        "alg": "ed25519",
+        "key_id": "tenant-a/client-signing-v1",
+        "sig": "w-6dq-aIWgrFk7lBVWLH9fh25Dby807e4lKCaONJZp5n8cJxPoGEyd6OoLaRVI9ucIFVLluplZ50G9eaAD7oCA"
+      }
+    }
+  }
+}
