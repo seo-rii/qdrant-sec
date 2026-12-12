@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use collection::PrivateOramOwnerRecoveryStorePairResourcesV1;
 use collection::collection::Collection;
+use collection::collection_state::State as CollectionState;
 use collection::config::{CollectionConfigInternal, EncryptionRuleRef, ShardingMethod};
 use collection::operations::snapshot_ops::SnapshotDescription;
 use collection::operations::verification::new_unchecked_verification_pass;
@@ -2344,52 +2345,85 @@ async fn rollback_installing_private_oram_recovery(
     install_guard.publish_fenced_collection(collection).await
 }
 
+struct PrivateOramExternalRecoveryTopology {
+    source_shard_ids: Vec<ShardId>,
+    owner_peer_ids: Vec<PeerId>,
+    layout_digest: String,
+}
+
+fn private_oram_external_recovery_topology(
+    state: &CollectionState,
+    collection_id: &str,
+    this_peer_id: PeerId,
+    local_shards: Option<Vec<ShardId>>,
+) -> StorageResult<PrivateOramExternalRecoveryTopology> {
+    let params = &state.config.params;
+    let shard_count = params.shard_number.get();
+    if params.replication_factor.get() != 1
+        || params.sharding_method.unwrap_or_default() != ShardingMethod::Auto
+        || !state.shards_key_mapping.is_empty()
+        || state.resharding.is_some()
+        || !state.transfers.is_empty()
+        || state.shards.len() != shard_count as usize
+    {
+        return Err(invalid_external_recovery_state());
+    }
+
+    // Automatic snapshots enumerate 0..shard_number. A detached install has only
+    // its captured metadata until the collection is reloaded and checked again.
+    let mut source_shard_ids =
+        local_shards.unwrap_or_else(|| state.shards.keys().copied().collect());
+    source_shard_ids.sort_unstable();
+    if !source_shard_ids.iter().copied().eq(0..shard_count) {
+        return Err(invalid_external_recovery_state());
+    }
+
+    let mut entries = Vec::with_capacity(state.shards.len());
+    for &shard_id in &source_shard_ids {
+        let shard = state
+            .shards
+            .get(&shard_id)
+            .ok_or_else(invalid_external_recovery_state)?;
+        if shard.replicas.len() != 1
+            || shard.replicas.get(&this_peer_id) != Some(&ReplicaState::Active)
+        {
+            return Err(invalid_external_recovery_state());
+        }
+        entries.push(PrivateOramShardLayoutEntry {
+            shard_id,
+            shard_key: None,
+            owner_peer_ids: vec![this_peer_id],
+        });
+    }
+    let (owner_peer_ids, layout_digest) =
+        canonical_private_oram_shard_layout_digest(collection_id, ShardingMethod::Auto, &entries)?;
+    if owner_peer_ids != [this_peer_id] {
+        return Err(invalid_external_recovery_state());
+    }
+    Ok(PrivateOramExternalRecoveryTopology {
+        source_shard_ids,
+        owner_peer_ids,
+        layout_digest,
+    })
+}
+
 async fn validate_loaded_private_oram_recovery_collection(
     collection: &Collection,
     context: &PrivateOramExternalRecoveryContext,
 ) -> StorageResult<()> {
     let state = collection.state().await;
-    if state.config != context.config
-        || state.resharding.is_some()
-        || !state.transfers.is_empty()
-        || state.shards.is_empty()
-    {
+    if state.config != context.config {
         return Err(invalid_external_recovery_state());
     }
-
-    let mut entries = Vec::with_capacity(state.shards.len());
-    let mut metadata_local_shard_ids = Vec::new();
-    for (shard_id, shard) in &state.shards {
-        if shard.replicas.is_empty()
-            || shard
-                .replicas
-                .values()
-                .any(|replica_state| *replica_state != ReplicaState::Active)
-        {
-            return Err(invalid_external_recovery_state());
-        }
-        if shard.replicas.contains_key(&context.this_peer_id) {
-            metadata_local_shard_ids.push(*shard_id);
-        }
-        entries.push(PrivateOramShardLayoutEntry {
-            shard_id: *shard_id,
-            shard_key: state.shards_key_mapping.shard_key(*shard_id),
-            owner_peer_ids: shard.replicas.keys().copied().collect(),
-        });
-    }
-    metadata_local_shard_ids.sort_unstable();
-    let mut actual_local_shard_ids = collection.get_local_shards().await;
-    actual_local_shard_ids.sort_unstable();
-    let (owner_peer_ids, layout_digest) = canonical_private_oram_shard_layout_digest(
+    let topology = private_oram_external_recovery_topology(
+        &state,
         &context.collection_id,
-        state.config.params.sharding_method.unwrap_or_default(),
-        &entries,
+        context.this_peer_id,
+        Some(collection.get_local_shards().await),
     )?;
-    if metadata_local_shard_ids != context.source_shard_ids
-        || actual_local_shard_ids != context.source_shard_ids
-        || actual_local_shard_ids != metadata_local_shard_ids
-        || owner_peer_ids != context.layout.owner_peer_ids
-        || layout_digest != context.layout.layout_digest
+    if topology.source_shard_ids != context.source_shard_ids
+        || topology.owner_peer_ids != context.layout.owner_peer_ids
+        || topology.layout_digest != context.layout.layout_digest
     {
         return Err(invalid_external_recovery_state());
     }
@@ -2587,104 +2621,48 @@ async fn resolve_private_oram_external_recovery_context(
     let detached = recovery_operation_id_hash.and_then(|operation_id_hash| {
         toc.private_oram_external_recovery_detached_state(collection_name, operation_id_hash)
     });
-    let (config, collection_id, source_shard_ids, observed_layout) =
-        if let Some((detached_collection_id, detached)) = detached {
-            if detached.resharding.is_some()
-                || !detached.transfers.is_empty()
-                || detached.shards.is_empty()
-                || detached.shards.len() > 2
-            {
-                return Err(invalid_external_recovery_state());
-            }
-            let detached_id = detached.config.stable_crypto_id(collection_name)?;
-            if detached_id != detached_collection_id {
-                return Err(invalid_external_recovery_state());
-            }
-            let mut entries = Vec::with_capacity(detached.shards.len());
-            let mut local_shard_ids = Vec::new();
-            for (shard_id, shard) in &detached.shards {
-                if shard.replicas.len() != 1
-                    || shard.replicas.get(&toc.this_peer_id) != Some(&ReplicaState::Active)
-                {
-                    return Err(invalid_external_recovery_state());
-                }
-                local_shard_ids.push(*shard_id);
-                entries.push(PrivateOramShardLayoutEntry {
-                    shard_id: *shard_id,
-                    shard_key: detached.shards_key_mapping.shard_key(*shard_id),
-                    owner_peer_ids: shard.replicas.keys().copied().collect(),
-                });
-            }
-            local_shard_ids.sort_unstable();
-            let layout = canonical_private_oram_shard_layout_digest(
-                &detached_collection_id,
-                detached.config.params.sharding_method.unwrap_or_default(),
-                &entries,
-            )?;
-            (
-                detached.config,
-                detached_collection_id,
-                local_shard_ids,
-                layout,
-            )
-        } else {
-            let collection = match recovery_operation_id_hash {
-                Some(operation_id_hash) => {
-                    toc.get_collection_for_private_oram_external_recovery(
-                        &collection_pass,
-                        operation_id_hash,
-                    )
-                    .await?
-                }
-                None => toc.get_collection(&collection_pass).await?,
-            };
-            if collection.name() != collection_name {
-                return Err(invalid_external_recovery_state());
-            }
-            toc.require_private_oram_snapshot_recovery_complete(&collection)?;
-            let config = collection.config_snapshot().await;
-            let collection_id = config.stable_crypto_id(collection_name)?;
-            let state = collection.state().await;
-            if state.config != config
-                || state.resharding.is_some()
-                || !state.transfers.is_empty()
-                || state.shards.is_empty()
-                || state.shards.len() > 2
-                || state.shards.values().any(|shard| {
-                    shard.replicas.len() != 1
-                        || shard.replicas.get(&toc.this_peer_id) != Some(&ReplicaState::Active)
-                })
-            {
-                return Err(invalid_external_recovery_state());
-            }
-            let entries = state
-                .shards
-                .iter()
-                .map(|(shard_id, shard)| PrivateOramShardLayoutEntry {
-                    shard_id: *shard_id,
-                    shard_key: state.shards_key_mapping.shard_key(*shard_id),
-                    owner_peer_ids: shard.replicas.keys().copied().collect(),
-                })
-                .collect::<Vec<_>>();
-            let observed_layout = canonical_private_oram_shard_layout_digest(
-                &collection_id,
-                state.config.params.sharding_method.unwrap_or_default(),
-                &entries,
-            )?;
-            let mut local_shard_ids = collection.get_local_shards().await;
-            local_shard_ids.sort_unstable();
-            let mut expected_local_shard_ids = state.shards.keys().copied().collect::<Vec<_>>();
-            expected_local_shard_ids.sort_unstable();
-            if local_shard_ids != expected_local_shard_ids {
-                return Err(invalid_external_recovery_state());
-            }
-            (config, collection_id, local_shard_ids, observed_layout)
-        };
-    if config.params.replication_factor.get() != 1
-        || config.params.sharding_method.unwrap_or_default() != ShardingMethod::Auto
+    let (config, collection_id, topology) = if let Some((detached_collection_id, state)) = detached
     {
-        return Err(invalid_external_recovery_state());
-    }
+        let collection_id = state.config.stable_crypto_id(collection_name)?;
+        if collection_id != detached_collection_id {
+            return Err(invalid_external_recovery_state());
+        }
+        let topology = private_oram_external_recovery_topology(
+            &state,
+            &collection_id,
+            toc.this_peer_id,
+            None,
+        )?;
+        (state.config, collection_id, topology)
+    } else {
+        let collection = match recovery_operation_id_hash {
+            Some(operation_id_hash) => {
+                toc.get_collection_for_private_oram_external_recovery(
+                    &collection_pass,
+                    operation_id_hash,
+                )
+                .await?
+            }
+            None => toc.get_collection(&collection_pass).await?,
+        };
+        if collection.name() != collection_name {
+            return Err(invalid_external_recovery_state());
+        }
+        toc.require_private_oram_snapshot_recovery_complete(&collection)?;
+        let config = collection.config_snapshot().await;
+        let collection_id = config.stable_crypto_id(collection_name)?;
+        let state = collection.state().await;
+        if state.config != config {
+            return Err(invalid_external_recovery_state());
+        }
+        let topology = private_oram_external_recovery_topology(
+            &state,
+            &collection_id,
+            toc.this_peer_id,
+            Some(collection.get_local_shards().await),
+        )?;
+        (config, collection_id, topology)
+    };
     validate_recovered_collection_crypto_config(settings, collection_name, &config)?;
     let keys = private_oram_index_keys_for_config(&config, collection_name)?;
     if keys.is_empty() {
@@ -2715,10 +2693,6 @@ async fn resolve_private_oram_external_recovery_context(
     }
     let index_state_digest =
         canonical_private_oram_index_state_digest(&collection_id, &digest_states)?;
-    let (owner_peer_ids, layout_digest) = observed_layout;
-    if owner_peer_ids != [toc.this_peer_id] {
-        return Err(invalid_external_recovery_state());
-    }
     if allow_layout_reconcile {
         let recovery_key = PrivateOramExternalRecoveryKey {
             collection_id: collection_id.clone(),
@@ -2733,8 +2707,8 @@ async fn resolve_private_oram_external_recovery_context(
     let layout = resolve_private_oram_external_recovery_layout(
         dispatcher,
         &collection_id,
-        owner_peer_ids,
-        layout_digest,
+        topology.owner_peer_ids,
+        topology.layout_digest,
         index_state_digest,
         allow_layout_reconcile,
     )
@@ -2786,18 +2760,13 @@ async fn resolve_private_oram_external_recovery_context(
         (PrivateOramExternalRecoveryOwnerAuthority::LegacyV1, digest)
     };
 
-    if source_shard_ids.is_empty() {
-        return Err(StorageError::bad_request(
-            "private ORAM external recovery requires local source shards",
-        ));
-    }
     Ok(PrivateOramExternalRecoveryContext {
         collection_id,
         vector_name,
         config,
         layout,
         index_states,
-        source_shard_ids,
+        source_shard_ids: topology.source_shard_ids,
         this_peer_id: toc.this_peer_id,
         owner_authority,
         owner_snapshot_authority_digest,
@@ -3172,6 +3141,159 @@ fn invalid_external_recovery_state() -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_state(shard_count: u32) -> CollectionState {
+        use collection::collection_state::ShardInfo;
+        use collection::config::CollectionParams;
+
+        CollectionState {
+            config: CollectionConfigInternal {
+                params: CollectionParams {
+                    shard_number: shard_count.try_into().unwrap(),
+                    replication_factor: 1_u32.try_into().unwrap(),
+                    ..CollectionParams::empty()
+                },
+                hnsw_config: Default::default(),
+                optimizer_config: serde_json::from_value(serde_json::json!({
+                    "default_segment_number": 0,
+                    "flush_interval_sec": 60
+                }))
+                .unwrap(),
+                wal_config: Default::default(),
+                quantization_config: None,
+                strict_mode_config: None,
+                uuid: None,
+                metadata: None,
+            },
+            shards: (0..shard_count)
+                .rev()
+                .map(|id| {
+                    (
+                        id,
+                        ShardInfo {
+                            replicas: HashMap::from([(7, ReplicaState::Active)]),
+                        },
+                    )
+                })
+                .collect(),
+            resharding: None,
+            transfers: Default::default(),
+            shards_key_mapping: Default::default(),
+            payload_index_schema: Default::default(),
+        }
+    }
+
+    #[test]
+    fn external_recovery_binds_every_automatic_shard_for_live_and_detached_install() {
+        for count in [1, 2, 3, 8] {
+            let state = recovery_state(count);
+            let live = private_oram_external_recovery_topology(
+                &state,
+                "docs",
+                7,
+                Some((0..count).rev().collect()),
+            )
+            .unwrap();
+            let detached =
+                private_oram_external_recovery_topology(&state, "docs", 7, None).unwrap();
+            assert_eq!(live.source_shard_ids, (0..count).collect::<Vec<_>>());
+            assert_eq!(live.owner_peer_ids, [7]);
+            assert_eq!(live.source_shard_ids, detached.source_shard_ids);
+            assert_eq!(live.layout_digest, detached.layout_digest);
+        }
+    }
+
+    #[test]
+    fn external_recovery_rejects_missing_extra_and_substituted_shards() {
+        let mut state = recovery_state(3);
+        for local_ids in [
+            vec![],
+            vec![0, 1],
+            vec![0, 1, 1],
+            vec![0, 1, 3],
+            vec![0, 1, 2, 3],
+        ] {
+            assert!(
+                private_oram_external_recovery_topology(&state, "docs", 7, Some(local_ids))
+                    .is_err()
+            );
+        }
+        let shard = state.shards.remove(&2).unwrap();
+        assert!(private_oram_external_recovery_topology(&state, "docs", 7, None).is_err());
+        state.shards.insert(3, shard);
+        assert!(private_oram_external_recovery_topology(&state, "docs", 7, None).is_err());
+        assert!(
+            private_oram_external_recovery_topology(&state, "docs", 7, Some(vec![0, 1, 2]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn external_recovery_rejects_split_degraded_and_unsupported_ownership() {
+        let rejects = |state: &CollectionState| {
+            for local_ids in [None, Some(vec![0, 1, 2])] {
+                assert!(
+                    private_oram_external_recovery_topology(state, "docs", 7, local_ids).is_err()
+                );
+            }
+        };
+        for replicas in [
+            HashMap::new(),
+            HashMap::from([(7, ReplicaState::Dead)]),
+            HashMap::from([(8, ReplicaState::Active)]),
+            HashMap::from([(7, ReplicaState::Active), (8, ReplicaState::Active)]),
+        ] {
+            let mut state = recovery_state(3);
+            state.shards.get_mut(&2).unwrap().replicas = replicas;
+            rejects(&state);
+        }
+        let mut degraded = recovery_state(3);
+        degraded.config.params.replication_factor = 2_u32.try_into().unwrap();
+        rejects(&degraded);
+        let mut custom = recovery_state(3);
+        custom.config.params.sharding_method = Some(ShardingMethod::Custom);
+        rejects(&custom);
+        let mut mapped = recovery_state(3);
+        mapped
+            .shards_key_mapping
+            .insert("tenant".into(), [2].into());
+        rejects(&mapped);
+    }
+
+    #[test]
+    fn external_recovery_rejects_movement_even_with_a_complete_local_shard_set() {
+        use collection::operations::cluster_ops::ReshardingDirection;
+        use collection::shards::resharding::ReshardState;
+        use collection::shards::transfer::ShardTransfer;
+
+        let mut moving = recovery_state(3);
+        moving.transfers.insert(ShardTransfer {
+            shard_id: 2,
+            to_shard_id: None,
+            from: 7,
+            to: 8,
+            sync: true,
+            method: None,
+            private_oram_preinstalled: false,
+            private_oram_layout_transition: None,
+            filter: None,
+        });
+        let mut scaling = recovery_state(3);
+        scaling.resharding = Some(ReshardState::new(
+            uuid::Uuid::from_u128(11),
+            ReshardingDirection::Down,
+            7,
+            2,
+            None,
+        ));
+        for state in [&moving, &scaling] {
+            for local_ids in [None, Some(vec![0, 1, 2])] {
+                assert!(
+                    private_oram_external_recovery_topology(state, "docs", 7, local_ids).is_err()
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn recovery_worker_reservation_outlives_a_cancelled_request() {

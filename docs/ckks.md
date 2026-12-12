@@ -794,8 +794,9 @@ process-local reservation release. Restart reconstructs no stale reservation
 once the operation directory is gone and still republishes the committed
 collection.
 That external path is narrower than the general V2 topology machinery: it
-requires configured RF=1, automatic sharding, one or two shards, and the same
-sole active owner for every shard.
+requires configured RF=1, automatic sharding and the same sole active owner
+for every shard. Shard IDs must cover the complete range from zero through
+`shard_number - 1`. Transfers and resharding must be idle.
 Production release still requires syscall-level durability fault injection,
 the remaining leakage surfaces, production signer/SDK provenance enforcement,
 recovery orphan collection and resource telemetry,
@@ -1213,11 +1214,11 @@ collection before hashing it, records an exact old/new durable install marker,
 and moves the recovery lease from `Staging` to `Installing` before any rename.
 
 `begin` is accepted only on the same peer identity named as the signed source.
-The currently proven V2-C topology requires configured replication factor 1,
-automatic sharding, and exactly one or two shards, each having that peer as its
-sole `Active` replica. Healthy or degraded configured-RF2, custom sharding, and
-split-owner layouts are rejected before snapshot creation, staging creation, or
-layout-state mutation.
+The V2-C topology requires configured replication factor 1 and automatic
+sharding. Every configured shard must have that peer as its sole `Active`
+replica. Live, detached and reloaded state must agree on the full shard set.
+Healthy or degraded configured-RF2, custom sharding and split-owner layouts
+are rejected before snapshot creation, staging creation or layout-state mutation.
 It requires the current stable collection UUID and crypto config, the exact
 canonical local shard set, the exact consensus layout and every private index
 epoch/root, no private ORAM session lease, no pending generic snapshot recovery
@@ -1538,10 +1539,11 @@ delayed committed-marker resume, and load-before-cleanup ordering. The
 completed-commit RF=1 restart gate verifies the first private read and subsequent
 writeback with production proof and HNSW AEAD checks. The external-restore
 process matrix now aborts at `verified`, `prepared`, `old_moved`, `new_promoted`,
-`load_in_progress`, `loaded`, `post_consensus`, and `pre_finalize`, restarts the
+`load_in_progress`, `loaded`, `post_consensus`, `pre_finalize`, `post_finalize`
+and `post_resource_release`, restarts the
 same peer directory and port, resumes the exact transaction, and reopens both
 private HNSW and result sessions at the checkpoint epoch/root for RF=1 same-peer
-one- and two-shard collections. A separate one- and two-shard restore/restart
+collections with one, two and three shards. A separate restore/restart
 gate performs the production HNSW proof/AEAD and result commitment verification
 and commits the next writeback after archive install. The external-restore tests
 do not model power loss inside their archive or live-tree fsync/rename calls.

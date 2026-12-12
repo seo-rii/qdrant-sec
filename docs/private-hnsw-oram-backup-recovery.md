@@ -21,7 +21,10 @@ recovery artifact.
 
 The coordinated external recovery API currently supports the same source peer
 identity recorded in the checkpoint, automatic sharding, replication factor 1,
-and exactly one or two shards for which that peer is the sole `Active` owner.
+and a complete set of shards for which that peer is the sole `Active` owner.
+Confirm that the local shard IDs are exactly `0..shard_number` (exclusive end),
+with no ongoing transfer or resharding operation. Recovery rechecks this
+layout against the detached state and again after loading the collection.
 Healthy or degraded RF=2, custom sharding, split-owner layouts, recovery onto a
 different peer identity, and arbitrary point-in-time rollback are not supported
 by this runbook.
@@ -683,7 +686,7 @@ and stash.
 Production gate 5 is complete only when all applicable items are checked:
 
 - [ ] The deployed topology is within the documented RF=1, automatic-sharding,
-      same-peer, one/two-shard recovery scope.
+      same-peer recovery scope for all configured automatic shards.
 - [ ] Every writeback durably persists the matching encrypted client state
       before application acknowledgement.
 - [ ] RK, checkpoint key, index signer, and recovery signer escrow restores have

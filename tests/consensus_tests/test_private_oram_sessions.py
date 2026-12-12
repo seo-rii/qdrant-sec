@@ -5054,7 +5054,16 @@ def test_private_oram_mutation_v2_acknowledged_snapshot_restore_admits_next_gene
     _assert_private_oram_mutation_v2_archive_chain(peer_dirs[0], 2)
 
 
-@pytest.mark.parametrize("shard_number", [1, 2], ids=["single-shard", "multi-shard"])
+def _assert_restored_private_oram_shards(peer_url: str, shard_number: int):
+    cluster = get_collection_cluster_info(peer_url, COLLECTION)
+    assert not cluster["remote_shards"]
+    local_ids = sorted(shard["shard_id"] for shard in cluster["local_shards"])
+    assert local_ids == list(range(shard_number))
+
+
+@pytest.mark.parametrize(
+    "shard_number", [1, 2, 3], ids=["single-shard", "multi-shard", "three-shards"]
+)
 def test_private_oram_rf1_external_restore_preserves_proof_verified_writeback(
     tmp_path: pathlib.Path,
     shard_number: int,
@@ -5074,6 +5083,9 @@ def test_private_oram_rf1_external_restore_preserves_proof_verified_writeback(
         tmp_path,
         fixture,
     )
+    assert checkpoint_bundle["checkpoint"]["source_shard_ids"] == list(
+        range(shard_number)
+    )
     _restore_private_oram_snapshot(owner_url, snapshot_path, checkpoint_bundle)
 
     owner_process = processes.pop()
@@ -5087,6 +5099,7 @@ def test_private_oram_rf1_external_restore_preserves_proof_verified_writeback(
     restarted_leader = wait_peer_added(restarted_url)
     wait_for_uniform_cluster_status([restarted_url], restarted_leader)
     wait_collection_exists_and_active_on_all_peers(COLLECTION, [restarted_url])
+    _assert_restored_private_oram_shards(restarted_url, shard_number)
 
     hnsw = fixture["hnsw"]
     hnsw_session = _open_hnsw_owner_session(
@@ -6001,7 +6014,9 @@ def test_private_oram_external_restore_worker_limit_is_process_wide(
         "post_resource_release",
     ],
 )
-@pytest.mark.parametrize("shard_number", [1, 2], ids=["single-shard", "multi-shard"])
+@pytest.mark.parametrize(
+    "shard_number", [1, 2, 3], ids=["single-shard", "multi-shard", "three-shards"]
+)
 def test_private_oram_external_restore_recovers_every_process_crash_phase(
     tmp_path: pathlib.Path,
     crash_point: str,
@@ -6024,6 +6039,9 @@ def test_private_oram_external_restore_recovers_every_process_crash_phase(
         owner_url,
         tmp_path,
         fixture,
+    )
+    assert checkpoint_bundle["checkpoint"]["source_shard_ids"] == list(
+        range(shard_number)
     )
     operation_token = _begin_and_upload_private_oram_snapshot(
         owner_url,
@@ -6120,6 +6138,7 @@ def test_private_oram_external_restore_recovers_every_process_crash_phase(
             is True
         )
     wait_collection_exists_and_active_on_all_peers(COLLECTION, [restarted_url])
+    _assert_restored_private_oram_shards(restarted_url, shard_number)
     _assert_replica_can_open_current_sessions(
         restarted_url,
         BASE_EPOCH,
@@ -6262,8 +6281,12 @@ def test_private_oram_external_restore_prepare_cas_failure_republishes_old_colle
 
 @pytest.mark.parametrize(
     ("replication_factor", "shard_number"),
-    [(2, 1), (1, 2)],
-    ids=["rf2-single-shard", "rf1-two-shard-split-owners"],
+    [(2, 1), (1, 2), (1, 3)],
+    ids=[
+        "rf2-single-shard",
+        "rf1-two-shard-split-owners",
+        "rf1-three-shard-split-owners",
+    ],
 )
 def test_private_oram_recovery_export_rejects_unsupported_topology_without_side_effects(
     tmp_path: pathlib.Path,
