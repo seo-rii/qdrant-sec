@@ -21,6 +21,36 @@ use crate::common::query::{
 };
 use crate::settings::{ServiceConfig, Settings};
 
+#[derive(serde::Deserialize, validator::Validate)]
+#[serde(deny_unknown_fields)]
+struct RebuildCkksIndex {
+    #[validate(length(max = 255))]
+    vector_name: String,
+}
+
+#[post("/collections/{collection_name}/crypto/ckks/rebuild-index")]
+async fn rebuild_ckks_index(
+    dispatcher: web::Data<Dispatcher>,
+    collection: Path<CollectionPath>,
+    request: Json<RebuildCkksIndex>,
+    settings: web::Data<Settings>,
+    Query(query): Query<super::collections_api::WaitTimeout>,
+    ActixAuth(auth): ActixAuth,
+) -> HttpResponse {
+    let timing = Instant::now();
+    let pass = collection::operations::verification::new_unchecked_verification_pass();
+    let result = crate::common::query::ckks_index_rebuild::rebuild_ckks_index(
+        dispatcher.toc(&auth, &pass),
+        &collection.collection_name,
+        &request.vector_name,
+        settings.into_inner(),
+        &auth,
+        query.timeout(),
+    )
+    .await;
+    process_response(result, timing, None)
+}
+
 #[post("/collections/{collection_name}/points/search")]
 async fn search_points(
     dispatcher: web::Data<Dispatcher>,
@@ -336,7 +366,8 @@ async fn search_points_matrix_offsets(
 
 // Configure services
 pub fn config_search_api(cfg: &mut web::ServiceConfig) {
-    cfg.service(search_points)
+    cfg.service(rebuild_ckks_index)
+        .service(search_points)
         .service(batch_search_points)
         .service(search_point_groups)
         .service(search_points_matrix_pairs)

@@ -3471,6 +3471,9 @@ fn payload_runtime_required_storage_error() -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod ckks_index_rebuild;
+
     use std::collections::{BTreeMap, HashMap};
     use std::fs;
     use std::num::NonZeroUsize;

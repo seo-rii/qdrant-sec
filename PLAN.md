@@ -39,7 +39,7 @@
 
 남은 대형 작업:
 
-- CKKS encrypted vector production-grade indexing: sidecar storage/search, segment-level ciphertext HNSW graph primitive, and client-supplied encrypted query ciphertext scoring are implemented, but plaintext-vector `HNSWIndex` file-format reuse, score decryption, and broader distributed rebuild/recovery coverage are still not implemented.
+- CKKS 암호문 인덱스는 세그먼트 그래프와 전체 샤드를 읽는 관리용 재구축 API를 지원한다. 재시작 후 코디네이터별로 재구축해야 하며 자동 분산 복구, 대규모 그래프 구축과 실제 다중 노드 장애 검증은 남아 있다.
 - OpenFHE checked bridge execution is Linux-only: runtime construction requires SHA-256 pinning and fd-backed `/proc/self/fd` execution, while non-Linux builds fail closed instead of using path-based validation/hash/exec.
 - 단일 노드의 페이로드 마이그레이션은 명시적으로 승인한 실행을 재시작 시 전체 샤드 재검증으로 재개한다. 교체 완료 증명과 백업 확인을 요구하는 이전 키 폐기 설정 패치를 지원한다. 클러스터 자동 재개, 롤백 자동화와 외부 키 수명 주기 관리는 남아 있다.
 - 클라이언트가 서명한 CKKS 쿼리는 단독 서버에서 프로세스 캐시를 사용하고, 클러스터에서는 Raft가 nonce를 일괄 예약한다. 스냅샷과 재시작 후에도 재사용을 거부한다. 클라이언트 AEAD 쓰기는 기존 컬렉션의 영구 nonce 이력과 복제 경로까지 검증할 수 있을 때까지 클러스터에서 차단한다.

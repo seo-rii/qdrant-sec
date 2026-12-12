@@ -78,6 +78,8 @@ use crate::common::crypto::{
 };
 use crate::settings::Settings;
 
+pub(crate) mod ckks_index_rebuild;
+
 #[derive(Clone)]
 struct CkksSidecarSearchRecord {
     id: PointIdType,
@@ -3482,6 +3484,23 @@ fn ckks_sidecar_hnsw_search_segment_snapshots(
     Ok(scored)
 }
 
+fn ckks_sidecar_hnsw_cache_key(
+    collection_crypto_id: &str,
+    vector_name: &str,
+    distance: Distance,
+    score_order: Order,
+    records: &[CkksSidecarSearchRecord],
+) -> Result<CkksSidecarHnswGraphCacheKey, StorageError> {
+    Ok(CkksSidecarHnswGraphCacheKey {
+        collection_identity: collection_crypto_id.to_string(),
+        vector_name: vector_name.to_string(),
+        distance: ckks_sidecar_hnsw_distance_cache_tag(distance),
+        score_order: ckks_sidecar_hnsw_score_order_cache_tag(score_order),
+        m: records.len().saturating_sub(1).clamp(1, 16),
+        records_fingerprint: try_ckks_sidecar_hnsw_records_fingerprint(records)?,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ckks_sidecar_hnsw_search_points(
     collection_name: &str,
@@ -3546,15 +3565,13 @@ fn ckks_sidecar_hnsw_search_points(
         return Ok(scored);
     }
 
-    let m = 16.min(records.len().saturating_sub(1)).max(1);
-    let cache_key = CkksSidecarHnswGraphCacheKey {
-        collection_identity: collection_crypto_id.to_string(),
-        vector_name: vector_name.to_string(),
-        distance: ckks_sidecar_hnsw_distance_cache_tag(distance),
-        score_order: ckks_sidecar_hnsw_score_order_cache_tag(score_order),
-        m,
-        records_fingerprint: try_ckks_sidecar_hnsw_records_fingerprint(records)?,
-    };
+    let cache_key = ckks_sidecar_hnsw_cache_key(
+        collection_crypto_id,
+        vector_name,
+        distance,
+        score_order,
+        records,
+    )?;
     let graph = {
         let mut cache = CKKS_SIDECAR_HNSW_GRAPH_CACHE.lock().map_err(|_| {
             StorageError::service_error("CKKS sidecar HNSW graph cache mutex was poisoned")
@@ -3593,7 +3610,7 @@ fn ckks_sidecar_hnsw_search_points(
                 graph
             } else {
                 return Err(StorageError::bad_input(
-                    "encrypted vector HNSW sidecar search requires an existing segment-native or persisted CKKS ciphertext graph; query-time graph build is disabled to avoid foreground pairwise CKKS scoring. Retry without hnsw_ef/exact=false to use brute-force sidecar scoring, or rebuild the encrypted vector index.",
+                    "encrypted vector HNSW sidecar search requires a matching CKKS ciphertext graph. The query-time graph build is disabled to avoid foreground pairwise CKKS scoring. Retry without hnsw_ef or with exact=true, or rebuild the encrypted vector index on this coordinator.",
                 ));
             }
         }

@@ -4663,7 +4663,7 @@ Result ordering and
 smaller-is-better. If `hnsw_ef` is set and `exact=false`, nearest-neighbor
 search uses a ciphertext sidecar candidate graph with encrypted-query bridge
 scoring for traversal candidates. Query-time foreground graph construction is
-disabled: if no segment-native or persisted graph is available for the requested
+disabled: if no segment-native or matching in-memory graph is available for the requested
 sidecar set, the request fails fast and callers must retry without `hnsw_ef` or
 rebuild the encrypted vector index. Stored point-id nearest `query`/`query/groups`
 requests also use the sidecar graph when `hnsw_ef` is provided, scoring
@@ -4684,26 +4684,33 @@ deterministic connected candidate graph; serving-time CKKS search still scores
 visited ciphertext candidates through the runtime bridge.
 
 The collection-level sidecar graph cache is keyed by stable collection crypto
-identity, vector name, score direction, graph parameters, and a fingerprint of
-the stored ciphertext sidecars, so rename/recreate boundaries and payload/vector
-changes do not reuse stale links. The in-memory cache is an acceleration for the
-current serving process, and Qdrant may load pre-existing persisted graph hints
-under the collection directory. Persisted graph cache files are treated as
-untrusted hints:
-the cache directory must be a private non-symlink directory owned by root or the
-Qdrant process user, every non-sticky parent directory in the path must be
-owned by root or the Qdrant process user and not group/world-writable, cache
-files and stale temp files must be private regular files owned by root or the
-Qdrant process user, oversized files are rejected, and metadata/fingerprint
-mismatches or disconnected/non-reciprocal graphs are ignored. Qdrant does not
-build a replacement collection-level graph on the read path because that would
-require foreground pairwise CKKS scoring. Trusted sticky ancestors such as `/tmp`
-are allowed only above the private cache directory so test and temp deployments
-can still use standard temporary roots. Query execution does not write new
-collection-level persisted graphs or prune cache files. It is still not the
-plaintext-vector
-`HNSWIndex` file format and should be treated as an experimental ciphertext
-candidate index until distributed rebuild and recovery coverage is broader.
+identity, vector name, distance, score direction, graph parameters and the
+ordered ciphertext sidecars. Production servers never import a collection-level
+graph from disk. An administrator with manage access can rebuild the graph for
+an active trusted OpenFHE CKKS vector on the coordinator that receives the
+request. For the default vector, set `vector_name` to the empty string.
+
+```http
+POST /collections/docs/crypto/ckks/rebuild-index?timeout=60
+Content-Type: application/json
+
+{"vector_name":"embedding"}
+```
+
+The response reports `result.indexed_points`. The coordinator scrolls all
+shards in point-ID order, uses the trusted bridge to score ciphertext pairs,
+then repeats the scan and checks the collection configuration and fingerprint
+before publishing. A timeout, scan error or detected change prevents publication.
+Only one rebuild runs per coordinator. The timeout defaults to 60 seconds
+and accepts 1–600 seconds. Each scan allows at most 4,096 points, 2–512 indexed
+vectors and 64 MiB of retained sidecar records. The budget excludes transient
+page and bridge buffers. Pairwise scoring has quadratic cost.
+
+Repeat the request on each serving coordinator after a restart, cache eviction
+or a change to the indexed vectors. The result only covers a matching candidate
+set. A filter or shard selection that changes that set may require exact scoring.
+This experimental cache uses no plaintext-vector `HNSWIndex` files.
+
 `search/groups`, `recommend/groups`, and root direct `query/groups` are
 supported when the group field is plaintext payload and runtime OpenFHE settings
 are available. `with_lookup` is supported for lookup payloads and plaintext
