@@ -14,16 +14,16 @@ use collection::config::{
 };
 use collection::private_hnsw_oram_store::private_hnsw_oram_vector_name_is_safe_store_component;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
+pub(crate) use qdrant_sec::ckks_client_query_signature_message;
 use qdrant_sec::{
     AeadCipher, CKKS_PROFILE_OPENFHE_128_N16384_D4_SCALE50,
     CKKS_PUBLIC_MATERIAL_MAX_CRYPTO_CONTEXT_BYTES, CKKS_PUBLIC_MATERIAL_MAX_PUBLIC_KEY_BYTES,
-    CKKS_SCHEME, CKKS_VECTOR_KEY_DOMAIN, CLIENT_PAYLOAD_ENVELOPE_BINDING, CkksParameters,
-    CkksPublicMaterial, CkksVectorEncryptor, CkksVectorVerifiedSidecarKey,
-    ClientCkksVectorSignatureVerification, ClientCkksVectorValidationContext,
-    ClientCkksVectorVerifiedSidecarKey, ClientPayloadNonceReplayKey,
-    ClientPayloadSignatureVerification, ClientPayloadValidationContext,
-    ClientPayloadVerifiedEnvelopeKey, CommandOpenFheBackend, EncryptedCkksVector,
-    ExistingPayloadMode, LOCAL_RESOURCE_KEY_WRAP_CIPHERTEXT_B64_LEN,
+    CKKS_VECTOR_KEY_DOMAIN, CLIENT_PAYLOAD_ENVELOPE_BINDING, CkksParameters, CkksPublicMaterial,
+    CkksVectorEncryptor, CkksVectorVerifiedSidecarKey, ClientCkksVectorSignatureVerification,
+    ClientCkksVectorValidationContext, ClientCkksVectorVerifiedSidecarKey,
+    ClientPayloadNonceReplayKey, ClientPayloadSignatureVerification,
+    ClientPayloadValidationContext, ClientPayloadVerifiedEnvelopeKey, CommandOpenFheBackend,
+    EncryptedCkksVector, ExistingPayloadMode, LOCAL_RESOURCE_KEY_WRAP_CIPHERTEXT_B64_LEN,
     LOCAL_RESOURCE_KEY_WRAP_CIPHERTEXT_LEN, LocalMasterKeyProvider, METADATA_AES_GCM_PROVIDER,
     METADATA_BLIND_INDEX_PROVIDER, METADATA_EXACT_MATCH_TOKEN_BINDING, METADATA_VALUE_BINDING,
     MasterKeyProvider, OPENFHE_MAX_LANDLOCK_READ_ALLOW_ROOTS, PAYLOAD_AES_GCM_PROVIDER,
@@ -7519,48 +7519,6 @@ fn validate_private_hnsw_oram_collection_vector_name(
     Ok(())
 }
 
-pub(crate) fn ckks_client_query_signature_message(
-    collection_id: &str,
-    vector_name: &str,
-    key_id: &str,
-    rk_id: &str,
-    rk_epoch: u64,
-    query_nonce: &str,
-    context_digest: &str,
-    slots: usize,
-    encrypted_query: &[u8],
-    signature_alg: &str,
-    signature_key_id: &str,
-) -> Vec<u8> {
-    fn append_field(message: &mut Vec<u8>, value: &[u8]) {
-        message.extend_from_slice(&(value.len() as u64).to_be_bytes());
-        message.extend_from_slice(value);
-    }
-
-    let ciphertext_sha256 = BASE64URL_NOPAD.encode(&Sha256::digest(encrypted_query));
-    let mut message = b"qdrant-sec/client-ckks-query-signature/v1\0".to_vec();
-    for value in [
-        "1",
-        CKKS_SCHEME,
-        CKKS_PROFILE_OPENFHE_128_N16384_D4_SCALE50,
-        collection_id,
-        vector_name,
-        key_id,
-        rk_id,
-        &rk_epoch.to_string(),
-        query_nonce,
-        context_digest,
-        &slots.to_string(),
-        &ciphertext_sha256,
-        signature_alg,
-        signature_key_id,
-    ] {
-        append_field(&mut message, value.as_bytes());
-    }
-    append_field(&mut message, encrypted_query);
-    message
-}
-
 fn is_server_aead_key_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -13340,7 +13298,7 @@ mod tests {
         let mut expected = b"qdrant-sec/client-ckks-query-signature/v1\0".to_vec();
         for value in [
             "1",
-            CKKS_SCHEME,
+            qdrant_sec::CKKS_SCHEME,
             CKKS_PROFILE_OPENFHE_128_N16384_D4_SCALE50,
             "collection-uuid",
             "embedding",

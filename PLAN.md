@@ -20,6 +20,7 @@
 - Payload server-side encrypt-before-storage는 public upsert/set/overwrite/batch ingress에 연결되어 있다.
 - Client-side zero-trust payload insert는 `$qdrant_client_aead`, mandatory Ed25519 signature, stable crypto identity, RK id/epoch/kdf-domain policy, request/process/collection-local persisted nonce replay cache를 사용한다.
 - Rust 클라이언트는 `ClientPayloadCipher`로 필드를 암호화하고 서명하며 재시도마다 새 nonce를 생성한다. Raw 응답은 요청한 위치와 키 버전, 신뢰한 서명 키를 대조한 뒤 복호화한다. [실행 예제](lib/crypto/examples/client_payload.rs)는 별도 키로 정확 일치 검색 토큰도 생성한다. [상호운용 벡터](docs/qdrant-sec-client-payload-aead-test-vector.json)로 키 유도와 인증 데이터, 서명, 복호화 결과를 검증한다.
+- `ClientCkksQueryContext::sign_encrypted_query`는 클라이언트가 준비한 OpenFHE 암호문과 공개 파라미터를 받아 REST 쿼리용 서명 객체를 만든다. 서버와 서명 메시지 생성 코드를 공유하고 예제 벡터마다 새 nonce를 발급한다. 클러스터에서 서명된 쿼리를 수락하려면 합의 기반 nonce 원장이 필요하다.
 - Server/client payload envelope provenance는 direct enum variant 조립 없이 safe constructor와 runtime-verified envelope key proof를 통해 collection write guard로 전달된다.
 - Generic MK/RK material, wrapped RK, explicit opaque `material_fingerprint_id`, `rk_id`/`rk_epoch` envelope metadata, retired-material decrypt path, MK rewrap primitive가 들어가 있다.
 - Public params diff와 direct config validation은 encryption/ckks mutation을 migration path 밖에서 거부한다.

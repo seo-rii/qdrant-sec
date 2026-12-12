@@ -4562,11 +4562,50 @@ For the current profile the first fields are `version=1`,
 `scheme=openfhe-ckks`, and
 `security_profile=ckks-128-n16384-d4-scale50`. `ciphertext_sha256` is the
 base64url-no-padding SHA-256 digest of the decoded ciphertext bytes and is
-signed before the ciphertext bytes themselves are appended. Any field ordering
-change, missing field, stale `query_nonce`, wrong `rk_epoch`, or changed
-ciphertext bytes invalidates the Ed25519 signature.
-`docs/ckks-client-query-signature-test-vector.json` contains a known-answer
-fixture for SDKs and is checked by the server unit tests.
+signed before the ciphertext bytes themselves are appended. Changing a signed
+value or the canonical byte order invalidates the signature. An identical retry
+still has a valid signature, but the replay cache rejects a previously accepted
+nonce while its entry is live.
+The server and Rust client share the signature encoder and check it against the
+[query signature test vector](ckks-client-query-signature-test-vector.json).
+
+For the REST universal query API, use `ClientCkksQueryContext::sign_encrypted_query`
+with a serialized OpenFHE ciphertext and its logical dimension. The helper computes
+the context digest from the public material and configured batch size. It checks
+the profile and size bounds, generates a fresh nonce and signs the envelope.
+The caller must encrypt the vector using those same parameters and keys. The
+helper cannot inspect the encrypted values or infer their dimension.
+
+```rust
+use qdrant_sec::{CkksError, CkksParameters, CkksPublicMaterial, ClientCkksQueryContext};
+use ring::signature::Ed25519KeyPair;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn query_body(
+    collection_id: Uuid,
+    public_material: &CkksPublicMaterial,
+    ciphertext: &[u8],
+    signer: &Ed25519KeyPair,
+) -> Result<Value, CkksError> {
+    let context = ClientCkksQueryContext {
+        collection_id,
+        vector_name: "text",
+        key_id: "tenant-a:vector",
+        rk_id: "tenant-a/vector-v1",
+        rk_epoch: 3,
+        parameters: CkksParameters::openfhe_default_128_bit(),
+        public_material,
+    };
+    let query = context.sign_encrypted_query(
+        ciphertext, 1536, "tenant-a/query-signing-v1", signer,
+    )?;
+    Ok(json!({ "query": query, "using": context.vector_name, "limit": 10 }))
+}
+```
+
+For the default vector, set `vector_name` to `""` and omit `using`. For multiple
+examples, sign each one separately. Rebuild the request on every retry.
 
 Result ordering and
 `score_threshold` follow the configured Qdrant distance metric:

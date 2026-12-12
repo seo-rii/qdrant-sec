@@ -13,6 +13,9 @@ use crate::aead::{
     validate_resource_key_id,
 };
 
+mod client_query;
+pub use client_query::{ClientCkksQueryContext, ckks_client_query_signature_message};
+
 pub const CKKS_SCHEME: &str = "openfhe-ckks";
 pub const CKKS_PROFILE_OPENFHE_128_N16384_D4_SCALE50: &str = "ckks-128-n16384-d4-scale50";
 pub const CKKS_PUBLIC_MATERIAL_MAX_CRYPTO_CONTEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -181,6 +184,28 @@ impl CkksParameters {
             && self.multiplicative_depth == other.multiplicative_depth
             && self.scaling_mod_size == other.scaling_mod_size
             && self.first_mod_size == other.first_mod_size
+    }
+
+    fn validate_pre_encrypted_query_input(
+        &self,
+        encrypted_query: &[u8],
+        slots: usize,
+    ) -> Result<(), CkksError> {
+        if encrypted_query.is_empty() {
+            return Err(CkksError::EmptyCiphertext);
+        }
+        validate_raw_ciphertext_size(encrypted_query)?;
+        if slots == 0 {
+            return Err(CkksError::EmptyVector);
+        }
+        if slots > self.batch_size as usize {
+            return Err(CkksError::VectorTooWide {
+                len: slots,
+                batch_size: self.batch_size as usize,
+            });
+        }
+
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), CkksError> {
@@ -1901,21 +1926,8 @@ where
         encrypted_query: &[u8],
         slots: usize,
     ) -> Result<(), CkksError> {
-        if encrypted_query.is_empty() {
-            return Err(CkksError::EmptyCiphertext);
-        }
-        validate_raw_ciphertext_size(encrypted_query)?;
-        if slots == 0 {
-            return Err(CkksError::EmptyVector);
-        }
-        if slots > self.parameters.batch_size as usize {
-            return Err(CkksError::VectorTooWide {
-                len: slots,
-                batch_size: self.parameters.batch_size as usize,
-            });
-        }
-
-        Ok(())
+        self.parameters
+            .validate_pre_encrypted_query_input(encrypted_query, slots)
     }
 
     pub fn score_encrypted_query_batch(

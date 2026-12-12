@@ -663,14 +663,15 @@ pub use vector::{
     CkksPlaintextQueryScoreBatchInput, CkksPlaintextQueryScoreInput, CkksPublicMaterial,
     CkksQueryEncryptionInput, CkksVectorBackend, CkksVectorBatchItem, CkksVectorEncryptor,
     CkksVectorSidecarDeleteTarget, CkksVectorSidecarEnvelopeKey,
-    CkksVectorVerifiedSidecarDeleteKey, CkksVectorVerifiedSidecarKey,
+    CkksVectorVerifiedSidecarDeleteKey, CkksVectorVerifiedSidecarKey, ClientCkksQueryContext,
     ClientCkksVectorSidecarEnvelopeKey, ClientCkksVectorSignatureVerification,
     ClientCkksVectorValidationContext, ClientCkksVectorVerifiedSidecarKey,
     ENCRYPTED_CKKS_VECTOR_MARKER, ENCRYPTED_VECTOR_SIDECAR_FIELD, EncryptedCkksVector,
-    VerifiedCkksVector, ckks_vector_sidecar_envelope_key, ckks_vector_verified_sidecar_delete_key,
-    client_ckks_vector_sidecar_envelope_key, client_ckks_vector_signature_message,
-    encrypted_ckks_vector_payload_value, is_client_ckks_vector_payload_value,
-    is_encrypted_ckks_vector_payload_value, validate_client_ckks_vector_payload_value_for_runtime,
+    VerifiedCkksVector, ckks_client_query_signature_message, ckks_vector_sidecar_envelope_key,
+    ckks_vector_verified_sidecar_delete_key, client_ckks_vector_sidecar_envelope_key,
+    client_ckks_vector_signature_message, encrypted_ckks_vector_payload_value,
+    is_client_ckks_vector_payload_value, is_encrypted_ckks_vector_payload_value,
+    validate_client_ckks_vector_payload_value_for_runtime,
 };
 
 #[cfg(test)]
