@@ -773,6 +773,12 @@ fn main() -> anyhow::Result<()> {
     } else {
         log::info!("Distributed mode disabled");
         dispatcher_arc = Arc::new(dispatcher);
+        runtime_handle.block_on(
+            actix::api::collections_api::resume_payload_crypto_migrations(
+                &dispatcher_arc,
+                &settings,
+            ),
+        )?;
 
         // Monitoring and telemetry.
         let telemetry =

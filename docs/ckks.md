@@ -3988,13 +3988,32 @@ POST /crypto/resource-keys/retire
 }
 ```
 
-`target_state` is currently limited to `disabled`. The endpoint rejects active
-RKs and any retired RK that is still referenced by a runtime crypto instance. A
-`disabled` patch preserves wrapped key material for a future explicit rollback
-or enable operation. `destroyed` retirement is intentionally rejected until it is
-bound to a persisted, non-dry-run migration completion proof; shredding wrapped
-RK material based only on runtime-reference cleanup can permanently orphan old
-envelopes.
+Both targets reject active or referenced keys. A `disabled` patch retains
+the wrapped material for rollback. For a `destroyed` patch, name one retired
+wrapped key, keep it available for proof verification and supply the completed
+standalone rotation's `run_id`. First verify that all backups and exports have
+been migrated or can be discarded. The server cannot check external copies.
+
+```json
+{
+  "materials": ["tenant-a/payload-rk-v3"],
+  "target_state": "destroyed",
+  "verified_rotation": {
+    "collection_name": "docs",
+    "run_id": "<run_id returned by run-payloads>",
+    "backups_checked": true
+  }
+}
+```
+
+The server checks the completed authenticated record against the collection
+UUID, shard coverage, current encryption rules, key bindings and rotated key
+material. It rejects missing, pending, dry-run and stale proofs. This path
+covers collection-scoped payload and metadata AEAD rotations on a standalone
+node. It returns a proposed replacement material entry with the wrapping
+fields removed. The operator must replace the full entry and separately
+manage any KMS, backup and configuration copies. Applying that replacement
+can permanently prevent recovery of data encrypted with the old key.
 
 RK rotation still requires a data re-encryption job and should use the explicit
 re-encryption mode rather than normal write-path idempotency. The
@@ -4233,6 +4252,24 @@ collection config, and submit the admin completion operation. If `dry_run` is
 `true`, the endpoint still validates runtime material and returns verified
 checkpoints plus the completion plan it would submit, but it does not write
 payload changes and does not apply the completion transition.
+
+On a standalone node the admin plan persists a local intent before changing
+the collection state. Only an explicit non-dry `run-payloads` authorizes the
+rewrite. Qdrant authenticates that authorization with a key derived from the
+runtime material, collection plan and shard list. Before serving requests
+after a restart, Qdrant verifies the authorization and rescans all shards,
+including points already rewritten. Startup can take as long as a full scan.
+An invalid record or a changed key prevents automatic recovery. Restore the
+matching configuration and local state before retrying. A prepared plan
+without authorization and a legacy collection without an intent stay fenced
+for manual execution. A legacy manual run cannot produce a destruction proof.
+Clustered migrations still require manual orchestration.
+
+Retain the returned `run_id`. A completed standalone rotation writes its
+authenticated receipt after the metadata transition succeeds. A crash between
+that transition and the final record write leaves no usable proof for
+`destroyed`. Preserve the old key in this case.
+
 `CryptoMigrationCheckpoint` values represent shard coverage, not only bytes
 changed: rerunning a migration over already-current payloads still returns
 `rewritten_points == total_points` so the checkpoint can close the migration

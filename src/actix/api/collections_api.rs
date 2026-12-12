@@ -9,14 +9,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use actix_web::rt::time::Instant;
 use actix_web::{HttpResponse, Responder, delete, get, patch, post, put, web};
 use actix_web_validator::{Json, Path, Query};
+use collection::collection::crypto_migration::PayloadMigrationIntent;
 use collection::config::{
-    CollectionConfigInternal, CryptoMigrationCheckpoint, CryptoMigrationPlan, CryptoMigrationState,
-    EncryptionSelector,
+    CollectionConfigInternal, CollectionEncryptionConfig, CryptoMigrationCheckpoint,
+    CryptoMigrationPlan, CryptoMigrationState, EncryptionSelector,
 };
 use collection::operations::cluster_ops::ClusterOperations;
 use collection::operations::types::CollectionError;
 use collection::operations::verification::new_unchecked_verification_pass;
 use data_encoding::BASE64URL_NOPAD;
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shard::operations::optimization::OptimizationsRequestOptions;
@@ -27,7 +29,7 @@ use storage::content_manager::collection_meta_ops::{
 };
 use storage::content_manager::errors::StorageError;
 use storage::dispatcher::Dispatcher;
-use storage::rbac::AccessRequirements;
+use storage::rbac::{Access, AccessRequirements, Auth};
 use validator::{Validate, ValidationError};
 
 use super::CollectionPath;
@@ -36,8 +38,8 @@ use crate::actix::auth::ActixAuth;
 use crate::actix::helpers::{self, process_response};
 use crate::common::collections::*;
 use crate::common::crypto::{
-    run_blocking_crypto_runtime_task, validate_collection_crypto_runtime_with_crypto_id,
-    validate_create_collection_crypto_runtime,
+    decode_resource_key, decode_retired_resource_key, run_blocking_crypto_runtime_task,
+    validate_collection_crypto_runtime_with_crypto_id, validate_create_collection_crypto_runtime,
 };
 use crate::common::snapshots::begin_private_oram_collection_lifecycle_guard;
 use crate::common::update::{
@@ -299,6 +301,7 @@ pub struct RunPayloadCryptoMigration {
 
 #[derive(Debug, Serialize)]
 pub struct RunPayloadCryptoMigrationResponse {
+    pub run_id: String,
     pub checkpoints: Vec<CryptoMigrationCheckpoint>,
     pub completion_plan: CryptoMigrationPlan,
     pub completed: bool,
@@ -308,8 +311,11 @@ pub struct RunPayloadCryptoMigrationResponse {
 const PAYLOAD_CRYPTO_MIGRATION_LAST_RUN_FILE: &str = "payload_crypto_migration_last_run.json";
 const PAYLOAD_CRYPTO_MIGRATION_LAST_RUN_MAX_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PayloadCryptoMigrationRunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_proof: Option<String>,
     run_id: String,
     collection_name: String,
     stable_crypto_id: String,
@@ -699,7 +705,10 @@ fn validate_payload_crypto_migration_run_request_for_config(
     let mut active_material_refs = BTreeSet::new();
     let mut retired_material_refs = BTreeSet::new();
     for rule in &encryption.rules {
-        if !matches!(rule.selector, EncryptionSelector::PayloadPaths { .. }) {
+        if !matches!(
+            rule.selector,
+            EncryptionSelector::PayloadPaths { .. } | EncryptionSelector::MetadataKeys { .. }
+        ) {
             continue;
         }
         let Some(instance) = settings.crypto.instances.get(&rule.instance) else {
@@ -708,7 +717,10 @@ fn validate_payload_crypto_migration_run_request_for_config(
                 rule.id, rule.instance,
             )));
         };
-        if instance.provider != "payload/aes-256-gcm@v1" {
+        if !matches!(
+            instance.provider.as_str(),
+            qdrant_sec::PAYLOAD_AES_GCM_PROVIDER | qdrant_sec::METADATA_AES_GCM_PROVIDER
+        ) {
             continue;
         }
         let Some(active_material) = instance.materials.get("sym_key") else {
@@ -741,7 +753,7 @@ fn validate_payload_crypto_migration_run_request_for_config(
             }
         }
     }
-    if active_material_refs.len() > 1 {
+    if active_material_refs.len() != 1 {
         return Err(CollectionError::bad_input(
             "payload crypto migration run currently requires a single active server-side payload resource key",
         ));
@@ -854,13 +866,15 @@ fn persist_payload_crypto_migration_run_record(
     #[cfg(unix)]
     parent_options
         .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW);
-    if let Ok(parent) = parent_options.open(collection_path) {
-        parent.sync_all().map_err(|err| {
+    #[cfg(unix)]
+    parent_options
+        .open(collection_path)
+        .and_then(|parent| parent.sync_all())
+        .map_err(|err| {
             StorageError::service_error(format!(
                 "failed to sync payload crypto migration run record parent directory: {err}"
             ))
         })?;
-    }
     Ok(())
 }
 
@@ -909,7 +923,7 @@ fn validate_payload_crypto_migration_pending_run_record(
     expected_checkpoints_sha256_b64: &str,
     expected_completion_plan_sha256_b64: &str,
 ) -> Result<(), StorageError> {
-    if record.completed {
+    if record.completed || record.rotation_proof.is_some() {
         return Err(StorageError::service_error(
             "payload crypto migration completion requires a pending run record",
         ));
@@ -989,7 +1003,12 @@ fn validate_payload_crypto_migration_record_directory(
 ) -> Result<(), StorageError> {
     #[cfg(unix)]
     let effective_uid = nix::unistd::Uid::effective().as_raw();
-    let mut directory = Some(collection_path);
+    let absolute = std::path::absolute(collection_path).map_err(|_| {
+        StorageError::service_error(
+            "failed to resolve payload crypto migration run record directory",
+        )
+    })?;
+    let mut directory = Some(absolute.as_path());
     while let Some(path) = directory {
         let metadata = fs::symlink_metadata(path).map_err(|err| {
             StorageError::service_error(format!(
@@ -1009,7 +1028,8 @@ fn validate_payload_crypto_migration_record_directory(
                     "payload crypto migration run record directory must be owned by root or the Qdrant process user",
                 ));
             }
-            if metadata.permissions().mode() & 0o022 != 0 {
+            let sticky_ancestor = path != absolute && metadata.permissions().mode() & 0o1000 != 0;
+            if metadata.permissions().mode() & 0o022 != 0 && !sticky_ancestor {
                 return Err(StorageError::service_error(
                     "payload crypto migration run record directory must not be group/world-writable",
                 ));
@@ -1025,8 +1045,14 @@ fn validate_payload_crypto_migration_record_directory(
 fn validate_payload_crypto_migration_record_target(
     record_path: &FsPath,
 ) -> Result<(), StorageError> {
-    let Ok(metadata) = fs::symlink_metadata(record_path) else {
-        return Ok(());
+    let metadata = match fs::symlink_metadata(record_path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(StorageError::service_error(
+                "failed to inspect payload crypto migration run record target",
+            ));
+        }
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(StorageError::service_error(
@@ -1035,7 +1061,10 @@ fn validate_payload_crypto_migration_record_target(
     }
 
     #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
+    if metadata.permissions().mode() & 0o077 != 0
+        || metadata.uid() != nix::unistd::Uid::effective().as_raw()
+        || metadata.nlink() != 1
+    {
         return Err(StorageError::service_error(
             "payload crypto migration run record target must not be group/world-accessible",
         ));
@@ -1067,6 +1096,316 @@ fn set_private_payload_crypto_migration_record_permissions(
     Ok(())
 }
 
+fn invalid_migration_proof() -> StorageError {
+    StorageError::bad_request("missing or invalid local payload crypto migration proof")
+}
+
+/// Bind the receipt to the actual key bytes, effective bindings and epochs, not
+/// merely the user-chosen resource names. Retired references must be removable
+/// after a rotation, so they are excluded from the stable instance descriptor.
+async fn payload_migration_proof_key(
+    settings: &Settings,
+    active_id: &str,
+    retired_id: Option<&str>,
+    encryption: &CollectionEncryptionConfig,
+) -> Result<hmac::Key, StorageError> {
+    let crypto = settings.crypto.clone();
+    let active_id = active_id.to_owned();
+    let retired_id = retired_id.map(str::to_owned);
+    let rules = encryption.rules.clone();
+    run_blocking_crypto_runtime_task(move || {
+        let active = crypto
+            .materials
+            .get(&active_id)
+            .ok_or_else(invalid_migration_proof)?;
+        let active_key = decode_resource_key(&crypto, &active_id, active)
+            .map_err(|_| invalid_migration_proof())?;
+        let retired = retired_id
+            .as_ref()
+            .map(|id| {
+                let material = crypto
+                    .materials
+                    .get(id)
+                    .ok_or_else(invalid_migration_proof)?;
+                let key = decode_retired_resource_key(&crypto, id, material)
+                    .map_err(|_| invalid_migration_proof())?;
+                Ok::<_, StorageError>((material, key))
+            })
+            .transpose()?;
+        let mut bindings = BTreeMap::new();
+        for rule in &rules {
+            let instance = crypto
+                .instances
+                .get(&rule.instance)
+                .ok_or_else(invalid_migration_proof)?;
+            let mut options = instance.options.clone();
+            if let Some(object) = options.as_object_mut() {
+                object.remove("retired_materials");
+            }
+            let materials: BTreeMap<_, _> = instance.materials.iter().collect();
+            bindings.insert(
+                &rule.instance,
+                (
+                    &instance.provider,
+                    materials,
+                    &instance.backend_ref,
+                    options,
+                ),
+            );
+        }
+        let context = serde_json::to_vec(&(
+            &active_id,
+            &active.kind,
+            active.rk_epoch,
+            &active.scope,
+            &active.state,
+            &retired_id,
+            retired.as_ref().map(|(material, _)| {
+                (
+                    &material.kind,
+                    material.rk_epoch,
+                    &material.scope,
+                    &material.state,
+                )
+            }),
+            bindings,
+        ))
+        .map_err(|_| invalid_migration_proof())?;
+        let retired_bytes = retired
+            .as_ref()
+            .map_or(&[][..], |(_, key)| key.as_bytes().as_slice());
+        let key = active_key
+            .derive_subkey_with_context(
+                b"qdrant-sec/payload-migration-key/v1",
+                b"qdrant-sec/payload-migration-bindings/v1",
+                &[&context, retired_bytes],
+            )
+            .map_err(|_| invalid_migration_proof())?;
+        Ok(hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()))
+    })
+    .await
+}
+
+fn payload_migration_authorization_bytes(
+    intent: &PayloadMigrationIntent,
+    shards: &[u32],
+) -> Result<Vec<u8>, StorageError> {
+    serde_json::to_vec(&(
+        "qdrant-sec/payload-migration-resume/v1",
+        &intent.collection_name,
+        intent.uuid,
+        &intent.encryption,
+        &intent.plan,
+        shards,
+    ))
+    .map_err(|_| invalid_migration_proof())
+}
+
+fn rotation_proof_bytes(
+    record: &PayloadCryptoMigrationRunRecord,
+    active: &CollectionEncryptionConfig,
+) -> Result<Vec<u8>, StorageError> {
+    let mut unsigned = record.clone();
+    unsigned.rotation_proof = None;
+    serde_json::to_vec(&("qdrant-sec/payload-rotation-completed/v1", active, unsigned))
+        .map_err(|_| invalid_migration_proof())
+}
+
+fn verify_migration_proof(
+    key: &hmac::Key,
+    bytes: &[u8],
+    proof: Option<&str>,
+) -> Result<(), StorageError> {
+    let encoded = proof.ok_or_else(invalid_migration_proof)?;
+    let signature = BASE64URL_NOPAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| invalid_migration_proof())?;
+    hmac::verify(key, bytes, &signature).map_err(|_| invalid_migration_proof())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_completed_payload_rotation(
+    record: &PayloadCryptoMigrationRunRecord,
+    key: &hmac::Key,
+    run_id: &str,
+    collection_name: &str,
+    stable_crypto_id: &str,
+    encryption: &CollectionEncryptionConfig,
+    shards: &[u32],
+    retired_id: &str,
+) -> Result<(), StorageError> {
+    let plan = &record.completion_plan;
+    let verified_shards: BTreeSet<_> = record
+        .checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.shard_id)
+        .collect();
+    if !record.completed
+        || record.dry_run
+        || record.run_id != run_id
+        || record.collection_name != collection_name
+        || record.stable_crypto_id != stable_crypto_id
+        || plan.from != CryptoMigrationState::Rotating
+        || plan.to != CryptoMigrationState::Active
+        || encryption.migration_state != CryptoMigrationState::Active
+        || plan.target_epoch != encryption.encryption_epoch
+        || plan.retired_rk_id.as_deref() != Some(retired_id)
+        || plan.validate_admin_plan().is_err()
+        || record.checkpoints != plan.checkpoints
+        || verified_shards != shards.iter().copied().collect()
+    {
+        return Err(invalid_migration_proof());
+    }
+    verify_migration_proof(
+        key,
+        &rotation_proof_bytes(record, encryption)?,
+        record.rotation_proof.as_deref(),
+    )
+}
+
+pub(super) async fn verify_payload_rotation_for_retirement(
+    dispatcher: &Dispatcher,
+    auth: &Auth,
+    settings: &Settings,
+    collection_name: &str,
+    run_id: &str,
+    retired_id: &str,
+) -> Result<(), StorageError> {
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(auth, &pass);
+    if toc.is_distributed() {
+        return Err(invalid_migration_proof());
+    }
+    let collection_pass = auth.check_collection_access(
+        collection_name,
+        AccessRequirements::new().manage(),
+        "verify_payload_rotation_for_retirement",
+    )?;
+    let collection = toc.get_collection(&collection_pass).await?;
+    let _job = collection.try_lock_payload_migration_job()?;
+    let config = collection.config_snapshot().await;
+    let stable_id = config.stable_crypto_id(collection_name)?;
+    let encryption = config
+        .params
+        .encryption
+        .as_ref()
+        .ok_or_else(invalid_migration_proof)?;
+    let record = load_payload_crypto_migration_run_record(collection.path())?;
+    let active_id = record
+        .completion_plan
+        .active_rk_id
+        .as_deref()
+        .ok_or_else(invalid_migration_proof)?;
+    let shards = collection.get_local_shards().await;
+    let old_scope = settings
+        .crypto
+        .materials
+        .get(retired_id)
+        .and_then(|material| material.scope.as_deref())
+        .ok_or_else(invalid_migration_proof)?;
+    // Scopes were checked against the actual rules during the verified rewrite.
+    // Reject collection aliases, non-payload rules and changes to active bindings.
+    if collection.name() != collection_name
+        || shards.len() != config.params.shard_number.get() as usize
+        || old_scope.split('/').next() != Some(format!("collection:{stable_id}").as_str())
+        || encryption.rules.is_empty()
+        || encryption.rules.iter().any(|rule| {
+            let Some(instance) = settings.crypto.instances.get(&rule.instance) else {
+                return true;
+            };
+            instance.materials.get("sym_key").map(String::as_str) != Some(active_id)
+                || !matches!(
+                    (&rule.selector, instance.provider.as_str()),
+                    (
+                        EncryptionSelector::PayloadPaths { .. },
+                        qdrant_sec::PAYLOAD_AES_GCM_PROVIDER
+                    ) | (
+                        EncryptionSelector::MetadataKeys { .. },
+                        qdrant_sec::METADATA_AES_GCM_PROVIDER
+                    )
+                )
+        })
+    {
+        return Err(invalid_migration_proof());
+    }
+    let key =
+        payload_migration_proof_key(settings, active_id, Some(retired_id), encryption).await?;
+    validate_completed_payload_rotation(
+        &record,
+        &key,
+        run_id,
+        collection_name,
+        &stable_id,
+        encryption,
+        &shards,
+        retired_id,
+    )
+}
+
+pub(crate) async fn resume_payload_crypto_migrations(
+    dispatcher: &Dispatcher,
+    settings: &Settings,
+) -> Result<(), StorageError> {
+    let access = Access::full("local payload migration recovery");
+    let auth = Auth::new_internal(access.clone());
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(&auth, &pass);
+    if toc.is_distributed() {
+        return Ok(());
+    }
+    for collection_pass in toc.all_collections(&access).await {
+        let collection = toc.get_collection(&collection_pass).await?;
+        let config = collection.config_snapshot().await;
+        let Some(encryption) = config
+            .params
+            .encryption
+            .as_ref()
+            .filter(|e| e.migration_state.is_in_flight())
+        else {
+            continue;
+        };
+        let Some(intent) = PayloadMigrationIntent::load(
+            collection.path(),
+            collection.name(),
+            config.uuid.ok_or_else(invalid_migration_proof)?,
+            encryption,
+        )?
+        else {
+            continue;
+        };
+        if intent.authorization.is_none() {
+            // The operator prepared a plan but never requested a mutating scan.
+            continue;
+        }
+        let request = RunPayloadCryptoMigration {
+            active_rk_id: intent
+                .plan
+                .active_rk_id
+                .ok_or_else(invalid_migration_proof)?,
+            retired_rk_id: intent.plan.retired_rk_id,
+            dry_run: false,
+        };
+        let result = execute_payload_migration(
+            dispatcher,
+            intent.collection_name,
+            request,
+            settings,
+            None,
+            auth.clone(),
+            true,
+        )
+        .await?;
+        if !result.completed {
+            return Err(invalid_migration_proof());
+        }
+        log::info!(
+            "Resumed local payload crypto migration run {}",
+            result.run_id
+        );
+    }
+    Ok(())
+}
+
 #[post("/collections/{collection_name}/crypto/migration/run-payloads")]
 async fn run_payloads_for_crypto_migration(
     dispatcher: web::Data<Dispatcher>,
@@ -1077,153 +1416,233 @@ async fn run_payloads_for_crypto_migration(
     ActixAuth(auth): ActixAuth,
 ) -> impl Responder {
     let timing = Instant::now();
-    let pass = new_unchecked_verification_pass();
-    let collection_name = collection.collection_name.clone();
+    let response = execute_payload_migration(
+        dispatcher.get_ref(),
+        collection.collection_name.clone(),
+        operation.into_inner(),
+        settings.get_ref(),
+        query.timeout(),
+        auth,
+        false,
+    )
+    .await;
+    process_response(response, timing, None)
+}
 
-    let response = async {
-        let collection_pass = auth.check_collection_access(
-            &collection_name,
+async fn execute_payload_migration(
+    dispatcher: &Dispatcher,
+    collection_name: String,
+    request: RunPayloadCryptoMigration,
+    settings: &Settings,
+    timeout: Option<Duration>,
+    auth: Auth,
+    resuming: bool,
+) -> Result<RunPayloadCryptoMigrationResponse, StorageError> {
+    let pass = new_unchecked_verification_pass();
+    if !request.dry_run {
+        auth.check_global_access(
             AccessRequirements::new().manage(),
             "run_payloads_for_crypto_migration",
         )?;
-        let collection = dispatcher
-            .toc(&auth, &pass)
-            .get_collection(&collection_pass)
-            .await?;
-        let config = collection.config_snapshot().await;
-        let encryption = config.params.effective_encryption().ok_or_else(|| {
+    }
+    let collection_pass = auth.check_collection_access(
+        &collection_name,
+        AccessRequirements::new().manage(),
+        "run_payloads_for_crypto_migration",
+    )?;
+    let collection = dispatcher
+        .toc(&auth, &pass)
+        .get_collection(&collection_pass)
+        .await?;
+    let _job = collection.try_lock_payload_migration_job()?;
+    let collection_name = collection.name().to_owned();
+    let config = collection.config_snapshot().await;
+    let encryption = config.params.effective_encryption().ok_or_else(|| {
             CollectionError::bad_input(format!(
                 "payload crypto migration for collection {collection_name} requires an encrypted collection",
             ))
         })?;
-        let migration_state = encryption.migration_state;
-        let target_epoch = encryption.encryption_epoch;
-        let request = operation.into_inner();
-        let dry_run = request.dry_run;
+    let migration_state = encryption.migration_state;
+    let target_epoch = encryption.encryption_epoch;
+    let dry_run = request.dry_run;
 
-        validate_payload_crypto_migration_run_request_for_config(
-            migration_state,
-            target_epoch,
-            &request,
+    validate_payload_crypto_migration_run_request_for_config(
+        migration_state,
+        target_epoch,
+        &request,
+        &encryption,
+        settings,
+    )
+    .map_err(StorageError::from)?;
+
+    let standalone = !dispatcher.toc(&auth, &pass).is_distributed();
+    let mut proof_key = None;
+    if standalone
+        && let Some(intent) = PayloadMigrationIntent::load(
+            collection.path(),
+            &collection_name,
+            config.uuid.ok_or_else(invalid_migration_proof)?,
             &encryption,
-            settings.get_ref(),
-        )
-        .map_err(StorageError::from)?;
-
-        let checkpoints = match migration_state {
-            CryptoMigrationState::Encrypting | CryptoMigrationState::Rotating => {
-                do_reencrypt_stale_payloads_for_crypto_migration(
-                    dispatcher.toc(&auth, &pass),
-                    &collection_name,
-                    settings.get_ref(),
-                    &auth,
-                    dry_run,
-                )
-                .await?
+        )?
+    {
+        if intent.plan.active_rk_id.as_deref() != Some(request.active_rk_id.as_str())
+            || intent.plan.retired_rk_id != request.retired_rk_id
+        {
+            return Err(StorageError::bad_input(
+                "payload migration keys do not match the prepared plan",
+            ));
+        }
+        if !dry_run {
+            let key = payload_migration_proof_key(
+                settings,
+                &request.active_rk_id,
+                request.retired_rk_id.as_deref(),
+                &encryption,
+            )
+            .await?;
+            let mut shards = collection.get_local_shards().await;
+            shards.sort_unstable();
+            if shards.is_empty() {
+                return Err(invalid_migration_proof());
             }
-            CryptoMigrationState::Decrypting => {
-                do_decrypt_payloads_for_crypto_migration(
-                    dispatcher.toc(&auth, &pass),
-                    &collection_name,
-                    settings.get_ref(),
-                    &auth,
-                    dry_run,
-                )
-                .await?
+            let bytes = payload_migration_authorization_bytes(&intent, &shards)?;
+            if intent.authorization.is_some() || resuming {
+                verify_migration_proof(&key, &bytes, intent.authorization.as_deref())?;
+            } else {
+                intent.authorize(
+                    collection.path(),
+                    BASE64URL_NOPAD.encode(hmac::sign(&key, &bytes).as_ref()),
+                )?;
             }
-            CryptoMigrationState::Disabled | CryptoMigrationState::Active => {
-                return Err(StorageError::bad_input(format!(
-                    "payload crypto migration run for collection {collection_name} requires migration_state=encrypting, rotating, or decrypting; current state is {migration_state:?}",
-                )));
-            }
-        };
-
-        let completion_plan = payload_crypto_migration_completion_plan(
-            migration_state,
-            target_epoch,
-            request,
-            checkpoints,
-        )
-        .map_err(StorageError::from)?;
-        let completed_plan_is_valid = if dry_run {
-            let mut applyable_plan = completion_plan.clone();
-            applyable_plan.dry_run = false;
-            applyable_plan.validate_admin_plan_for_config(&encryption)
-        } else {
-            completion_plan.validate_admin_plan_for_config(&encryption)
-        };
-        completed_plan_is_valid.map_err(|err| {
-            StorageError::bad_input(format!(
-                "payload crypto migration completion plan is invalid: {err}",
-            ))
-        })?;
-        let stable_crypto_id = config
-            .stable_crypto_id(&collection_name)
-            .map_err(StorageError::from)?;
-        let checkpoints_sha256_b64 = payload_crypto_migration_run_record_digest_b64(
-            "checkpoints",
-            &completion_plan.checkpoints,
-        )?;
-        let completion_plan_sha256_b64 =
-            payload_crypto_migration_run_record_digest_b64("completion plan", &completion_plan)?;
-        let run_id = payload_crypto_migration_run_id(
-            &stable_crypto_id,
-            dry_run,
-            &checkpoints_sha256_b64,
-            &completion_plan_sha256_b64,
-        );
-        let mut run_record = PayloadCryptoMigrationRunRecord {
-            run_id,
-            collection_name: collection_name.clone(),
-            stable_crypto_id,
-            checkpoints_sha256_b64,
-            completion_plan_sha256_b64,
-            checkpoints: completion_plan.checkpoints.clone(),
-            completion_plan: completion_plan.clone(),
-            completed: false,
-            dry_run,
-        };
-
-        let completed = if dry_run {
-            persist_payload_crypto_migration_run_record(collection.path(), &run_record)?;
-            false
-        } else {
-            persist_payload_crypto_migration_run_record(collection.path(), &run_record)?;
-            let persisted_run_record =
-                load_payload_crypto_migration_run_record(collection.path())?;
-            validate_payload_crypto_migration_pending_run_record(
-                &persisted_run_record,
-                &run_record.run_id,
-                &collection_name,
-                &run_record.stable_crypto_id,
-                &run_record.checkpoints_sha256_b64,
-                &run_record.completion_plan_sha256_b64,
-            )?;
-            let completed = dispatcher
-                .submit_collection_meta_op(
-                    CollectionMetaOperations::ApplyCryptoMigration(ApplyCryptoMigrationPlan {
-                        collection_name: collection_name.clone(),
-                        plan: completion_plan.clone(),
-                    }),
-                    auth,
-                    query.timeout(),
-                )
-                .await?;
-            run_record.completed = completed;
-            persist_payload_crypto_migration_run_record(collection.path(), &run_record)?;
-            completed
-        };
-
-        Ok(RunPayloadCryptoMigrationResponse {
-            checkpoints: completion_plan.checkpoints.clone(),
-            completion_plan,
-            completed,
-            dry_run,
-        })
+            proof_key = Some(key);
+        }
+    } else if resuming {
+        // An absent legacy intent is never authority to rewrite or issue a
+        // signed receipt. Explicit global administrators can still run a scan.
+        return Err(invalid_migration_proof());
     }
-    .await;
+    // Never trust prior point counts as a cursor. Each retry verifies all
+    // shards, including envelopes that were rewritten before a crash.
+    let checkpoints = match migration_state {
+        CryptoMigrationState::Encrypting | CryptoMigrationState::Rotating => {
+            do_reencrypt_stale_payloads_for_crypto_migration(
+                dispatcher.toc(&auth, &pass),
+                &collection_name,
+                settings,
+                &auth,
+                dry_run,
+            )
+            .await?
+        }
+        CryptoMigrationState::Decrypting => {
+            do_decrypt_payloads_for_crypto_migration(
+                dispatcher.toc(&auth, &pass),
+                &collection_name,
+                settings,
+                &auth,
+                dry_run,
+            )
+            .await?
+        }
+        CryptoMigrationState::Disabled | CryptoMigrationState::Active => {
+            return Err(StorageError::bad_input(format!(
+                "payload crypto migration run for collection {collection_name} requires migration_state=encrypting, rotating, or decrypting; current state is {migration_state:?}",
+            )));
+        }
+    };
 
-    process_response(response, timing, None)
+    let completion_plan = payload_crypto_migration_completion_plan(
+        migration_state,
+        target_epoch,
+        request,
+        checkpoints,
+    )
+    .map_err(StorageError::from)?;
+    let completed_plan_is_valid = if dry_run {
+        let mut applyable_plan = completion_plan.clone();
+        applyable_plan.dry_run = false;
+        applyable_plan.validate_admin_plan_for_config(&encryption)
+    } else {
+        completion_plan.validate_admin_plan_for_config(&encryption)
+    };
+    completed_plan_is_valid.map_err(|err| {
+        StorageError::bad_input(format!(
+            "payload crypto migration completion plan is invalid: {err}",
+        ))
+    })?;
+    let stable_crypto_id = config
+        .stable_crypto_id(&collection_name)
+        .map_err(StorageError::from)?;
+    let checkpoints_sha256_b64 = payload_crypto_migration_run_record_digest_b64(
+        "checkpoints",
+        &completion_plan.checkpoints,
+    )?;
+    let completion_plan_sha256_b64 =
+        payload_crypto_migration_run_record_digest_b64("completion plan", &completion_plan)?;
+    let run_id = payload_crypto_migration_run_id(
+        &stable_crypto_id,
+        dry_run,
+        &checkpoints_sha256_b64,
+        &completion_plan_sha256_b64,
+    );
+    let mut run_record = PayloadCryptoMigrationRunRecord {
+        rotation_proof: None,
+        run_id,
+        collection_name: collection_name.clone(),
+        stable_crypto_id,
+        checkpoints_sha256_b64,
+        completion_plan_sha256_b64,
+        checkpoints: completion_plan.checkpoints.clone(),
+        completion_plan: completion_plan.clone(),
+        completed: false,
+        dry_run,
+    };
+
+    let completed = if dry_run {
+        false
+    } else {
+        persist_payload_crypto_migration_run_record(collection.path(), &run_record)?;
+        let persisted_run_record = load_payload_crypto_migration_run_record(collection.path())?;
+        validate_payload_crypto_migration_pending_run_record(
+            &persisted_run_record,
+            &run_record.run_id,
+            &collection_name,
+            &run_record.stable_crypto_id,
+            &run_record.checkpoints_sha256_b64,
+            &run_record.completion_plan_sha256_b64,
+        )?;
+        let completed = dispatcher
+            .submit_collection_meta_op(
+                CollectionMetaOperations::ApplyCryptoMigration(ApplyCryptoMigrationPlan {
+                    collection_name: collection_name.clone(),
+                    plan: completion_plan.clone(),
+                }),
+                auth,
+                timeout,
+            )
+            .await?;
+        run_record.completed = completed;
+        if completed
+            && migration_state == CryptoMigrationState::Rotating
+            && let Some(key) = proof_key
+        {
+            let mut active = encryption.clone();
+            active.migration_state = CryptoMigrationState::Active;
+            let bytes = rotation_proof_bytes(&run_record, &active)?;
+            run_record.rotation_proof =
+                Some(BASE64URL_NOPAD.encode(hmac::sign(&key, &bytes).as_ref()));
+        }
+        persist_payload_crypto_migration_run_record(collection.path(), &run_record)?;
+        completed
+    };
+
+    Ok(RunPayloadCryptoMigrationResponse {
+        run_id: run_record.run_id,
+        checkpoints: completion_plan.checkpoints.clone(),
+        completion_plan,
+        completed,
+        dry_run,
+    })
 }
 
 #[delete("/collections/{collection_name}")]
@@ -1966,6 +2385,7 @@ mod tests {
                 .unwrap();
 
         PayloadCryptoMigrationRunRecord {
+            rotation_proof: None,
             run_id: payload_crypto_migration_run_id(
                 "12345678-90ab-cdef-1234-567890abcdef",
                 false,
@@ -1981,6 +2401,318 @@ mod tests {
             completed: true,
             dry_run: false,
         }
+    }
+
+    #[test]
+    fn payload_crypto_migration_restarts_only_authorized_runs_and_proves_wrapped_key_retirement() {
+        check_payload_migration_restart(false);
+    }
+
+    #[test]
+    fn payload_crypto_migration_legacy_restart_is_manual_only_without_retirement_proof() {
+        check_payload_migration_restart(true);
+    }
+
+    fn check_payload_migration_restart(legacy: bool) {
+        use std::sync::Arc;
+
+        use collection::shards::channel_service::ChannelService;
+        use common::budget::ResourceBudget;
+        use storage::content_manager::toc::TableOfContent;
+        use tokio::runtime::Runtime;
+
+        use crate::actix::api::service_api::config_service_api;
+        use crate::common::crypto::generate_wrapped_runtime_resource_key_material;
+
+        let _guard = route_e2e_guard();
+        let (temp, dispatcher) = test_dispatcher();
+        let mut settings = crypto_settings_for_manifest();
+        let active = "tenant-a/server-rk-v4";
+        let retired = "tenant-a/server-rk-v3";
+        let uuid = Uuid::from_u128(0x1234567890abcdef1234567890abcdef);
+        settings.crypto.materials.remove(retired);
+        settings.crypto.materials.insert(
+            "test-mk".into(),
+            CryptoMaterialConfig {
+                kind: "wrapping_key_32".into(),
+                source: Some("inline".into()),
+                value_b64: Some(BASE64URL_NOPAD.encode(&[91; 32])),
+                ..Default::default()
+            },
+        );
+        let mut old = generate_wrapped_runtime_resource_key_material(
+            &settings.crypto,
+            retired,
+            "test-mk",
+            3,
+            &format!("collection:{uuid}"),
+        )
+        .unwrap();
+        old.state = Some("retired".into());
+        settings.crypto.materials.insert(retired.into(), old);
+        let auth = Auth::new_internal(Access::full("local payload migration restart test"));
+        let pass = new_unchecked_verification_pass();
+        let collection_pass = auth
+            .check_collection_access(
+                "docs",
+                AccessRequirements::new().manage(),
+                "payload_migration_restart_test",
+            )
+            .unwrap();
+        actix_web::rt::System::new().block_on(async {
+            let mut encryption = migration_config(CryptoMigrationState::Active, 3);
+            encryption.key_id = Some("tenant-a:docs".into());
+            let create: CreateCollection = serde_json::from_value(json!({
+                "vectors": {"size": 2, "distance": "Euclid"},
+                "encryption": encryption, "uuid": uuid, "shard_number": 1,
+            }))
+            .unwrap();
+            let mut create = CreateCollectionOperation::new("docs".into(), create).unwrap();
+            create.preserve_explicit_uuid_for_internal_migration();
+            dispatcher
+                .submit_collection_meta_op(
+                    CollectionMetaOperations::CreateCollection(create),
+                    auth.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let collection = dispatcher
+                .toc(&auth, &pass)
+                .get_collection(&collection_pass)
+                .await
+                .unwrap();
+            collection
+                .apply_crypto_migration_plan(&CryptoMigrationPlan {
+                    from: CryptoMigrationState::Active,
+                    to: CryptoMigrationState::Rotating,
+                    target_epoch: 4,
+                    active_rk_id: Some(active.into()),
+                    retired_rk_id: Some(retired.into()),
+                    dry_run: false,
+                    checkpoints: vec![],
+                })
+                .await
+                .unwrap();
+            let mut request = RunPayloadCryptoMigration {
+                active_rk_id: active.into(),
+                retired_rk_id: Some(retired.into()),
+                dry_run: true,
+            };
+            let dry = execute_payload_migration(
+                &dispatcher,
+                "docs".into(),
+                request.clone(),
+                &settings,
+                None,
+                auth.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(!dry.completed);
+            resume_payload_crypto_migrations(&dispatcher, &settings)
+                .await
+                .unwrap();
+            let encryption = collection
+                .config_snapshot()
+                .await
+                .params
+                .effective_encryption()
+                .unwrap();
+            assert_eq!(encryption.migration_state, CryptoMigrationState::Rotating);
+            assert!(
+                PayloadMigrationIntent::load(collection.path(), "docs", uuid, &encryption)
+                    .unwrap()
+                    .unwrap()
+                    .authorization
+                    .is_none()
+            );
+
+            if legacy {
+                // A pre-upgrade or already-restored collection has no local intent.
+                fs::remove_file(
+                    collection
+                        .path()
+                        .join("payload_crypto_migration_intent_v1.json"),
+                )
+                .unwrap();
+                return;
+            }
+
+            // Fail between the scan and metadata submission. The durable intent
+            // must authorize an idempotent full rescan after the node restarts.
+            let record_path = collection
+                .path()
+                .join(PAYLOAD_CRYPTO_MIGRATION_LAST_RUN_FILE);
+            fs::create_dir(&record_path).unwrap();
+            request.dry_run = false;
+            assert!(
+                execute_payload_migration(
+                    &dispatcher,
+                    "docs".into(),
+                    request,
+                    &settings,
+                    None,
+                    auth.clone(),
+                    false
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                PayloadMigrationIntent::load(collection.path(), "docs", uuid, &encryption)
+                    .unwrap()
+                    .unwrap()
+                    .authorization
+                    .is_some()
+            );
+            fs::remove_dir(record_path).unwrap();
+        });
+        drop(dispatcher);
+
+        let mut storage = Settings::new(None).unwrap().storage;
+        storage.storage_path = temp.path().join("storage");
+        storage.snapshots_path = temp.path().join("snapshots");
+        storage.temp_path = Some(temp.path().join("tmp"));
+        let toc = TableOfContent::new(
+            &storage,
+            Runtime::new().unwrap(),
+            Runtime::new().unwrap(),
+            Runtime::new().unwrap(),
+            ResourceBudget::default(),
+            ChannelService::new(6333, false, None, None),
+            0,
+            None,
+        )
+        .unwrap();
+        let dispatcher = web::Data::new(Dispatcher::new(Arc::new(toc)));
+        actix_web::rt::System::new().block_on(async {
+            if legacy {
+                resume_payload_crypto_migrations(dispatcher.get_ref(), &settings).await.unwrap();
+                let collection = dispatcher.toc(&auth, &pass).get_collection(&collection_pass).await.unwrap();
+                let encryption = collection.config_snapshot().await.params.effective_encryption().unwrap();
+                assert_eq!(encryption.migration_state, CryptoMigrationState::Rotating);
+                let mut request = RunPayloadCryptoMigration {
+                    active_rk_id: active.into(), retired_rk_id: Some("wrong".into()), dry_run: false,
+                };
+                assert!(execute_payload_migration(
+                    dispatcher.get_ref(), "docs".into(), request.clone(), &settings, None, auth.clone(), false,
+                ).await.is_err());
+                request.retired_rk_id = Some(retired.into());
+                assert!(execute_payload_migration(
+                    dispatcher.get_ref(), "docs".into(), request.clone(), &settings, None, auth.clone(), true,
+                ).await.is_err());
+                let result = execute_payload_migration(
+                    dispatcher.get_ref(), "docs".into(), request, &settings, None, auth.clone(), false,
+                ).await.unwrap();
+                assert!(result.completed);
+                let record = load_payload_crypto_migration_run_record(collection.path()).unwrap();
+                assert!(record.completed && record.rotation_proof.is_none());
+                return;
+            }
+            let mut changed = settings.clone();
+            changed.crypto.materials.get_mut(active).unwrap().value_b64 = Some(BASE64URL_NOPAD.encode(&[92; 32]));
+            assert!(resume_payload_crypto_migrations(dispatcher.get_ref(), &changed).await.is_err());
+            resume_payload_crypto_migrations(dispatcher.get_ref(), &settings).await.unwrap();
+            let collection = dispatcher.toc(&auth, &pass).get_collection(&collection_pass).await.unwrap();
+            let record = load_payload_crypto_migration_run_record(collection.path()).unwrap();
+            assert!(record.completed && record.rotation_proof.is_some());
+            assert_eq!(record.checkpoints.len(), 1);
+
+            settings.crypto.instances.get_mut("docs_payload_v1").unwrap().options.as_object_mut().unwrap().remove("retired_materials");
+            let app = actix_web::test::init_service(
+                actix_web::App::new().app_data(dispatcher.clone()).app_data(web::Data::new(settings.clone())).configure(config_service_api),
+            ).await;
+            let request = |run_id: &str| actix_web::test::TestRequest::post()
+                .uri("/crypto/resource-keys/retire")
+                .set_json(json!({
+                    "target_state": "destroyed", "materials": [retired],
+                    "verified_rotation": {"collection_name": "docs", "run_id": run_id, "backups_checked": true},
+                })).to_request();
+            let stale = actix_web::test::call_service(&app, request("stale")).await;
+            assert_eq!(stale.status(), actix_web::http::StatusCode::BAD_REQUEST);
+            let response: Value = actix_web::test::call_and_read_body_json(&app, request(&record.run_id)).await;
+            assert_eq!(response["result"]["settings_mutated"], false);
+            let patch = &response["result"]["materials"][retired];
+            assert_eq!(patch["state"], "destroyed");
+            assert_eq!(patch["rk_epoch"], 3);
+            for key in ["nonce", "wrapped_key_b64", "wrap_algorithm", "wrapped_by"] {
+                assert!(patch.get(key).is_none());
+            }
+            assert!(settings.crypto.materials[retired].wrapped_key_b64.is_some());
+        });
+    }
+
+    #[test]
+    fn payload_migration_authorization_binds_keys_plan_and_shards() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
+        let other_key = hmac::Key::new(hmac::HMAC_SHA256, &[2; 32]);
+        let record = payload_crypto_migration_run_test_record();
+        let mut plan = record.completion_plan.clone();
+        plan.from = CryptoMigrationState::Active;
+        plan.to = CryptoMigrationState::Rotating;
+        plan.checkpoints.clear();
+        let encryption = migration_config(CryptoMigrationState::Rotating, 4);
+        let mut intent = PayloadMigrationIntent {
+            collection_name: "docs".into(),
+            uuid: record.stable_crypto_id.parse().unwrap(),
+            encryption,
+            plan,
+            authorization: None,
+        };
+        let bytes = payload_migration_authorization_bytes(&intent, &[0, 1]).unwrap();
+        assert!(verify_migration_proof(&key, &bytes, None).is_err());
+        let signature = BASE64URL_NOPAD.encode(hmac::sign(&key, &bytes).as_ref());
+        let verify = |intent: &PayloadMigrationIntent, shards: &[u32]| {
+            let bytes = payload_migration_authorization_bytes(intent, shards).unwrap();
+            verify_migration_proof(&key, &bytes, Some(&signature))
+        };
+        verify(&intent, &[0, 1]).unwrap();
+        assert!(verify_migration_proof(&other_key, &bytes, Some(&signature)).is_err());
+        assert!(verify(&intent, &[0]).is_err());
+        intent.plan.retired_rk_id = Some("rk/docs/2".into());
+        assert!(verify(&intent, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn payload_rotation_proof_rejects_unsigned_pending_stale_incomplete_and_tampered_runs() {
+        let mut record = payload_crypto_migration_run_test_record();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
+        let encryption = migration_config(CryptoMigrationState::Active, 4);
+        let run_id = record.run_id.clone();
+        let verify = |record: &PayloadCryptoMigrationRunRecord,
+                      encryption: &CollectionEncryptionConfig,
+                      shards: &[u32],
+                      retired_id: &str| {
+            validate_completed_payload_rotation(
+                record,
+                &key,
+                &run_id,
+                "docs",
+                "12345678-90ab-cdef-1234-567890abcdef",
+                encryption,
+                shards,
+                retired_id,
+            )
+        };
+        assert!(verify(&record, &encryption, &[0], "rk/docs/3").is_err());
+        let bytes = rotation_proof_bytes(&record, &encryption).unwrap();
+        record.rotation_proof = Some(BASE64URL_NOPAD.encode(hmac::sign(&key, &bytes).as_ref()));
+        verify(&record, &encryption, &[0], "rk/docs/3").unwrap();
+        assert!(verify(&record, &encryption, &[0], "other").is_err());
+        assert!(verify(&record, &encryption, &[0, 1], "rk/docs/3").is_err());
+        let mut stale = encryption.clone();
+        stale.encryption_epoch += 1;
+        assert!(verify(&record, &stale, &[0], "rk/docs/3").is_err());
+        record.completed = false;
+        assert!(verify(&record, &encryption, &[0], "rk/docs/3").is_err());
+        record.completed = true;
+        record.dry_run = true;
+        assert!(verify(&record, &encryption, &[0], "rk/docs/3").is_err());
+        record.dry_run = false;
+        record.checkpoints[0].processed_points -= 1;
+        assert!(verify(&record, &encryption, &[0], "rk/docs/3").is_err());
     }
 
     fn migration_config(state: CryptoMigrationState, epoch: u64) -> CollectionEncryptionConfig {

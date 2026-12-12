@@ -41,7 +41,7 @@
 
 - CKKS encrypted vector production-grade indexing: sidecar storage/search, segment-level ciphertext HNSW graph primitive, and client-supplied encrypted query ciphertext scoring are implemented, but plaintext-vector `HNSWIndex` file-format reuse, score decryption, and broader distributed rebuild/recovery coverage are still not implemented.
 - OpenFHE checked bridge execution is Linux-only: runtime construction requires SHA-256 pinning and fd-backed `/proc/self/fd` execution, while non-Linux builds fail closed instead of using path-based validation/hash/exec.
-- Crypto migration workflow: admin plan/rewrite/decrypt endpoints, point scan, verified checkpoint, decrypt completion, and re-encrypt primitive are implemented. 남은 범위는 background orchestration, persisted resume scheduling, rollback automation, and old-key disable/destroy retirement gate다.
+- 단일 노드의 페이로드 마이그레이션은 명시적으로 승인한 실행을 재시작 시 전체 샤드 재검증으로 재개한다. 교체 완료 증명과 백업 확인을 요구하는 이전 키 폐기 설정 패치를 지원한다. 클러스터 자동 재개, 롤백 자동화와 외부 키 수명 주기 관리는 남아 있다.
 - 클라이언트가 서명한 CKKS 쿼리는 단독 서버에서 프로세스 캐시를 사용하고, 클러스터에서는 Raft가 nonce를 일괄 예약한다. 스냅샷과 재시작 후에도 재사용을 거부한다. 클라이언트 AEAD 쓰기는 기존 컬렉션의 영구 nonce 이력과 복제 경로까지 검증할 수 있을 때까지 클러스터에서 차단한다.
 - Metadata encryption: server-side metadata value AEAD와 client-generated exact-match blind-index token field provider/query integration은 들어갔다. Metadata value AEAD는 `encrypted_payload=decrypted` read mode와 `payload_decrypt` 권한을 공유한다. Server-computed tokens, range/geo/full-text searchable encryption, and dedicated metadata RBAC는 아직 없다.
 - 암호화된 payload는 기본적으로 raw 형식으로 반환한다. REST/gRPC의 redacted/decrypted 모드와 컬렉션별 `payload_decrypt` 권한은 구현됐다. 클라이언트 키로 보호한 값은 Rust 클라이언트가 raw 응답에서 복호화한다. Export와 read dump 정책은 남아 있다.

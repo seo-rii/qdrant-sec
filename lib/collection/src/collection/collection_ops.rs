@@ -120,8 +120,26 @@ impl Collection {
                 .map_err(invalid_crypto_migration_plan_error)?;
 
             if !plan.dry_run {
-                config.params.encryption = Some(next_encryption);
-                config.save(&self.path)?;
+                if !self.shared_storage_config.is_distributed
+                    && next_encryption.migration_state.is_in_flight()
+                {
+                    // A crash must never leave an in-flight config without its plan.
+                    super::crypto_migration::PayloadMigrationIntent::prepare(
+                        &self.path,
+                        self.name(),
+                        config.uuid.ok_or_else(|| {
+                            CollectionError::bad_input(
+                                "payload crypto migration requires a collection UUID",
+                            )
+                        })?,
+                        &next_encryption,
+                        plan,
+                    )?;
+                }
+                let mut next_config = config.clone();
+                next_config.params.encryption = Some(next_encryption);
+                next_config.save(&self.path)?;
+                *config = next_config;
             }
         }
 

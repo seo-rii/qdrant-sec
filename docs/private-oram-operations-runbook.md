@@ -136,12 +136,16 @@ client still needs the escrowed state that matches the snapshot.
      patch.
   2. Apply the patch, point the provider's `materials.sym_key` at the new RK,
      and move the old RK into `options.retired_materials`.
-  3. Run `POST /collections/{c}/crypto/migration/run-payloads` (collection
-     `manage`; rerun it if interrupted).
-  4. Only then call `POST /crypto/resource-keys/retire` with
-     `target_state: disabled`. `destroyed` is rejected, because shredding
-     wrapped RK material without a migration-completion proof can orphan old
-     envelopes.
+  3. Run `POST /collections/{c}/crypto/migration/run-payloads` with global
+     manage access and retain the returned `run_id`. An authorized standalone
+     scan resumes after restart. Verify successful completion and review all
+     backups before removing the retired runtime references.
+  4. Request a reversible `disabled` patch from
+     `POST /crypto/resource-keys/retire`. A `destroyed` patch requires a
+     standalone payload rotation receipt, explicit backup confirmation and
+     one unreferenced retired wrapped key. See the
+     [retirement procedure](ckks.md) before replacing
+     the entry. This endpoint does not modify any running configuration.
 - Keep the old MK available until every node runs the rewrapped config.
 
 ### Key loss (unplanned)

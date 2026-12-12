@@ -1,6 +1,7 @@
 pub mod ckks_search;
 mod clean;
 mod collection_ops;
+pub mod crypto_migration;
 pub mod distance_matrix;
 mod facet;
 pub mod mmr;
@@ -112,6 +113,7 @@ pub struct Collection {
     collection_stats_cache: CollectionSizeStatsCache,
     client_payload_nonce_replay_cache: Mutex<ClientPayloadNonceReplayCache>,
     crypto_payload_migration_lock: Mutex<()>,
+    crypto_payload_migration_job: Mutex<()>,
     private_oram_automatic_recovery_tasks: Arc<Mutex<HashSet<ShardId>>>,
     private_oram_resharding_resume_requests: Arc<Mutex<HashSet<ShardTransferKey>>>,
     private_oram_fixed_transfer_resume_intents: Arc<Mutex<HashSet<ShardTransfer>>>,
@@ -395,6 +397,7 @@ impl Collection {
             collection_stats_cache,
             client_payload_nonce_replay_cache: Mutex::new(ClientPayloadNonceReplayCache::default()),
             crypto_payload_migration_lock: Mutex::new(()),
+            crypto_payload_migration_job: Mutex::new(()),
             private_oram_automatic_recovery_tasks: Default::default(),
             private_oram_resharding_resume_requests: Default::default(),
             private_oram_fixed_transfer_resume_intents: Default::default(),
@@ -449,7 +452,31 @@ impl Collection {
 
         let collection_config = CollectionConfigInternal::load(path)?;
         collection_config.validate_and_warn();
-        collection_config.validate_startup_crypto_state()?;
+        if !shared_storage_config.is_distributed
+            && shared_storage_config.recovery_mode.is_none()
+            && let Some(encryption) = &collection_config.params.encryption
+            && encryption.migration_state.is_in_flight()
+        {
+            // Only local startup may reopen a fenced collection. The HTTP run
+            // handler and startup recovery independently authenticate the job.
+            let intent = crypto_migration::PayloadMigrationIntent::load(
+                path,
+                &collection_id,
+                collection_config.uuid.ok_or_else(|| {
+                    CollectionError::service_error(
+                        "payload crypto migration requires a collection UUID",
+                    )
+                })?,
+                encryption,
+            )?;
+            if intent.is_none() {
+                log::warn!(
+                    "In-flight payload crypto migration has no local intent and requires a manual run"
+                );
+            }
+        } else {
+            collection_config.validate_startup_crypto_state()?;
+        }
 
         let sharding_method = collection_config.params.sharding_method.unwrap_or_default();
         let mut shard_holder = ShardHolder::new(path, sharding_method)?;
@@ -528,6 +555,7 @@ impl Collection {
                 ClientPayloadNonceReplayCache::default()
             }),
             crypto_payload_migration_lock: Mutex::new(()),
+            crypto_payload_migration_job: Mutex::new(()),
             private_oram_automatic_recovery_tasks: Default::default(),
             private_oram_resharding_resume_requests: Default::default(),
             private_oram_fixed_transfer_resume_intents: Default::default(),

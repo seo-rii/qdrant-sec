@@ -8343,7 +8343,7 @@ fn resolve_optional_payload_key_id<'a>(
     }
 }
 
-fn decode_resource_key(
+pub(crate) fn decode_resource_key(
     runtime_settings: &CryptoSettings,
     material_name: &str,
     material: &CryptoMaterialConfig,
@@ -8360,7 +8360,7 @@ fn decode_resource_key(
     }
 }
 
-fn decode_retired_resource_key(
+pub(crate) fn decode_retired_resource_key(
     runtime_settings: &CryptoSettings,
     material_name: &str,
     material: &CryptoMaterialConfig,

@@ -868,9 +868,28 @@ async fn rewrap_runtime_resource_keys(
     helpers::process_response(future.await, timing, None)
 }
 
-fn validate_runtime_resource_key_retirement_target(value: &str) -> Result<(), ValidationError> {
-    match value {
-        "disabled" => Ok(()),
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedPayloadRotation {
+    pub collection_name: String,
+    pub run_id: String,
+    /// Includes snapshots and external copies, which the node cannot enumerate.
+    pub backups_checked: bool,
+}
+
+fn validate_runtime_resource_key_retirement(
+    request: &RuntimeResourceKeyRetireRequest,
+) -> Result<(), ValidationError> {
+    match (request.target_state.as_str(), &request.verified_rotation) {
+        ("disabled", None) => Ok(()),
+        ("destroyed", Some(proof))
+            if request.materials.len() == 1
+                && proof.backups_checked
+                && !proof.collection_name.is_empty()
+                && validate_runtime_resource_key_rewrap_identifier(&proof.run_id).is_ok() =>
+        {
+            Ok(())
+        }
         _ => Err(ValidationError::new(
             "invalid_crypto_resource_key_retirement_target",
         )),
@@ -878,11 +897,13 @@ fn validate_runtime_resource_key_retirement_target(value: &str) -> Result<(), Va
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Validate)]
+#[validate(schema(function = "validate_runtime_resource_key_retirement"))]
 pub struct RuntimeResourceKeyRetireRequest {
     #[validate(length(min = 1))]
     pub materials: Vec<String>,
-    #[validate(custom(function = "validate_runtime_resource_key_retirement_target"))]
     pub target_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_rotation: Option<VerifiedPayloadRotation>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema, Validate)]
@@ -1081,6 +1102,44 @@ fn build_runtime_resource_key_retire_response(
     })
 }
 
+async fn verified_runtime_resource_key_retire_response(
+    dispatcher: &Dispatcher,
+    auth: &storage::rbac::Auth,
+    settings: &Settings,
+    mut request: RuntimeResourceKeyRetireRequest,
+) -> Result<RuntimeResourceKeyRetireResponse, StorageError> {
+    request.validate().map_err(|_| {
+        StorageError::bad_request("crypto resource-key retirement request is invalid")
+    })?;
+    let Some(proof) = request.verified_rotation.take() else {
+        return build_runtime_resource_key_retire_response(settings, request);
+    };
+
+    // Preserve every existing guard for an unreferenced, retired wrapped key
+    // before attempting proof verification or producing a tombstone.
+    request.target_state = "disabled".into();
+    let mut response = build_runtime_resource_key_retire_response(settings, request)?;
+    let (material_ref, patch) = response.materials.iter_mut().next().ok_or_else(|| {
+        StorageError::bad_request("crypto resource-key retirement requires one material")
+    })?;
+    super::collections_api::verify_payload_rotation_for_retirement(
+        dispatcher,
+        auth,
+        settings,
+        &proof.collection_name,
+        &proof.run_id,
+        material_ref,
+    )
+    .await?;
+    response.target_state = "destroyed".into();
+    patch.state = response.target_state.clone();
+    patch.wrapped_by = None;
+    patch.wrap_algorithm = None;
+    patch.nonce = None;
+    patch.wrapped_key_b64 = None;
+    Ok(response)
+}
+
 fn runtime_resource_key_retire_request_audit_metadata(
     request: &RuntimeResourceKeyRetireRequest,
 ) -> BTreeMap<String, String> {
@@ -1157,6 +1216,7 @@ fn runtime_resource_key_retire_response_audit_metadata(
 
 #[post("/crypto/resource-keys/retire")]
 async fn retire_runtime_resource_keys(
+    dispatcher: web::Data<Dispatcher>,
     settings: web::Data<Settings>,
     operation: Json<RuntimeResourceKeyRetireRequest>,
     ActixAuth(auth): ActixAuth,
@@ -1180,7 +1240,13 @@ async fn retire_runtime_resource_keys(
             return result;
         }
 
-        let result = build_runtime_resource_key_retire_response(settings.get_ref(), operation);
+        let result = verified_runtime_resource_key_retire_response(
+            dispatcher.get_ref(),
+            &auth,
+            settings.get_ref(),
+            operation,
+        )
+        .await;
         let audit_metadata = result
             .as_ref()
             .map(runtime_resource_key_retire_response_audit_metadata)
@@ -1359,6 +1425,29 @@ mod tests {
         .await
         .expect("worker permit should be released after blocking task completion");
         drop(permit);
+    }
+
+    #[test]
+    fn destroyed_patch_requires_one_material_rotation_and_backup_confirmation() {
+        let mut request = RuntimeResourceKeyRetireRequest {
+            materials: vec!["rk/docs/3".into()],
+            target_state: "destroyed".into(),
+            verified_rotation: None,
+        };
+        assert!(request.validate().is_err());
+        request.verified_rotation = Some(VerifiedPayloadRotation {
+            collection_name: "docs".into(),
+            run_id: "verified-run".into(),
+            backups_checked: false,
+        });
+        assert!(request.validate().is_err());
+        request.verified_rotation.as_mut().unwrap().backups_checked = true;
+        request.validate().unwrap();
+        request.materials.push("rk/docs/2".into());
+        assert!(request.validate().is_err());
+        request.materials.pop();
+        request.target_state = "disabled".into();
+        assert!(request.validate().is_err());
     }
 
     #[test]
@@ -1991,6 +2080,7 @@ mod tests {
         let referenced = build_runtime_resource_key_retire_response(
             &settings,
             RuntimeResourceKeyRetireRequest {
+                verified_rotation: None,
                 materials: vec!["tenant-a/payload-rk-v2".to_string()],
                 target_state: "disabled".to_string(),
             },
@@ -2010,6 +2100,7 @@ mod tests {
         let response = build_runtime_resource_key_retire_response(
             &settings,
             RuntimeResourceKeyRetireRequest {
+                verified_rotation: None,
                 materials: vec!["tenant-a/payload-rk-v2".to_string()],
                 target_state: "disabled".to_string(),
             },
@@ -2069,6 +2160,7 @@ mod tests {
         let active_err = build_runtime_resource_key_retire_response(
             &settings,
             RuntimeResourceKeyRetireRequest {
+                verified_rotation: None,
                 materials: vec!["tenant-a/payload-rk-v3".to_string()],
                 target_state: "destroyed".to_string(),
             },
@@ -2084,6 +2176,7 @@ mod tests {
         let retired_err = build_runtime_resource_key_retire_response(
             &settings,
             RuntimeResourceKeyRetireRequest {
+                verified_rotation: None,
                 materials: vec!["tenant-a/payload-rk-v2".to_string()],
                 target_state: "destroyed".to_string(),
             },
