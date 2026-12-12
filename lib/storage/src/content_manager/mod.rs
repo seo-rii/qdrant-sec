@@ -2660,6 +2660,7 @@ pub mod consensus_ops {
             peer_id: PeerId,
             metadata: PeerMetadata,
         },
+        ReserveCkksQueryNonces(super::consensus::ckks_nonce::ReserveCkksQueryNonces),
         UpdateClusterMetadata {
             key: String,
             value: serde_json::Value,
@@ -2853,6 +2854,7 @@ pub mod consensus_ops {
                         &peer_metadata_has_crypto_fingerprint(metadata),
                     )
                     .finish(),
+                ConsensusOperations::ReserveCkksQueryNonces(op) => fmt::Debug::fmt(op, f),
                 ConsensusOperations::UpdateClusterMetadata { key, value } => f
                     .debug_struct("UpdateClusterMetadata")
                     .field("key", key)

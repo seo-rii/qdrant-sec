@@ -1444,6 +1444,8 @@ impl VectorWriteRule {
 }
 
 pub(crate) struct VectorWritePlan {
+    pub(crate) ckks_query_consensus:
+        Option<storage::content_manager::consensus_manager::ConsensusStateRef>,
     rules: Vec<VectorWriteRule>,
     cluster_enabled: bool,
     ckks_grouped_max_candidates: usize,
@@ -1458,6 +1460,7 @@ impl VectorWritePlan {
         Self {
             rules: Vec::new(),
             cluster_enabled: false,
+            ckks_query_consensus: None,
             ckks_grouped_max_candidates: crate::settings::default_ckks_grouped_max_candidates(),
             ckks_scoring_source_batch_max: crate::settings::default_ckks_scoring_source_batch_max(),
             ckks_query_nonce_replay_ttl: std::time::Duration::from_secs(
@@ -1512,7 +1515,7 @@ impl VectorWritePlan {
     }
 
     pub(crate) fn require_cluster_wide_ckks_query_nonce_ledger(&self) -> Result<(), StorageError> {
-        if self.cluster_enabled {
+        if self.cluster_enabled && self.ckks_query_consensus.is_none() {
             return Err(StorageError::bad_input(
                 "client-supplied CKKS encrypted query envelopes require a cluster-wide query nonce replay ledger when cluster.enabled=true",
             ));
@@ -2414,6 +2417,7 @@ fn generic_vector_write_plan(
         Ok(None)
     } else {
         Ok(Some(VectorWritePlan {
+            ckks_query_consensus: None,
             rules,
             cluster_enabled,
             ckks_grouped_max_candidates: runtime_settings.ckks_grouped_max_candidates,
@@ -3186,7 +3190,7 @@ pub fn crypto_runtime_capability_fingerprint(settings: &Settings) -> String {
         backends.insert(backend_name, sanitized_crypto_backend_policy(backend));
     }
 
-    let view = json!({
+    let mut view = json!({
         "version": 1,
         "crypto": {
             "allow_inline_key_material": settings.crypto.allow_inline_key_material,
@@ -3197,6 +3201,20 @@ pub fn crypto_runtime_capability_fingerprint(settings: &Settings) -> String {
             "backends": backends,
         },
     });
+    // Peers without the replicated query nonce protocol must never receive its
+    // Raft operation. Preserve fingerprints for deployments without a CKKS bridge.
+    if settings
+        .crypto
+        .instances
+        .values()
+        .any(|instance| instance.provider == VECTOR_OPENFHE_CKKS_PROVIDER)
+    {
+        view["crypto"]["ckks_query_nonce_ledger"] = json!({
+            "version": 1,
+            "capacity": settings.crypto.ckks_query_nonce_replay_cache_max_entries,
+            "ttl_secs": settings.crypto.ckks_query_nonce_replay_ttl_secs,
+        });
+    }
     let canonical_view = canonicalize_json_value(view);
     let canonical = serde_json::to_vec(&canonical_view).unwrap_or_else(|_| {
         b"qdrant-sec/crypto-runtime-capability-fingerprint-serialization-error/v1".to_vec()
@@ -14535,6 +14553,20 @@ mod tests {
             ..Settings::new(None).unwrap()
         };
         let fingerprint = crypto_runtime_capability_fingerprint(&settings);
+        let mut different_ttl = settings.clone();
+        different_ttl.crypto.ckks_query_nonce_replay_ttl_secs += 1;
+        assert_ne!(
+            fingerprint,
+            crypto_runtime_capability_fingerprint(&different_ttl)
+        );
+        let mut different_capacity = settings.clone();
+        different_capacity
+            .crypto
+            .ckks_query_nonce_replay_cache_max_entries += 1;
+        assert_ne!(
+            fingerprint,
+            crypto_runtime_capability_fingerprint(&different_capacity)
+        );
         let raw_public_key_b64 = BASE64URL_NOPAD.encode(&[11_u8; 32]);
         let sanitized_options = serde_json::to_string(&sanitized_crypto_instance_options(
             settings

@@ -1510,6 +1510,15 @@ impl TableOfContent {
         self.toc_dispatcher.lock().replace(dispatcher);
     }
 
+    pub fn ckks_query_consensus(
+        &self,
+    ) -> Option<crate::content_manager::consensus_manager::ConsensusStateRef> {
+        self.toc_dispatcher
+            .lock()
+            .as_ref()
+            .map(|d| d.consensus_state().clone())
+    }
+
     pub fn get_channel_service(&self) -> &ChannelService {
         &self.channel_service
     }

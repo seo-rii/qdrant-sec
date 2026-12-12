@@ -32,6 +32,7 @@ use crate::StorageError;
 use crate::content_manager::collection_meta_ops::{
     CollectionMetaOperations, ReshardingOperation, ShardTransferOperations,
 };
+use crate::content_manager::consensus::ckks_nonce::{CkksNonceLedger, ReserveCkksQueryNonces};
 use crate::content_manager::consensus::entry_queue::{EntryApplyProgressQueue, EntryId};
 use crate::content_manager::consensus::private_oram_activation_authority::{
     PrivateOramActivationAuthorityCurrentAtReadV1, PrivateOramActivationAuthorityLocatorV1,
@@ -346,6 +347,8 @@ pub struct Persistent {
     pub peer_metadata_by_id: Arc<RwLock<PeerMetadataById>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub cluster_metadata: HashMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "CkksNonceLedger::is_empty")]
+    pub(crate) ckks_query_nonces: CkksNonceLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) private_oram_activation_authority: Option<PrivateOramActivationAuthorityStateV1>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -2394,6 +2397,7 @@ impl Persistent {
             peer_address_by_id: Arc::clone(&self.peer_address_by_id),
             peer_metadata_by_id: Arc::clone(&self.peer_metadata_by_id),
             cluster_metadata: self.cluster_metadata.clone(),
+            ckks_query_nonces: self.ckks_query_nonces.clone(),
             private_oram_activation_authority: self.private_oram_activation_authority.clone(),
             private_oram_epochs: self.private_oram_epochs.clone(),
             private_oram_session_leases: self.private_oram_session_leases.clone(),
@@ -2895,6 +2899,7 @@ impl Persistent {
             address_by_id,
             metadata_by_id,
             new_cluster_metadata,
+            self.ckks_query_nonces.clone(),
             new_private_oram_epochs,
             new_private_oram_session_leases,
             new_private_oram_layouts,
@@ -2918,6 +2923,7 @@ impl Persistent {
         address_by_id: PeerAddressById,
         mut metadata_by_id: PeerMetadataById,
         new_cluster_metadata: HashMap<String, serde_json::Value>,
+        new_ckks_query_nonces: CkksNonceLedger,
         new_private_oram_epochs: HashMap<String, PrivateOramConsensusEpoch>,
         new_private_oram_session_leases: HashMap<String, PrivateOramSessionLease>,
         new_private_oram_layouts: HashMap<String, PrivateOramConsensusLayout>,
@@ -2935,6 +2941,7 @@ impl Persistent {
         retired_external_recovery_keys: &HashSet<String>,
     ) -> Result<(), StorageError> {
         self.ensure_persistence_writable()?;
+        new_ckks_query_nonces.validate_successor(&self.ckks_query_nonces, meta.index)?;
         Self::validate_private_oram_snapshot_state_at_index(
             &new_private_oram_epochs,
             &new_private_oram_session_leases,
@@ -2985,6 +2992,7 @@ impl Persistent {
             peer_address_by_id,
             peer_metadata_by_id,
             cluster_metadata,
+            ckks_query_nonces,
             private_oram_activation_authority,
             private_oram_epochs,
             private_oram_session_leases,
@@ -3015,6 +3023,8 @@ impl Persistent {
         *peer_address_by_id.write() = address_by_id;
         *peer_metadata_by_id.write() = metadata_by_id;
         *cluster_metadata = new_cluster_metadata;
+        let previous_ckks_query_nonces =
+            std::mem::replace(ckks_query_nonces, new_ckks_query_nonces);
         *private_oram_activation_authority = new_private_oram_activation_authority;
         *private_oram_epochs = new_private_oram_epochs;
         *private_oram_session_leases = new_private_oram_session_leases;
@@ -3039,6 +3049,7 @@ impl Persistent {
             *persistent.peer_address_by_id.write() = previous_peer_address_by_id;
             *persistent.peer_metadata_by_id.write() = previous_peer_metadata_by_id;
             persistent.cluster_metadata = previous_cluster_metadata;
+            persistent.ckks_query_nonces = previous_ckks_query_nonces;
             persistent.private_oram_epochs = previous_private_oram_epochs;
             persistent.private_oram_session_leases = previous_private_oram_session_leases;
             persistent.private_oram_layouts = previous_private_oram_layouts;
@@ -3483,6 +3494,30 @@ impl Persistent {
             .get(key)
             .cloned()
             .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The approval and its exact applied cursor must reach disk before the waiter
+    /// sees success. A replay or capacity rejection leaves the ledger untouched.
+    pub(crate) fn reserve_ckks_query_nonces_at_entry(
+        &mut self,
+        op: &ReserveCkksQueryNonces,
+        index: u64,
+    ) -> Result<(), StorageError> {
+        self.ensure_persistence_writable()?;
+        if self.current_unapplied_entry() != Some(index) {
+            return Err(StorageError::service_error(
+                "CKKS nonce reservation has an invalid apply cursor",
+            ));
+        }
+        let previous_queue = self.apply_progress_queue;
+        let previous_ledger = self.ckks_query_nonces.clone();
+        self.ckks_query_nonces
+            .reserve(op, index, std::time::Instant::now())?;
+        self.apply_progress_queue.applied();
+        self.save_or_rollback_on_definitive(move |p| {
+            p.apply_progress_queue = previous_queue;
+            p.ckks_query_nonces = previous_ledger;
+        })
     }
 
     pub fn update_cluster_metadata_key(
@@ -5307,6 +5342,7 @@ impl Persistent {
             peer_address_by_id: Default::default(),
             peer_metadata_by_id: Default::default(),
             cluster_metadata: Default::default(),
+            ckks_query_nonces: Default::default(),
             private_oram_activation_authority: None,
             private_oram_epochs: Default::default(),
             private_oram_session_leases: Default::default(),
@@ -5332,6 +5368,9 @@ impl Persistent {
     fn load(path: PathBuf) -> Result<Self, StorageError> {
         let reader = BufReader::new(File::open(&path)?);
         let mut state: Self = serde_cbor::from_reader(reader)?;
+        state
+            .ckks_query_nonces
+            .validate(state.private_oram_applied_index())?;
         Self::validate_private_oram_snapshot_state_at_index(
             &state.private_oram_epochs,
             &state.private_oram_session_leases,
@@ -5351,6 +5390,9 @@ impl Persistent {
     fn load_json(path: PathBuf) -> Result<Self, StorageError> {
         let reader = BufReader::new(File::open(&path)?);
         let mut state: Self = serde_json::from_reader(reader)?;
+        state
+            .ckks_query_nonces
+            .validate(state.private_oram_applied_index())?;
         Self::validate_private_oram_snapshot_state_at_index(
             &state.private_oram_epochs,
             &state.private_oram_session_leases,
@@ -9552,6 +9594,7 @@ mod tests {
             peer_address_by_id: Arc::new(RwLock::new(peer_address_by_id)),
             peer_metadata_by_id: Arc::new(RwLock::new(peer_metadata_by_id)),
             cluster_metadata,
+            ckks_query_nonces: Default::default(),
             private_oram_activation_authority: None,
             private_oram_epochs,
             private_oram_session_leases: Default::default(),

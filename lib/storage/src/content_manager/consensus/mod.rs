@@ -1,3 +1,4 @@
+pub mod ckks_nonce;
 pub mod consensus_wal;
 pub mod entry_queue;
 pub mod operation_sender;

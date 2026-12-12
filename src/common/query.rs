@@ -233,12 +233,31 @@ fn ckks_client_query_nonce_key(
     )
 }
 
-fn validate_and_record_ckks_client_queries(
+fn ckks_query_plan(
+    toc: &TableOfContent,
+    settings: &Settings,
+    collection_name: &str,
+    collection_crypto_id: &str,
+    params: &collection::config::CollectionParams,
+) -> Result<Option<crate::common::crypto::VectorWritePlan>, StorageError> {
+    let mut plan = vector_write_plan_for_collection_with_crypto_id(
+        settings,
+        collection_name,
+        collection_crypto_id,
+        params,
+    )?;
+    if let Some(plan) = plan.as_mut() {
+        plan.ckks_query_consensus = toc.ckks_query_consensus();
+    }
+    Ok(plan)
+}
+
+fn validate_ckks_client_queries(
     scoring: &CkksSidecarScoring<'_>,
     collection_name: &str,
     vector_name: &str,
     plan: &crate::common::crypto::VectorWritePlan,
-) -> Result<(), StorageError> {
+) -> Result<Vec<String>, StorageError> {
     let sources: Box<dyn Iterator<Item = &CkksSidecarQuerySource<'_>> + '_> = match scoring {
         CkksSidecarScoring::NearestResolved { query }
         | CkksSidecarScoring::NearestMmr { query, .. } => Box::new(std::iter::once(query)),
@@ -265,7 +284,7 @@ fn validate_and_record_ckks_client_queries(
         | CkksSidecarScoring::RecommendBestScore { .. }
         | CkksSidecarScoring::RecommendSumScores { .. }
         | CkksSidecarScoring::Discover { .. }
-        | CkksSidecarScoring::Context { .. } => return Ok(()),
+        | CkksSidecarScoring::Context { .. } => return Ok(Vec::new()),
     };
     let mut keys = Vec::new();
     let mut has_dense = false;
@@ -318,7 +337,7 @@ fn validate_and_record_ckks_client_queries(
         plan.validate_plaintext_query_policy(vector_name)?
             .ok_or_else(ckks_search_plan_lost_rule_error)?;
     }
-    record_ckks_client_query_nonces(keys, plan)
+    Ok(keys)
 }
 
 fn record_ckks_client_query_nonces(
@@ -993,7 +1012,8 @@ async fn try_ckks_vector_search_batch_points(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -1345,7 +1365,21 @@ async fn ckks_vector_search_points_with_scoring(
             "encrypted vector HNSW sidecar search currently supports only dense, client-encrypted, or point-id nearest-neighbor queries",
         ));
     }
-    validate_and_record_ckks_client_queries(&scoring, collection_name, vector_name, plan)?;
+    let nonces = validate_ckks_client_queries(&scoring, collection_name, vector_name, plan)?;
+    if !nonces.is_empty() {
+        if let Some(consensus) = &plan.ckks_query_consensus {
+            Box::pin(consensus.reserve_ckks_query_nonces(
+                nonces,
+                plan.ckks_query_nonce_replay_ttl(),
+                plan.ckks_query_nonce_replay_cache_max_entries(),
+                timeout,
+            ))
+            .await?;
+        } else {
+            plan.require_cluster_wide_ckks_query_nonce_ledger()?;
+            record_ckks_client_query_nonces(nonces, plan)?;
+        }
+    }
     let (hnsw_ef, scroll_filter) =
         ckks_hnsw_search_filter(hnsw_ef, candidate_scan_limit, filter, reference_exclusion);
     if let Some(hnsw_ef) = hnsw_ef
@@ -3819,7 +3853,8 @@ async fn try_ckks_vector_search_groups(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -4483,7 +4518,8 @@ async fn try_ckks_vector_recommend_batch_points(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -5076,7 +5112,8 @@ async fn try_ckks_vector_recommend_groups(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -5416,7 +5453,8 @@ async fn try_ckks_vector_discover_batch_points(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -7092,7 +7130,8 @@ async fn do_query_batch_points_with_references(
         let collection = toc.get_collection(&collection_pass).await?;
         let config = collection.config_snapshot().await;
         let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-        if let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+        if let Some(plan) = ckks_query_plan(
+            toc,
             settings,
             collection_name,
             &collection_crypto_id,
@@ -7888,7 +7927,8 @@ async fn try_ckks_vector_query_groups(
     let collection = toc.get_collection(&collection_pass).await?;
     let config = collection.config_snapshot().await;
     let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-    let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+    let Some(plan) = ckks_query_plan(
+        toc,
         runtime_settings,
         collection_name,
         &collection_crypto_id,
@@ -8897,7 +8937,8 @@ pub async fn do_search_points_matrix(
         let collection = toc.get_collection(&collection_pass).await?;
         let config = collection.config_snapshot().await;
         let collection_crypto_id = config.stable_crypto_id(collection_name)?;
-        if let Some(plan) = vector_write_plan_for_collection_with_crypto_id(
+        if let Some(plan) = ckks_query_plan(
+            toc,
             settings,
             collection_name,
             &collection_crypto_id,

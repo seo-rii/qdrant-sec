@@ -64,6 +64,7 @@ use super::consensus_ops::{
     PrivateOramShardTransferFinish, PrivateOramShardTransferStart, SnapshotStatus,
 };
 use super::errors::StorageError;
+use crate::content_manager::consensus::ckks_nonce::{CkksNonceLedger, ReserveCkksQueryNonces};
 use crate::content_manager::consensus::consensus_wal::ConsensusOpWal;
 use crate::content_manager::consensus::entry_queue::EntryId;
 use crate::content_manager::consensus::operation_sender::OperationSender;
@@ -195,6 +196,8 @@ pub struct SnapshotData {
     pub metadata_by_id: PeerMetadataById,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub cluster_metadata: HashMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "CkksNonceLedger::is_empty")]
+    pub(crate) ckks_query_nonces: CkksNonceLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_oram_activation_authority: Option<PrivateOramActivationAuthorityStateV1>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -3568,6 +3571,16 @@ impl<C: CollectionContainer> ConsensusManager<C> {
                 .update_peer_metadata(peer_id, metadata)
                 .map(|()| true),
 
+            ConsensusOperations::ReserveCkksQueryNonces(op) => {
+                let result = self
+                    .persistent
+                    .write()
+                    .reserve_ckks_query_nonces_at_entry(&op, entry.index);
+                if result.is_ok() {
+                    cursor_disposition = NormalEntryCursorDisposition::Committed(entry.index);
+                }
+                result.map(|()| true)
+            }
             ConsensusOperations::UpdateClusterMetadata { key, value } => self
                 .persistent
                 .write()
@@ -4056,6 +4069,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             address_by_id,
             metadata_by_id,
             cluster_metadata,
+            ckks_query_nonces,
             private_oram_activation_authority,
             private_oram_epochs,
             private_oram_session_leases,
@@ -4066,6 +4080,8 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             private_oram_mutation_format_floor,
             private_oram_mutation_activation_pending,
         } = snapshot.get_data().try_into()?;
+        ckks_query_nonces
+            .validate_successor(&self.persistent.read().ckks_query_nonces, meta.index)?;
 
         Persistent::validate_private_oram_snapshot_state_at_index(
             &private_oram_epochs,
@@ -4160,6 +4176,7 @@ impl<C: CollectionContainer> ConsensusManager<C> {
             address_by_id,
             metadata_by_id,
             cluster_metadata,
+            ckks_query_nonces,
             private_oram_epochs,
             private_oram_session_leases,
             private_oram_layouts,
@@ -4415,6 +4432,64 @@ impl<C: CollectionContainer> ConsensusManager<C> {
         self.propose_consensus_op_with_local_apply_receipt(operation, wait_timeout)
             .await
             .map(|receipt| receipt.applied)
+    }
+
+    /// The current binary advertises the nonce protocol and policy in the crypto
+    /// fingerprint. Do not introduce its Raft operation into a mixed cluster.
+    fn prepare_ckks_query_nonces(
+        &self,
+        keys: Vec<String>,
+        ttl: Duration,
+        capacity: usize,
+    ) -> Result<ReserveCkksQueryNonces, StorageError> {
+        let state = self.persistent.read();
+        state.ensure_persistence_writable()?;
+        let conf = &state.state.conf_state;
+        let peers = state.peer_metadata_by_id.read();
+        let addresses = state.peer_address_by_id.read();
+        if self
+            .current_peer_metadata
+            .crypto_runtime_capability_fingerprint()
+            .is_none()
+            || !conf.voters.contains(&state.this_peer_id)
+            || !conf.voters_outgoing.is_empty()
+            || !conf.learners_next.is_empty()
+            || !conf.learners.is_empty()
+            || addresses.keys().any(|id| !conf.voters.contains(id))
+            || conf
+                .voters
+                .iter()
+                .any(|id| peers.get(id) != Some(&self.current_peer_metadata))
+        {
+            return Err(StorageError::bad_input(
+                "cluster-wide query nonce replay ledger requires matching crypto capabilities on every voter and stable membership",
+            ));
+        }
+        state
+            .ckks_query_nonces
+            .prepare(keys, ttl.as_secs(), capacity, Instant::now())
+    }
+
+    pub async fn reserve_ckks_query_nonces(
+        &self,
+        keys: Vec<String>,
+        ttl: Duration,
+        capacity: usize,
+        timeout: Option<Duration>,
+    ) -> Result<(), StorageError> {
+        let op = self.prepare_ckks_query_nonces(keys, ttl, capacity)?;
+        let receipt = self
+            .propose_consensus_op_with_local_apply_receipt(
+                ConsensusOperations::ReserveCkksQueryNonces(op),
+                timeout,
+            )
+            .await?;
+        if !receipt.applied || receipt.local_applied_index.is_none() {
+            return Err(StorageError::service_error(
+                "CKKS query nonce reservation has no durable apply receipt",
+            ));
+        }
+        Ok(())
     }
 
     async fn propose_consensus_op_with_local_apply_receipt(
@@ -5059,11 +5134,22 @@ impl<C: CollectionContainer> Storage for ConsensusManager<C> {
         persistent
             .validate_private_oram_mutation_floor_snapshot_source()
             .map_err(raft_error_other)?;
+        // A snapshot at the commit index must not skip a pending nonce reservation.
+        if persistent
+            .last_applied_entry()
+            .unwrap_or(persistent.latest_snapshot_meta.index)
+            < persistent.state.hard_state.commit
+        {
+            return Err(raft::Error::Store(
+                raft::StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         let data = SnapshotData {
             collections_data,
             address_by_id: persistent.peer_address_by_id(),
             metadata_by_id: persistent.peer_metadata_by_id(),
             cluster_metadata: persistent.cluster_metadata.clone(),
+            ckks_query_nonces: persistent.ckks_query_nonces.clone(),
             private_oram_activation_authority: persistent.private_oram_activation_authority.clone(),
             private_oram_epochs: persistent.private_oram_epochs.clone(),
             private_oram_session_leases: persistent.private_oram_session_leases.clone(),
@@ -6979,6 +7065,161 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ckks_nonce_proposals_require_peer_parity_and_unique_apply_receipts() {
+        use std::time::Duration;
+        let dir = Builder::new()
+            .prefix("ckks_nonce_cluster")
+            .tempdir()
+            .unwrap();
+        let (mut manager, _) = setup_storages(Vec::new(), dir.path());
+        let local = manager.persistent.read().this_peer_id;
+        let other = local ^ 1;
+        let metadata = PeerMetadata::current_with_crypto_runtime_capability_fingerprint(Some(
+            "nonce-v1".to_string(),
+        ));
+        manager.current_peer_metadata = metadata.clone();
+        let (sender, proposals) = mpsc::channel();
+        manager.propose_sender = OperationSender::new(sender);
+        let manager = Arc::new(manager);
+        let ttl = Duration::from_secs(300);
+        let prepare = || manager.prepare_ckks_query_nonces(vec!["same".into()], ttl, 32);
+        manager
+            .set_conf_state(ConfState {
+                voters: vec![local, other],
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let state = manager.persistent.read();
+            state
+                .peer_metadata_by_id
+                .write()
+                .insert(local, metadata.clone());
+        }
+        assert!(prepare().is_err());
+        let peers = manager.persistent.read().peer_metadata_by_id.clone();
+        peers.write().insert(other, PeerMetadata::current());
+        assert!(prepare().is_err());
+        peers.write().insert(other, metadata);
+        assert!(prepare().is_ok());
+        manager
+            .set_conf_state(ConfState {
+                voters: vec![local],
+                learners: vec![other],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(prepare().is_err());
+        manager
+            .set_conf_state(ConfState {
+                voters: vec![local, other],
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(
+            manager
+                .reserve_ckks_query_nonces(
+                    vec!["same".into()],
+                    ttl,
+                    32,
+                    Some(Duration::from_millis(5))
+                )
+                .await
+                .is_err()
+        );
+        assert!(proposals.try_recv().is_err());
+        manager.is_leader_established.make_ready();
+        let consumer = Arc::clone(&manager);
+        let timeout = Duration::from_secs(20);
+        let apply = tokio::task::spawn_blocking(move || {
+            // Both submissions must reach consensus before either can be approved.
+            let first = proposals.recv_timeout(timeout).unwrap();
+            let second = proposals.recv_timeout(timeout).unwrap();
+            assert_ne!(first, second);
+            consumer.set_unapplied_entries(1, 2).unwrap();
+            for (index, operation) in [(1, first), (2, second)] {
+                let entry = Entry {
+                    index,
+                    term: 1,
+                    data: serde_cbor::to_vec(&operation).unwrap(),
+                    ..Default::default()
+                };
+                let outcome = consumer
+                    .apply_normal_entry_at_current_cursor(&entry)
+                    .unwrap();
+                assert_eq!(outcome.operation_result.is_ok(), index == 1);
+                if index == 2 {
+                    consumer.persistent.write().entry_applied().unwrap();
+                }
+            }
+        });
+        let submit =
+            || manager.reserve_ckks_query_nonces(vec!["same".into()], ttl, 32, Some(timeout));
+        let (a, b) = tokio::join!(submit(), submit());
+        apply.await.unwrap();
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(
+            a.err()
+                .or_else(|| b.err())
+                .unwrap()
+                .to_string()
+                .contains("already used")
+        );
+    }
+
+    #[test]
+    fn ckks_nonce_ledger_replays_after_reload_and_raft_snapshot() {
+        let dir = Builder::new()
+            .prefix("ckks_nonce_source")
+            .tempdir()
+            .unwrap();
+        let (source, _) = setup_storages(Vec::new(), dir.path());
+        let op = source
+            .persistent
+            .read()
+            .ckks_query_nonces
+            .prepare(vec!["key".into()], 60, 10, std::time::Instant::now())
+            .unwrap();
+        let entry = Entry {
+            term: 1,
+            index: 1,
+            data: serde_cbor::to_vec(&ConsensusOperations::ReserveCkksQueryNonces(op.clone()))
+                .unwrap(),
+            ..Default::default()
+        };
+        source.append_entries(vec![entry.clone()]).unwrap();
+        {
+            let mut p = source.persistent.write();
+            p.state.hard_state.commit = 1;
+            p.set_unapplied_entries(1, 1).unwrap();
+        }
+        assert!(source.snapshot(0, 0).is_err());
+        assert!(
+            source
+                .apply_normal_entry_at_current_cursor(&entry)
+                .unwrap()
+                .operation_result
+                .unwrap()
+        );
+        let snapshot = source.snapshot(0, 0).unwrap();
+        drop(source);
+        let (source, _) = setup_storages(Vec::new(), dir.path());
+        let target_dir = Builder::new()
+            .prefix("ckks_nonce_target")
+            .tempdir()
+            .unwrap();
+        let (target, _) = setup_storages(Vec::new(), target_dir.path());
+        target.apply_snapshot(&snapshot).unwrap().unwrap();
+        for state in [source, target] {
+            let p = state.persistent.read();
+            assert_eq!(p.last_applied_entry(), Some(1));
+            let mut ledger = p.ckks_query_nonces.clone();
+            assert!(ledger.reserve(&op, 2, std::time::Instant::now()).is_err());
+        }
+    }
+
     #[test]
     fn private_oram_epoch_cas_replays_and_survives_raft_snapshot_restore() {
         let source_dir = Builder::new()
@@ -7620,6 +7861,7 @@ mod tests {
                 address_by_id: Default::default(),
                 metadata_by_id: Default::default(),
                 cluster_metadata: Default::default(),
+                ckks_query_nonces: Default::default(),
                 private_oram_activation_authority: None,
                 private_oram_epochs: std::collections::HashMap::from([(
                     "invalid-epoch-key".to_string(),
@@ -7638,6 +7880,7 @@ mod tests {
                 address_by_id: Default::default(),
                 metadata_by_id: Default::default(),
                 cluster_metadata: Default::default(),
+                ckks_query_nonces: Default::default(),
                 private_oram_activation_authority: None,
                 private_oram_epochs: Default::default(),
                 private_oram_session_leases: std::collections::HashMap::from([(
@@ -7656,6 +7899,7 @@ mod tests {
                 address_by_id: Default::default(),
                 metadata_by_id: Default::default(),
                 cluster_metadata: Default::default(),
+                ckks_query_nonces: Default::default(),
                 private_oram_activation_authority: None,
                 private_oram_epochs: Default::default(),
                 private_oram_session_leases: Default::default(),
@@ -7674,6 +7918,7 @@ mod tests {
                 address_by_id: Default::default(),
                 metadata_by_id: Default::default(),
                 cluster_metadata: Default::default(),
+                ckks_query_nonces: Default::default(),
                 private_oram_activation_authority: None,
                 private_oram_epochs: Default::default(),
                 private_oram_session_leases: Default::default(),
@@ -7718,6 +7963,7 @@ mod tests {
             address_by_id: Default::default(),
             metadata_by_id: Default::default(),
             cluster_metadata: Default::default(),
+            ckks_query_nonces: Default::default(),
             private_oram_activation_authority: None,
             private_oram_epochs: Default::default(),
             private_oram_session_leases: Default::default(),

@@ -347,10 +347,11 @@ crypto:
   # Recommend/discover/context source lists are rejected before bridge scoring
   # when they exceed this bound.
   ckks_scoring_source_batch_max: 32
-  # Process-local TTL for client CKKS encrypted query nonces. Reusing the same
+  # Minimum TTL for signed CKKS query nonces. Reusing the same
   # signed query nonce within this window is rejected before bridge scoring.
   ckks_query_nonce_replay_ttl_secs: 300
-  # Maximum process-local client CKKS query nonce replay entries retained.
+  # Maximum replay entries per standalone server or Raft cluster. Clustered
+  # peers must agree on both settings and support at most 1,000,000 entries.
   # When full, new signed queries are rate-limited until expired entries free space.
   ckks_query_nonce_replay_cache_max_entries: 100000
   instances: {}
