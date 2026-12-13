@@ -12,8 +12,9 @@ use sec_protocol::SecError;
 use sec_protocol::ids::{RequestId, SessionId};
 use sec_protocol::request::{OperationView, SignedReceipt};
 use sec_protocol::wire::{
-    AbortSessionRequest, AckRequest, OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest,
-    ReadWindowResponse, SignedSessionGrant, StageBucketsRequest, StageBucketsResponse,
+    AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest,
+    OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest, ReadWindowResponse,
+    SignedSessionGrant, StageBucketsRequest, StageBucketsResponse,
 };
 
 #[async_trait]
@@ -42,6 +43,14 @@ pub trait PrivateTransport: Send + Sync {
         session_id: &SessionId,
         req: &AbortSessionRequest,
     ) -> Result<(), SecError>;
+
+    /// `POST .../private/abandon`: owner-signed resolution of the unresolved operation(s) at
+    /// the head without a commit. Each signed request executes once; the response lists the
+    /// windows the abandoned operations revealed (empty on an exact retry).
+    async fn abandon(
+        &self,
+        req: &AbandonSessionRequest,
+    ) -> Result<AbandonSessionResponse, SecError>;
 
     /// `GET /sec/v1/operations/{request_id}?collection_id={c}`.
     async fn get_operation(&self, request_id: &RequestId) -> Result<OperationView, SecError>;
@@ -87,6 +96,13 @@ impl<T: PrivateTransport + ?Sized> PrivateTransport for Arc<T> {
         req: &AbortSessionRequest,
     ) -> Result<(), SecError> {
         (**self).abort_session(session_id, req).await
+    }
+
+    async fn abandon(
+        &self,
+        req: &AbandonSessionRequest,
+    ) -> Result<AbandonSessionResponse, SecError> {
+        (**self).abandon(req).await
     }
 
     async fn get_operation(&self, request_id: &RequestId) -> Result<OperationView, SecError> {

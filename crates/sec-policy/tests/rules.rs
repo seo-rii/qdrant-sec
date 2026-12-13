@@ -14,7 +14,7 @@ use sec_policy::{
 };
 use sec_protocol::head::{RootEntry, SignedStateHead};
 use sec_protocol::ids::{ExportId, IncarnationId, SessionId};
-use sec_protocol::manifest::AuthorityRef;
+use sec_protocol::manifest::{AuthorityRef, SecurityManifest};
 use sec_protocol::profile::{Distance, Operation, PayloadProtection, Permission, Profile};
 use sec_protocol::wire::{
     CollectionStatus, CreateCollectionRequest, ExportManifest, GetRecordsRequest, IndexedBucket,
@@ -578,26 +578,67 @@ fn ckks_context_mismatches() {
     let err = validate(&t.principal, t.search_cmd(req), Some(&t.ctx), &cfg).unwrap_err();
     assert_eq!(err.code, ErrorCode::ContextMismatch);
 
-    // Creating a CKKS collection for an unknown context or profile name.
-    for profile in [Profile::TrustedCkks, Profile::ClientCkksStorage] {
-        let mut m = manifest_for(profile, NEW_COLLECTION);
-        m.ckks.as_mut().unwrap().context_digest = d(0x45);
-        m.context_digest = Some(d(0x45));
-        let cmd = Command::CreateCollection(CreateCollectionRequest {
+    // Creating a trusted_ckks collection for an unknown context or profile name.
+    let create = |m: SecurityManifest| {
+        Command::CreateCollection(CreateCollectionRequest {
             request_id: rid("c"),
             owner_signature: owner_signature(&m),
             manifest: m,
-        });
-        assert_eq!(code(t.run(cmd)), ErrorCode::ContextMismatch, "{profile:?}");
-        let mut m = manifest_for(profile, NEW_COLLECTION);
-        m.ckks.as_mut().unwrap().profile_name = "ckks-v2-n16384-d2-s50".into();
-        let cmd = Command::CreateCollection(CreateCollectionRequest {
+        })
+    };
+    let mut m = manifest_for(Profile::TrustedCkks, NEW_COLLECTION);
+    m.ckks.as_mut().unwrap().context_digest = d(0x46);
+    m.context_digest = Some(d(0x46));
+    assert_eq!(code(t.run(create(m))), ErrorCode::ContextMismatch);
+    let mut m = manifest_for(Profile::TrustedCkks, NEW_COLLECTION);
+    m.ckks.as_mut().unwrap().profile_name = "ckks-v2-n16384-d2-s50".into();
+    assert_eq!(code(t.run(create(m))), ErrorCode::ContextMismatch);
+}
+
+/// client_ckks_storage uses the owner's own context: the service needs no worker for it and
+/// refuses any context whose secret key it holds (a configured worker context), an unknown
+/// profile and a dimension above the profile's slots.
+#[test]
+fn client_ckks_storage_needs_a_client_owned_context() {
+    let t = fx(Profile::ClientCkksStorage);
+    let create = |m: SecurityManifest| {
+        Command::CreateCollection(CreateCollectionRequest {
             request_id: rid("c"),
             owner_signature: owner_signature(&m),
             manifest: m,
-        });
-        assert_eq!(code(t.run(cmd)), ErrorCode::ContextMismatch, "{profile:?}");
+        })
+    };
+    // Any client-owned context of a known profile: no worker is configured for it.
+    for (name, digest) in [(CKKS_NAME, CLIENT_CTX), ("ckks-v2-n16384-d2-s50", d(0x47))] {
+        let mut m = manifest_for(Profile::ClientCkksStorage, NEW_COLLECTION);
+        m.ckks.as_mut().unwrap().profile_name = name.into();
+        m.ckks.as_mut().unwrap().context_digest = digest;
+        m.context_digest = Some(digest);
+        t.run(create(m)).expect("client-owned context");
     }
+    // The service's own context (it holds the secret key), under any profile name.
+    for name in [CKKS_NAME, "ckks-v2-n16384-d2-s50"] {
+        let mut m = manifest_for(Profile::ClientCkksStorage, NEW_COLLECTION);
+        m.ckks.as_mut().unwrap().profile_name = name.into();
+        m.ckks.as_mut().unwrap().context_digest = CTX;
+        m.context_digest = Some(CTX);
+        let e = t.run(create(m)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ContextMismatch);
+        assert!(e.message.contains("client-owned"), "{}", e.message);
+    }
+    let mut m = manifest_for(Profile::ClientCkksStorage, NEW_COLLECTION);
+    m.ckks.as_mut().unwrap().profile_name = "ckks-unknown".into();
+    assert_eq!(code(t.run(create(m))), ErrorCode::ContextMismatch);
+    // Records need an owner record version; trusted records may not carry one.
+    let mut r = record_for(&t.manifest, "r1");
+    r.owner_version = None;
+    let r = sign_rec(&t.manifest, r);
+    assert_eq!(code(t.run(t.write(vec![r]))), ErrorCode::InvalidArgument);
+    let tr = fx(Profile::TrustedCkks);
+    let mut r = trusted_cipher_record(&tr.manifest, "r1");
+    r.owner_version = Some(7);
+    let r = sign_rec(&tr.manifest, r);
+    assert_eq!(code(tr.run(tr.write(vec![r]))), ErrorCode::InvalidArgument);
 }
 
 /// A CKKS context dedicated to other tenants is unusable for every CKKS operation of this

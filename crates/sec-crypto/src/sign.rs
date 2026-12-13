@@ -18,10 +18,10 @@ use sec_protocol::manifest::{
 use sec_protocol::profile::SignatureAlgorithm;
 use sec_protocol::request::{Receipt, SignedReceipt};
 use sec_protocol::wire::{
-    AbandonSessionRequest, ExportManifest, OpenSessionRequest, PrivateCommitBinding, RecordWrite,
-    SessionGrant, SessionKind, SignedExportManifest, SignedSessionGrant,
+    AbandonSessionRequest, ExportManifest, OpenSessionRequest, PrivateCommitBinding, RecordView,
+    RecordWrite, SessionGrant, SessionKind, SignedExportManifest, SignedSessionGrant,
     ckks_query_signing_message, private_abandon_signing_message, private_commit_signing_message,
-    private_open_signing_message, record_signing_message,
+    private_open_signing_message, record_signing_message, record_signing_message_parts,
 };
 use sec_protocol::{Digest32, domains};
 use zeroize::Zeroizing;
@@ -302,6 +302,26 @@ pub fn verify_record(
         .as_ref()
         .ok_or(CryptoError::SignatureInvalid)?;
     let msg = record_signing_message(scope.tenant, scope.collection, scope.incarnation, record);
+    verify_with_any(owner_keys, &msg, sig)
+}
+
+/// Verify the owner signature of a stored record as returned by `records:get` or an export:
+/// the same message as [`verify_record`], rebuilt from the view (required `signature`).
+pub fn verify_record_view(
+    owner_keys: &[SigningKeyRef],
+    scope: RecordScope<'_>,
+    record: &RecordView,
+) -> Result<()> {
+    let sig = record
+        .signature
+        .as_ref()
+        .ok_or(CryptoError::SignatureInvalid)?;
+    let msg = record_signing_message_parts(
+        scope.tenant,
+        scope.collection,
+        scope.incarnation,
+        &record.signed_parts(),
+    );
     verify_with_any(owner_keys, &msg, sig)
 }
 

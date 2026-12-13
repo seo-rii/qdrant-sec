@@ -29,6 +29,7 @@ pub mod budget;
 pub mod ckks;
 pub mod client;
 pub mod error;
+pub mod freshness;
 pub mod keys;
 pub mod manifest;
 pub mod meta;
@@ -40,9 +41,10 @@ pub mod verify;
 pub mod views;
 
 pub use budget::NonceBudgetStore;
-pub use ckks::LocalCkksEncryptor;
+pub use ckks::{ClientCkksContext, ContextOrigin, LocalCkksEncryptor};
 pub use client::{PreparedRequest, RetryPolicy, SecClient, SecClientBuilder};
 pub use error::{Result, outcome_unknown};
+pub use freshness::{RecordFreshness, owner_version_now};
 pub use keys::{CkksSearch, OwnerKeys};
 pub use manifest::{
     ManifestBuilder, PrivateParamsBuilder, fit_private_limits, private_index_advice,
@@ -52,6 +54,7 @@ pub use meta::{RequestMetaBuilder, new_request_id};
 pub use payload::PayloadSealer;
 pub use private::{
     HttpPrivateTransport, PrivateCollection, PrivateCollectionConfig, PrivateHit, PrivateRecord,
+    PrivateRecovery,
 };
 pub use verify::{AuthorityTrust, Verifier};
 

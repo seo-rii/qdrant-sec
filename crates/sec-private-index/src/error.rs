@@ -22,7 +22,42 @@ pub(crate) fn code(code: ErrorCode, message: &'static str) -> SecError {
     SecError::new(code, message)
 }
 
-/// Local file I/O failure. The OS error text (which may contain paths) is dropped.
-pub(crate) fn io(_e: std::io::Error) -> SecError {
-    SecError::new(ErrorCode::Internal, "local state storage failed")
+/// Local file I/O failure of the state directory (`role`: which file and step). The OS
+/// error text (which may contain paths) is dropped; its kind is kept as a fixed label so a full
+/// disk, a permission problem and a missing file can be told apart (and so can a retry from a
+/// recovery). The code stays `INTERNAL`.
+pub(crate) fn io_at(role: &'static str) -> impl Fn(std::io::Error) -> SecError {
+    move |e| {
+        SecError::new(
+            ErrorCode::Internal,
+            format!(
+                "local state storage failed ({role}: {})",
+                io_kind_label(e.kind())
+            ),
+        )
+    }
+}
+
+/// Fixed label of an I/O error kind (never the OS text).
+pub fn io_kind_label(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind as K;
+    match kind {
+        K::NotFound => "not found",
+        K::PermissionDenied => "permission denied",
+        K::AlreadyExists => "already exists",
+        K::StorageFull => "storage full",
+        K::ReadOnlyFilesystem => "read-only file system",
+        K::QuotaExceeded => "quota exceeded",
+        K::WouldBlock => "would block",
+        K::Interrupted => "interrupted",
+        K::UnexpectedEof => "unexpected end of file",
+        K::InvalidInput | K::InvalidData => "invalid data",
+        K::IsADirectory => "is a directory",
+        K::NotADirectory => "not a directory",
+        K::DirectoryNotEmpty => "directory not empty",
+        K::Unsupported => "unsupported",
+        K::OutOfMemory => "out of memory",
+        K::TimedOut => "timed out",
+        _ => "other I/O error",
+    }
 }

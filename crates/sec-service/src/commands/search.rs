@@ -71,12 +71,12 @@ pub(super) async fn managed(
             Err(e) if e.code == ErrorCode::Unavailable => continue,
             Err(e) => return Err(e),
         };
-        let gens = x
+        let g = x
             .state
             .store
-            .list_projection_generations(tenant, &coll)
+            .get_projection_generation(tenant, &coll, active)
             .await?;
-        match gens.into_iter().find(|g| g.generation == active) {
+        match g {
             Some(g) if g.status != ProjectionStatus::Dropped => {
                 pinned = Some((q, lease, g));
                 break;

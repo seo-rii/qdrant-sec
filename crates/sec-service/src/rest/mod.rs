@@ -1,9 +1,12 @@
 //! REST transport (axum) under `/sec/v1`, plus `/healthz` and `/readyz`.
 //!
-//! Per request: concurrency permit (immediate `UNAVAILABLE` when the service is saturated),
-//! bearer authentication, `Content-Length` and streamed body limits (before any decoding),
-//! [`crate::api::decode`], [`crate::commands::execute`]. Errors are
-//! `{"error":{"code","message"}}` with the status of `ErrorCode::http_status`.
+//! Per request: global concurrency permit (immediate `UNAVAILABLE` when the service is
+//! saturated), bearer authentication, tenant concurrency permit (`limits.tenant_concurrency`),
+//! `Content-Length` and streamed body limits plus `limits.body_read_timeout_ms` (before any
+//! decoding), [`crate::api::decode`], [`crate::commands::execute`]. The whole admitted request
+//! runs under `limits.request_timeout_ms` (`OUTCOME_PENDING` when cut off). `/healthz` and
+//! `/readyz` (cached, see [`AppState::readiness_cached`]) are outside the API limits. Errors
+//! are `{"error":{"code","message"}}` with the status of `ErrorCode::http_status`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,75 +26,34 @@ use tokio::task::JoinHandle;
 use crate::api::{self, Route};
 use crate::app::AppState;
 use crate::error::ApiError;
+use sec_protocol::routes;
 
 type S = Arc<AppState>;
 
 pub fn router(state: S) -> Router {
     let api = Router::new()
-        .route("/sec/v1/capabilities", get(h_capabilities))
-        .route("/sec/v1/ckks/{context_digest}/public", get(h_ckkspublic))
-        .route("/sec/v1/collections", post(h_createcollection))
-        .route(
-            "/sec/v1/collections/{collection_id}/manifest",
-            get(h_getmanifest),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}",
-            delete(h_deletecollection),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/records:write",
-            post(h_writerecords),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/records:delete",
-            post(h_deleterecords),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/records:get",
-            post(h_getrecords),
-        )
-        .route("/sec/v1/collections/{collection_id}/search", post(h_search))
-        .route(
-            "/sec/v1/collections/{collection_id}/exports",
-            post(h_createexport),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/keys:rotate",
-            post(h_rotatekey),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/sessions",
-            post(h_privateopensession),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/sessions/{session_id}/read",
-            post(h_privateread),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/sessions/{session_id}/stage",
-            post(h_privatestage),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/sessions/{session_id}/commit",
-            post(h_privatecommit),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/sessions/{session_id}/abort",
-            post(h_privateabort),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/private/abandon",
-            post(h_privateabandon),
-        )
-        .route(
-            "/sec/v1/collections/{collection_id}/query/{operation}",
-            post(h_advanced),
-        )
-        .route("/sec/v1/operations/{request_id}", get(h_getoperation))
-        .route("/sec/v1/operations/{request_id}/ack", post(h_ackoperation))
-        .route("/sec/v1/exports/{export_id}", get(h_getexport))
-        .route("/sec/v1/imports", post(h_import));
+        .route(routes::CAPABILITIES, get(h_capabilities))
+        .route(routes::CKKS_PUBLIC, get(h_ckkspublic))
+        .route(routes::COLLECTIONS, post(h_createcollection))
+        .route(routes::MANIFEST, get(h_getmanifest))
+        .route(routes::COLLECTION, delete(h_deletecollection))
+        .route(routes::RECORDS_WRITE, post(h_writerecords))
+        .route(routes::RECORDS_DELETE, post(h_deleterecords))
+        .route(routes::RECORDS_GET, post(h_getrecords))
+        .route(routes::SEARCH, post(h_search))
+        .route(routes::EXPORTS, post(h_createexport))
+        .route(routes::KEYS_ROTATE, post(h_rotatekey))
+        .route(routes::PRIVATE_SESSIONS, post(h_privateopensession))
+        .route(routes::PRIVATE_READ, post(h_privateread))
+        .route(routes::PRIVATE_STAGE, post(h_privatestage))
+        .route(routes::PRIVATE_COMMIT, post(h_privatecommit))
+        .route(routes::PRIVATE_ABORT, post(h_privateabort))
+        .route(routes::PRIVATE_ABANDON, post(h_privateabandon))
+        .route(routes::ADVANCED_QUERY, post(h_advanced))
+        .route(routes::OPERATION, get(h_getoperation))
+        .route(routes::OPERATION_ACK, post(h_ackoperation))
+        .route(routes::EXPORT, get(h_getexport))
+        .route(routes::IMPORTS, post(h_import));
     let api = if state.config.compat.enabled {
         api.route(crate::compat::PREFIX, any(crate::compat::handle))
             .route(
@@ -162,16 +124,36 @@ async fn not_found() -> Response {
     ApiError(SecError::new(ErrorCode::NotFound, "no such route")).into_response()
 }
 
-/// Global concurrency bound: a request that finds no free permit is refused at once.
+/// Global concurrency bound: a request that finds no free permit is refused at once. The
+/// admitted request runs under `limits.request_timeout_ms`.
 async fn concurrency_limit(State(s): State<S>, req: Request, next: Next) -> Response {
-    let Ok(_permit) = s.concurrency.clone().try_acquire_owned() else {
-        return ApiError(SecError::new(
-            ErrorCode::Unavailable,
-            "service is at its concurrency limit",
-        ))
-        .into_response();
+    let _permit = match s.admit_global() {
+        Ok(p) => p,
+        Err(e) => return ApiError(e).into_response(),
     };
-    next.run(req).await
+    let deadline = std::time::Duration::from_millis(s.config.limits.request_timeout_ms);
+    match tokio::time::timeout(deadline, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => ApiError(crate::grpc::deadline_error()).into_response(),
+    }
+}
+
+/// Read a request body of at most `limit` bytes within `limits.body_read_timeout_ms`.
+/// Over the limit: `LIMIT_EXCEEDED` (the rest is not read). Too slow: `UNAVAILABLE`.
+pub(crate) async fn read_body(
+    s: &AppState,
+    body: Body,
+    limit: usize,
+) -> Result<axum::body::Bytes, SecError> {
+    let deadline = std::time::Duration::from_millis(s.config.limits.body_read_timeout_ms);
+    match tokio::time::timeout(deadline, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(_)) => Err(api::limit_error()),
+        Err(_) => Err(SecError::new(
+            ErrorCode::Unavailable,
+            "request body was not received in time",
+        )),
+    }
 }
 
 async fn healthz() -> Response {
@@ -183,7 +165,7 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(State(s): State<S>) -> Response {
-    let r = s.readiness().await;
+    let r = s.readiness_cached().await;
     let status = if r.ready {
         StatusCode::OK
     } else {
@@ -208,6 +190,10 @@ async fn handle(
         Ok(p) => p,
         Err(e) => return ApiError(e).into_response(),
     };
+    let _tenant_permit = match s.admit_tenant(&principal.tenant_id) {
+        Ok(p) => p,
+        Err(e) => return ApiError(e).into_response(),
+    };
     let limit = route.body_limit(&s.config.limits);
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -216,9 +202,9 @@ async fn handle(
     if declared.is_some_and(|n| n > limit as u64) {
         return ApiError(api::limit_error()).into_response();
     }
-    let bytes = match axum::body::to_bytes(body, limit).await {
+    let bytes = match read_body(&s, body, limit).await {
         Ok(b) => b,
-        Err(_) => return ApiError(api::limit_error()).into_response(),
+        Err(e) => return ApiError(e).into_response(),
     };
     let mut params: api::Params = query;
     for (k, v) in path.iter() {

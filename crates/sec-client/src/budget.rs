@@ -16,7 +16,7 @@ use sec_protocol::ids::{CollectionId, IncarnationId, KeyEpoch, KeyId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, err, internal, io};
-use crate::keys::{check_private_file, read_bounded, write_private_file};
+use crate::keys::{read_private_file, write_private_file};
 
 const FORMAT: &str = "qdrant-sec-client-nonce-budget/v1";
 const MAX_FILE: u64 = 16 << 20;
@@ -44,6 +44,13 @@ impl BudgetScope {
 struct BudgetFile {
     format: String,
     budgets: BTreeMap<String, ClientNonceBudget>,
+}
+
+fn empty() -> BudgetFile {
+    BudgetFile {
+        format: FORMAT.to_owned(),
+        budgets: BTreeMap::new(),
+    }
 }
 
 /// Persistent store of client AEAD budgets.
@@ -93,13 +100,19 @@ impl NonceBudgetStore {
 
     fn load(&self) -> Result<BudgetFile> {
         if fs_err::symlink_metadata(&self.path).is_err() {
-            return Ok(BudgetFile {
-                format: FORMAT.to_owned(),
-                budgets: BTreeMap::new(),
-            });
+            // Every reservation creates the lock file before the budget file, so a lock file
+            // without a budget file means the recorded usage was lost: starting again from
+            // zero would silently reset the durable bound. Fail closed until the owner
+            // decides (`acknowledge_lost_budget`).
+            if fs_err::symlink_metadata(&self.lock_path).is_ok() {
+                return Err(err(
+                    ErrorCode::IntegrityViolation,
+                    "the nonce budget file is missing although reservations were made; restore it from backup or acknowledge the loss",
+                ));
+            }
+            return Ok(empty());
         }
-        check_private_file(&self.path)?;
-        let bytes = read_bounded(&self.path, MAX_FILE)?;
+        let bytes = read_private_file(&self.path, MAX_FILE)?;
         let f: BudgetFile = serde_json::from_slice(&bytes)
             .map_err(|_| err(ErrorCode::IntegrityViolation, "malformed nonce budget file"))?;
         if f.format != FORMAT {
@@ -111,6 +124,24 @@ impl NonceBudgetStore {
         Ok(f)
     }
 
+    /// After the budget file was lost (and cannot be restored from backup): start a new,
+    /// empty budget file. The usage recorded in the lost file is forgotten, so the owner should
+    /// prefer rotating to a new key epoch; this only lifts the `INTEGRITY_VIOLATION` refusal.
+    pub fn acknowledge_lost_budget(&self) -> Result<()> {
+        let _g = self
+            .guard
+            .lock()
+            .map_err(|_| internal("budget lock poisoned"))?;
+        if fs_err::symlink_metadata(&self.path).is_ok() {
+            return Err(err(
+                ErrorCode::AlreadyExists,
+                "the nonce budget file exists",
+            ));
+        }
+        let text = serde_json::to_vec(&empty()).map_err(|_| internal("cannot encode budget"))?;
+        write_private_file(&self.path, &text, false)
+    }
+
     /// Reserve `n` AEAD invocations for `scope` and make the reservation durable before
     /// returning. All-or-nothing; `BUDGET_EXCEEDED` when not enough remain.
     pub fn reserve(&self, scope: &BudgetScope, n: u64) -> Result<()> {
@@ -118,6 +149,19 @@ impl NonceBudgetStore {
             .guard
             .lock()
             .map_err(|_| internal("budget lock poisoned"))?;
+        // First use: the (empty) budget file exists before the lock file, so a lock file
+        // without a budget file always means a lost budget file (see `load`).
+        if fs_err::symlink_metadata(&self.lock_path).is_err()
+            && fs_err::symlink_metadata(&self.path).is_err()
+        {
+            let text =
+                serde_json::to_vec(&empty()).map_err(|_| internal("cannot encode budget"))?;
+            if let Err(e) = write_private_file(&self.path, &text, false)
+                && e.code != ErrorCode::AlreadyExists
+            {
+                return Err(e);
+            }
+        }
         let mut opts = fs_err::OpenOptions::new();
         opts.create(true).truncate(false).write(true);
         #[cfg(unix)]
@@ -201,6 +245,22 @@ mod tests {
         assert_eq!(again.used(&s).unwrap(), 5);
         // Other scopes are independent.
         assert_eq!(again.used(&scope()).unwrap(), 0);
+        // A lost budget file fails closed instead of restarting from zero.
+        std::fs::remove_file(store.path()).unwrap();
+        assert_eq!(
+            again.reserve(&s, 1).unwrap_err().code,
+            ErrorCode::IntegrityViolation
+        );
+        assert_eq!(
+            again.used(&s).unwrap_err().code,
+            ErrorCode::IntegrityViolation
+        );
+        again.acknowledge_lost_budget().unwrap();
+        assert_eq!(
+            again.acknowledge_lost_budget().unwrap_err().code,
+            ErrorCode::AlreadyExists
+        );
+        again.reserve(&s, 1).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

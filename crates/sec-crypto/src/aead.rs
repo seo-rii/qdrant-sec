@@ -21,9 +21,17 @@ pub const TAG_LEN: usize = 16;
 /// tighter manifest limits on top.
 pub const MAX_PLAINTEXT_LEN: usize = 64 << 20;
 
-/// AES-256-GCM key. Zeroized on drop, redacted in `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+/// AES-256-GCM key. Zeroized on drop, redacted in `Debug`, constant-time equality.
+#[derive(Clone)]
 pub struct AeadKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl PartialEq for AeadKey {
+    fn eq(&self, other: &Self) -> bool {
+        crate::secret::ct_eq(&self.0[..], &other.0[..])
+    }
+}
+
+impl Eq for AeadKey {}
 
 impl AeadKey {
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {

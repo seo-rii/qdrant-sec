@@ -173,12 +173,20 @@ impl ManifestBuilder {
         Ok(m)
     }
 
-    /// `client_ckks_storage`: owner-signed opaque CKKS records with client payload AEAD.
+    /// `client_ckks_storage`: owner-signed opaque CKKS records with client payload AEAD, under
+    /// the owner's **own** CKKS context `ckks` (see [`crate::ckks::ClientCkksContext`]; the
+    /// service refuses a context it serves itself).
     pub fn client_ckks_storage(
         self,
         owner: &OwnerKeys,
-        ckks: &CkksProfileInfo,
+        ckks: &crate::ckks::ClientCkksContext,
     ) -> Result<SignedManifest> {
+        if self.dimension > ckks.max_dimension() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "dimension exceeds the CKKS profile's slots",
+            ));
+        }
         let mut m = self.base(
             Profile::ClientCkksStorage,
             owner.data_key_id().clone(),
@@ -187,8 +195,14 @@ impl ManifestBuilder {
             vec![owner.signing_key_ref()],
         );
         m.payload_protection = PayloadProtection::ClientAead;
-        m.context_digest = Some(ckks.context_digest);
-        m.ckks = Some(ckks_ref(ckks, false, true));
+        m.context_digest = Some(ckks.context_digest());
+        m.ckks = Some(CkksProfileRef {
+            profile_name: ckks.profile_name().to_owned(),
+            context_digest: ckks.context_digest(),
+            packing: CkksPacking::OneVectorPerCiphertext,
+            result_mask: true,
+            trusted_plaintext_ingest: false,
+        });
         owner.sign_manifest(m)
     }
 

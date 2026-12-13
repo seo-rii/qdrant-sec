@@ -15,13 +15,19 @@ use common::*;
 use sec_ckks::fake::FakeBackend;
 use sec_client::records::managed_record;
 use sec_client::records::write_request;
-use sec_client::{NonceBudgetStore, OwnerKeys, PayloadSealer, SecClient, new_request_id};
-use sec_migrate::certificate::{MigrationCertificate, verify_certificate};
+use sec_client::{
+    ClientCkksContext, NonceBudgetStore, OwnerKeys, PayloadSealer, SecClient, new_request_id,
+};
+use sec_migrate::certificate::{
+    MigrationCertificate, sign_certificate, verify_certificate, verify_certificate_plaintext,
+};
 use sec_migrate::descriptor::LegacyCollectionDescriptor;
 use sec_migrate::extract::ExtractInputs;
-use sec_migrate::owner::{CkksEncrypt, LegacyCheckpointRef, PlaintextRecord, PlaintextSource};
+use sec_migrate::owner::{
+    CkksEncrypt, LegacyCheckpointRef, PlaintextRecord, PlaintextSource, TrustBasis,
+};
 use sec_migrate::plan::DestinationPlan;
-use sec_migrate::run::{MigrationOutcome, MigrationRequest, migrate};
+use sec_migrate::run::{MigrationOutcome, MigrationRequest, SourceRecheck, migrate};
 use sec_migrate::scroll::{FileScrollSource, LegacySnapshot, read_snapshot};
 use sec_migrate::validate::SearchCheck;
 use sec_protocol::ErrorCode;
@@ -84,6 +90,7 @@ async fn run_migration(
     legacy: ExtractInputs<'_>,
     owner: Arc<OwnerKeys>,
     enc: Option<&dyn CkksEncrypt>,
+    cc: Option<&ClientCkksContext>,
 ) -> sec_protocol::SecError {
     migrate(MigrationRequest {
         snapshot: snap,
@@ -93,6 +100,8 @@ async fn run_migration(
         client,
         owner,
         ckks_encryptor: enc,
+        client_ckks_context: cc,
+        source_recheck: None,
         now_unix_ms: 1_800_000_000_000,
     })
     .await
@@ -179,6 +188,50 @@ async fn check_certificate(
     }
 }
 
+/// A source re-read that returns a fixed digest.
+struct FixedRecheck(sec_protocol::Digest32);
+
+#[async_trait::async_trait]
+impl SourceRecheck for FixedRecheck {
+    async fn source_digest(&self) -> Result<sec_protocol::Digest32, sec_protocol::SecError> {
+        Ok(self.0)
+    }
+}
+
+/// An owner-attested certificate names the plaintext export's digest, never claims a legacy
+/// decryption, and a certificate whose basis contradicts its digest is refused even when
+/// signed.
+fn check_owner_attested(out: &MigrationOutcome, owner: &OwnerKeys, src: &PlaintextSource) {
+    let cert = &out.certificate;
+    let s = &cert.body.source;
+    assert_eq!(s.trust_basis, TrustBasis::OwnerAttestedPlaintext);
+    assert_eq!(s.plaintext_digest, Some(src.digest()));
+    verify_certificate_plaintext(cert, src).expect("plaintext matches");
+    let mut other = src.records.clone();
+    other.pop();
+    let other = PlaintextSource::new(
+        src.crypto_collection_id.clone(),
+        src.checkpoint.clone(),
+        other,
+    )
+    .expect("source");
+    assert_eq!(
+        verify_certificate_plaintext(cert, &other)
+            .expect_err("other export")
+            .code,
+        ErrorCode::IntegrityViolation
+    );
+    let mut body = cert.body.clone();
+    body.source.trust_basis = TrustBasis::LegacyDecryption;
+    let forged = sign_certificate(owner, body).expect("sign");
+    assert_eq!(
+        verify_certificate(&forged, &owner.signing_key_ref(), None, None)
+            .expect_err("inconsistent basis")
+            .code,
+        ErrorCode::IntegrityViolation
+    );
+}
+
 async fn delete(client: &SecClient, out: &MigrationOutcome) {
     let cid = out.imported.manifest.manifest.collection_id;
     client
@@ -232,7 +285,17 @@ async fn managed_payload_migration() {
     // Refusals before anything is created.
     let mut unfrozen = desc.clone();
     unfrozen.source_frozen = false;
-    let e = run_migration(&client, &snap, &unfrozen, &p, legacy, owner.clone(), None).await;
+    let e = run_migration(
+        &client,
+        &snap,
+        &unfrozen,
+        &p,
+        legacy,
+        owner.clone(),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(e.code, ErrorCode::StaleRevision);
     let e = run_migration(
         &client,
@@ -241,6 +304,7 @@ async fn managed_payload_migration() {
         &p,
         ExtractInputs::default(),
         owner.clone(),
+        None,
         None,
     )
     .await;
@@ -254,12 +318,20 @@ async fn managed_payload_migration() {
         client: &client,
         owner: owner.clone(),
         ckks_encryptor: None,
+        client_ckks_context: None,
+        source_recheck: None,
         now_unix_ms: 1_800_000_000_000,
     })
     .await
     .expect("migration");
     let m = &out.imported.manifest.manifest;
     assert_eq!(m.profile, Profile::ManagedPayload);
+    // Decrypted by the trusted migration worker: no owner attestation.
+    assert_eq!(
+        out.certificate.body.source.trust_basis,
+        TrustBasis::LegacyDecryption
+    );
+    assert_eq!(out.certificate.body.source.plaintext_digest, None);
     assert_eq!(out.validation.destination_records, N as u64);
     assert_eq!(out.validation.key_bindings_checked, N as u64);
     assert!(out.validation.payloads_compared > 0);
@@ -338,14 +410,8 @@ async fn client_ckks_rebind_migration() {
     let fake = Arc::new(FakeBackend::new(64));
     let h = Harness::start(Some(fake.clone()), None).await;
     let client = h.client();
-    let caps = client.capabilities().await.expect("caps");
-    let profile = caps
-        .ckks_profiles
-        .iter()
-        .find(|p| p.context_digest == fake.info().context_digest)
-        .expect("fake profile")
-        .profile_name
-        .clone();
+    // The owner's own context (the service has no worker or secret key for it).
+    let cc = fake_client_context(b"owner");
     let signer = client_signer();
     let points: Vec<Value> = (0..N)
         .map(|i| {
@@ -353,7 +419,13 @@ async fn client_ckks_rebind_migration() {
             json!({
                 "id": i + 1,
                 "payload": {
-                    "secret": client_payload_marker(COLL, &id, "secret", &signer),
+                    "secret": client_payload_marker_for(
+                        COLL,
+                        &id,
+                        "secret",
+                        &signer,
+                        format!("client secret {id}").len(),
+                    ),
                     "lang": "en",
                     "$qdrant_sec_vectors": {"embedding": client_ckks_marker(COLL, &id, "embedding", DIM as u64, &signer)}
                 }
@@ -373,11 +445,12 @@ async fn client_ckks_rebind_migration() {
         plaintext: Some(&src),
         ..ExtractInputs::default()
     };
-    let p = plan(json!({"ckks_profile": profile}));
-    let enc = FakeEncryptor(fake.clone());
+    let p = plan(json!({"ckks_profile": cc.profile_name()}));
+    let enc = FakeEncryptor(fake.clone(), cc.context_digest());
 
     // An encryptor for another context (wrong context): refused, destination deleted.
-    let wrong = FakeEncryptor(Arc::new(FakeBackend::with_seed(64, b"other")));
+    let other = Arc::new(FakeBackend::with_seed(64, b"other"));
+    let wrong = FakeEncryptor(other.clone(), other.info().context_digest);
     let e = run_migration(
         &client,
         &snap,
@@ -386,10 +459,67 @@ async fn client_ckks_rebind_migration() {
         legacy,
         owner.clone(),
         Some(&wrong),
+        Some(&cc),
     )
     .await;
     assert_eq!(e.code, ErrorCode::ContextMismatch, "{}", e.message);
     assert!(e.message.contains("was deleted"), "{}", e.message);
+    // Without the owner's own context nothing is created.
+    let e = run_migration(
+        &client,
+        &snap,
+        &desc,
+        &p,
+        legacy,
+        owner.clone(),
+        Some(&enc),
+        None,
+    )
+    .await;
+    assert_eq!(e.code, ErrorCode::PermissionDenied, "{}", e.message);
+    // An attested payload whose length differs from the verified legacy ciphertext is
+    // refused before anything is created.
+    let mut bad_records = src.records.clone();
+    bad_records[0]
+        .payload
+        .insert("secret".into(), "client secret 1, edited".into());
+    let bad = PlaintextSource::new(COLL, None, bad_records).expect("source");
+    let e = run_migration(
+        &client,
+        &snap,
+        &desc,
+        &p,
+        ExtractInputs {
+            client_payload_opener: Some(&bad),
+            ckks_decryptor: Some(&bad),
+            plaintext: Some(&bad),
+            ..legacy
+        },
+        owner.clone(),
+        Some(&enc),
+        Some(&cc),
+    )
+    .await;
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{}", e.message);
+    // A source that changed during the migration: no certificate, destination deleted.
+    let changed = FixedRecheck(sec_protocol::Digest32([1; 32]));
+    let e = migrate(MigrationRequest {
+        snapshot: &snap,
+        descriptor: &desc,
+        plan: &p,
+        legacy,
+        client: &client,
+        owner: owner.clone(),
+        ckks_encryptor: Some(&enc),
+        client_ckks_context: Some(&cc),
+        source_recheck: Some(&changed),
+        now_unix_ms: 1_800_000_000_000,
+    })
+    .await
+    .expect_err("source changed");
+    assert_eq!(e.code, ErrorCode::StaleRevision, "{}", e.message);
+    assert!(e.message.contains("was deleted"), "{}", e.message);
+    let unchanged = FixedRecheck(snap.source_digest());
 
     let out = migrate(MigrationRequest {
         snapshot: &snap,
@@ -399,12 +529,17 @@ async fn client_ckks_rebind_migration() {
         client: &client,
         owner: owner.clone(),
         ckks_encryptor: Some(&enc),
+        client_ckks_context: Some(&cc),
+        source_recheck: Some(&unchanged),
         now_unix_ms: 1_800_000_000_000,
     })
     .await
     .expect("migration");
     let m = &out.imported.manifest.manifest;
     assert_eq!(m.profile, Profile::ClientCkksStorage);
+    assert_eq!(m.context_digest, Some(cc.context_digest()));
+    assert!(out.certificate.body.source.source_rechecked);
+    check_owner_attested(&out, &owner, &src);
     assert_eq!(out.verification.client_payload_verified, N as u64);
     assert_eq!(out.verification.client_ckks_verified, N as u64);
     assert_eq!(out.validation.payloads_compared, N as u64);
@@ -479,16 +614,20 @@ async fn trusted_ckks_plaintext_ingest_migration() {
             trust: Some(&t),
             worker: Some(&worker),
             ckks_decryptor: Some(&src),
+            plaintext: Some(&src),
             ..ExtractInputs::default()
         },
         client: &client,
         owner: owner.clone(),
         ckks_encryptor: None,
+        client_ckks_context: None,
+        source_recheck: None,
         now_unix_ms: 1_800_000_000_000,
     })
     .await
     .expect("migration");
     assert_eq!(out.imported.manifest.manifest.profile, Profile::TrustedCkks);
+    check_owner_attested(&out, &owner, &src);
     assert_eq!(out.verification.trusted_ckks_opened, N as u64);
     match &out.validation.search {
         SearchCheck::Ran {
@@ -536,6 +675,27 @@ async fn private_ann_rebuild_migration() {
         plaintext: Some(&src),
         ..ExtractInputs::default()
     };
+    // A failure after the destination was created (here: the state directory cannot be
+    // created because its parent is a file) deletes the destination.
+    let blocker = state_root.path().join("not-a-directory");
+    std::fs::write(&blocker, b"x").expect("blocker");
+    let p_bad = plan(json!({
+        "public_fields": [],
+        "private": {"state_dir": blocker.join("state"), "capacity": 64, "budget": [2, 16, 4], "fixed_result_k": 5},
+        "validation": {"sample": 4, "top_k": 3, "min_recall": 0.6}
+    }));
+    let e = run_migration(
+        &client,
+        &snap,
+        &desc,
+        &p_bad,
+        legacy,
+        owner.clone(),
+        None,
+        None,
+    )
+    .await;
+    assert!(e.message.contains("was deleted"), "{}", e.message);
     let mut out = migrate(MigrationRequest {
         snapshot: &snap,
         descriptor: &desc,
@@ -544,6 +704,8 @@ async fn private_ann_rebuild_migration() {
         client: &client,
         owner: owner.clone(),
         ckks_encryptor: None,
+        client_ckks_context: None,
+        source_recheck: None,
         now_unix_ms: 1_800_000_000_000,
     })
     .await
@@ -558,10 +720,20 @@ async fn private_ann_rebuild_migration() {
         s => panic!("search check {s:?}"),
     }
     assert!(out.validation.payloads_compared > 0);
+    check_owner_attested(&out, &owner, &src);
+    // The validation searches ran on a separate replica: the production head is still the
+    // bulk build's, and the replica's state directory is gone.
+    assert_eq!(
+        out.certificate.body.destination.access_revision,
+        out.imported.receipts[0].receipt.access_revision
+    );
+    let mut replica_dir = state_dir.as_os_str().to_owned();
+    replica_dir.push(".validation-replica");
+    assert!(!std::path::Path::new(&replica_dir).exists());
     check_certificate(&client, &out, &owner, &snap, &desc).await;
 
     // A rebuild never reuses state: the state directory now exists and is refused.
-    let e = run_migration(&client, &snap, &desc, &p, legacy, owner.clone(), None).await;
+    let e = run_migration(&client, &snap, &desc, &p, legacy, owner.clone(), None, None).await;
     assert_eq!(e.code, ErrorCode::AlreadyExists, "{}", e.message);
 
     // Any later private access advances the head: the certificate's checkpoint is stale.

@@ -150,7 +150,9 @@ pub enum CollectionStatus {
 
 /// One record write. Which fields are allowed depends on the profile (enforced by
 /// `sec-policy`); unknown combinations are rejected, never ignored.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `Debug` redacts the plaintext of protected fields (only their paths are shown), so a
+/// `?request` in a log line cannot leak them (spec §17).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordWrite {
     pub logical_id: LogicalId,
@@ -173,37 +175,108 @@ pub struct RecordWrite {
     /// Owner signature over [`record_signing_message`]; required for client-keyed writes.
     #[serde(default)]
     pub signature: Option<Signature>,
+    /// Owner record version, chosen by the owner and bound by the signature
+    /// ([`domains::RECORD_SIGNATURE_V2`]). Required by client_ckks_storage: the service only
+    /// accepts a version above the stored one, and readers compare it with their own
+    /// high-water mark (rollback / replay of an older signed version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_version: Option<u64>,
 }
 
 /// Canonical message an owner signs for a client-produced record (CKKS ciphertext and/or
 /// client payload envelope).
+///
+/// ```text
+/// v1 (owner_version = None):
+///   canonical(RECORD_SIGNATURE; str tenant, uuid collection, uuid incarnation, str logical_id,
+///             option<(digest context, digest SHA256(ct))> ckks, option<envelope*> payload,
+///             list<(str path, public value)> public)
+/// v2 (owner_version = Some(v)):
+///   canonical(RECORD_SIGNATURE_V2; str tenant, uuid collection, uuid incarnation,
+///             str logical_id, u64 v, ...same as v1...)
+/// envelope* = u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce,
+///             digest SHA256(ciphertext)
+/// ```
 pub fn record_signing_message(
     tenant: &TenantId,
     collection: &CollectionId,
     incarnation: &IncarnationId,
     record: &RecordWrite,
 ) -> Vec<u8> {
-    let mut w = CanonicalWriter::new(domains::RECORD_SIGNATURE);
+    record_signing_message_parts(
+        tenant,
+        collection,
+        incarnation,
+        &RecordSignedParts {
+            logical_id: &record.logical_id,
+            owner_version: record.owner_version,
+            ckks: record.ckks.as_ref(),
+            client_payload: record.client_payload.as_ref(),
+            public: &record.public,
+        },
+    )
+}
+
+/// The parts of a record that its owner signature covers (shared by [`RecordWrite`] and
+/// [`RecordView`], so a reader verifies exactly what the writer signed).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSignedParts<'a> {
+    pub logical_id: &'a LogicalId,
+    pub owner_version: Option<u64>,
+    pub ckks: Option<&'a CkksCiphertextWire>,
+    pub client_payload: Option<&'a SealedEnvelopeWire>,
+    pub public: &'a PublicFields,
+}
+
+impl RecordView {
+    /// What the owner signature of this stored record covers.
+    pub fn signed_parts(&self) -> RecordSignedParts<'_> {
+        RecordSignedParts {
+            logical_id: &self.logical_id,
+            owner_version: self.owner_version,
+            ckks: self.ckks.as_ref(),
+            client_payload: self.client_payload.as_ref(),
+            public: &self.public,
+        }
+    }
+}
+
+/// [`record_signing_message`] over explicit parts.
+pub fn record_signing_message_parts(
+    tenant: &TenantId,
+    collection: &CollectionId,
+    incarnation: &IncarnationId,
+    record: &RecordSignedParts<'_>,
+) -> Vec<u8> {
+    let domain = if record.owner_version.is_some() {
+        domains::RECORD_SIGNATURE_V2
+    } else {
+        domains::RECORD_SIGNATURE
+    };
+    let mut w = CanonicalWriter::new(domain);
     w.str(tenant.as_str())
         .uuid(collection.as_uuid())
         .uuid(incarnation.as_uuid())
-        .str(record.logical_id.as_str())
-        .opt(record.ckks.as_ref(), |w, c| {
-            w.digest(&c.context_digest)
-                .digest(&crate::sha256(&c.ciphertext));
-        })
-        .opt(record.client_payload.as_ref(), |w, e| {
-            w.u32(e.version)
-                .str(e.key_id.as_str())
-                .u64(e.key_epoch.0)
-                .u32(e.writer_epoch)
-                .bytes(&e.nonce)
-                .digest(&crate::sha256(&e.ciphertext));
-        })
-        .list(record.public.iter(), |w, (k, v)| {
-            w.str(k.as_str());
-            encode_public_value(w, v);
-        });
+        .str(record.logical_id.as_str());
+    if let Some(v) = record.owner_version {
+        w.u64(v);
+    }
+    w.opt(record.ckks, |w, c| {
+        w.digest(&c.context_digest)
+            .digest(&crate::sha256(&c.ciphertext));
+    })
+    .opt(record.client_payload, |w, e| {
+        w.u32(e.version)
+            .str(e.key_id.as_str())
+            .u64(e.key_epoch.0)
+            .u32(e.writer_epoch)
+            .bytes(&e.nonce)
+            .digest(&crate::sha256(&e.ciphertext));
+    })
+    .list(record.public.iter(), |w, (k, v)| {
+        w.str(k.as_str());
+        encode_public_value(w, v);
+    });
     w.finish()
 }
 
@@ -232,11 +305,24 @@ pub struct WriteRecordsRequest {
 }
 
 impl WriteRecordsRequest {
+    /// Digest of the records. A batch in which any record carries an owner record version
+    /// uses [`domains::RECORD_WRITE_V2`] and encodes `option<u64> owner_version` after each
+    /// logical id; other batches keep the original layout.
     pub fn body_digest(&self) -> Result<Digest32, crate::ProtocolError> {
-        let mut w = CanonicalWriter::new(domains::RECORD_WRITE);
+        let versioned = self.records.iter().any(|r| r.owner_version.is_some());
+        let mut w = CanonicalWriter::new(if versioned {
+            domains::RECORD_WRITE_V2
+        } else {
+            domains::RECORD_WRITE
+        });
         let mut err = None;
         w.list(self.records.iter(), |w, r| {
             w.str(r.logical_id.as_str());
+            if versioned {
+                w.opt(r.owner_version.as_ref(), |w, v| {
+                    w.u64(*v);
+                });
+            }
             w.opt(r.vector.as_ref(), |w, v| {
                 w.list(v.iter(), |w, x| {
                     if let Err(e) = w.f32(*x) {
@@ -311,7 +397,8 @@ pub struct GetRecordsRequest {
     pub decrypt: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `Debug` redacts decrypted protected fields (only their paths are shown).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordView {
     pub logical_id: LogicalId,
@@ -332,6 +419,57 @@ pub struct RecordView {
     pub client_payload: Option<SealedEnvelopeWire>,
     #[serde(default)]
     pub signature: Option<Signature>,
+    /// Owner record version bound by `signature` (client_ckks_storage; see
+    /// [`RecordWrite::owner_version`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_version: Option<u64>,
+}
+
+/// Paths of protected plaintext fields, for `Debug` (values redacted).
+struct RedactedFields<'a>(&'a Option<BTreeMap<FieldPath, String>>);
+
+impl std::fmt::Debug for RedactedFields<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => f.write_str("None"),
+            Some(m) => f
+                .debug_map()
+                .entries(m.keys().map(|k| (k, "<redacted>")))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RecordWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordWrite")
+            .field("logical_id", &self.logical_id)
+            .field("vector", &self.vector)
+            .field("protected", &RedactedFields(&self.protected))
+            .field("public", &self.public)
+            .field("ckks", &self.ckks)
+            .field("client_payload", &self.client_payload)
+            .field("signature", &self.signature)
+            .field("owner_version", &self.owner_version)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RecordView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordView")
+            .field("logical_id", &self.logical_id)
+            .field("version_revision", &self.version_revision)
+            .field("public", &self.public)
+            .field("vector", &self.vector)
+            .field("sealed", &self.sealed)
+            .field("protected", &RedactedFields(&self.protected))
+            .field("ckks", &self.ckks)
+            .field("client_payload", &self.client_payload)
+            .field("signature", &self.signature)
+            .field("owner_version", &self.owner_version)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -684,6 +822,12 @@ pub struct AbandonSessionResponse {
     /// request).
     pub abandoned: u64,
     pub status: CollectionStatus,
+    /// Every read window the abandoned operations recorded (their sessions and recovery
+    /// sessions, ascending session then seq; empty on an exact retry). The owner re-randomizes
+    /// the positions behind these leaves before its next search (RECOVERY §7.2), so a later
+    /// query never reveals a leaf the abandoned operation already showed.
+    #[serde(default)]
+    pub revealed_windows: Vec<RecordedWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1079,6 +1223,8 @@ pub enum ExportItem {
 /// envelope = u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, bytes ct
 /// bucket = canonical(EXPORT_ITEM; u8 2, str index, u64 bucket_id, u64 write_revision,
 ///            bytes ciphertext)
+/// versioned record (owner_version = Some(v)) = as record, but tag u8 3 and `u64 v` right
+///            after version_revision
 /// ```
 pub fn export_item_digest(item: &ExportItem) -> Digest32 {
     fn env(w: &mut CanonicalWriter, e: &SealedEnvelopeWire) {
@@ -1092,36 +1238,39 @@ pub fn export_item_digest(item: &ExportItem) -> Digest32 {
     let mut w = CanonicalWriter::new(domains::EXPORT_ITEM);
     match item {
         ExportItem::Record(r) => {
-            w.u8(1)
+            w.u8(if r.owner_version.is_some() { 3 } else { 1 })
                 .str(r.logical_id.as_str())
-                .u64(r.version_revision)
-                .list(r.public.iter(), |w, (k, v)| {
-                    w.str(k.as_str());
-                    encode_public_value(w, v);
-                })
-                .opt(r.vector.as_ref(), |w, v| {
-                    w.list(v.iter(), |w, x| {
-                        w.u32(x.to_bits());
-                    });
-                })
-                .opt(r.sealed.as_ref(), |w, m| {
-                    w.list(m.iter(), |w, (k, e)| {
-                        w.str(k.as_str());
-                        env(w, e);
-                    });
-                })
-                .opt(r.protected.as_ref(), |w, m| {
-                    w.list(m.iter(), |w, (k, v)| {
-                        w.str(k.as_str()).str(v);
-                    });
-                })
-                .opt(r.ckks.as_ref(), |w, c| {
-                    w.digest(&c.context_digest).bytes(&c.ciphertext);
-                })
-                .opt(r.client_payload.as_ref(), env)
-                .opt(r.signature.as_ref(), |w, s| {
-                    w.str(s.key_id.as_str()).u8(s.alg.tag()).bytes(&s.bytes);
+                .u64(r.version_revision);
+            if let Some(v) = r.owner_version {
+                w.u64(v);
+            }
+            w.list(r.public.iter(), |w, (k, v)| {
+                w.str(k.as_str());
+                encode_public_value(w, v);
+            })
+            .opt(r.vector.as_ref(), |w, v| {
+                w.list(v.iter(), |w, x| {
+                    w.u32(x.to_bits());
                 });
+            })
+            .opt(r.sealed.as_ref(), |w, m| {
+                w.list(m.iter(), |w, (k, e)| {
+                    w.str(k.as_str());
+                    env(w, e);
+                });
+            })
+            .opt(r.protected.as_ref(), |w, m| {
+                w.list(m.iter(), |w, (k, v)| {
+                    w.str(k.as_str()).str(v);
+                });
+            })
+            .opt(r.ckks.as_ref(), |w, c| {
+                w.digest(&c.context_digest).bytes(&c.ciphertext);
+            })
+            .opt(r.client_payload.as_ref(), env)
+            .opt(r.signature.as_ref(), |w, s| {
+                w.str(s.key_id.as_str()).u8(s.alg.tag()).bytes(&s.bytes);
+            });
         }
         ExportItem::Bucket(b) => {
             w.u8(2)

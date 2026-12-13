@@ -9,7 +9,9 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::encoding::{LegacyWriter, b64_decode_exact, b64_encode};
+#[cfg(feature = "legacy-vectors")]
+use super::encoding::b64_encode;
+use super::encoding::{LegacyWriter, b64_decode_exact};
 use crate::aead::{self, AeadKey, Nonce};
 use crate::{CryptoError, Result, SecretKey32};
 
@@ -53,7 +55,8 @@ pub struct LegacyWrappedKeyBlob {
     pub wrapped_key: String,
 }
 
-/// Wrap a 32-byte resource key.
+/// Wrap a 32-byte resource key (test vectors only: migration never wraps).
+#[cfg(feature = "legacy-vectors")]
 pub fn wrap_resource_key(
     master: &SecretKey32,
     nonce: &Nonce,
@@ -116,6 +119,7 @@ pub fn unwrap_blob(
 
 /// `rewrap_resource_key()`: unwrap under the old master, wrap under the new one. The new AAD
 /// differs only in `wrapped_by` (and the algorithm when the provider changes).
+#[cfg(feature = "legacy-vectors")]
 pub fn rewrap_resource_key(
     old_master: &SecretKey32,
     old_blob: &LegacyWrappedKeyBlob,

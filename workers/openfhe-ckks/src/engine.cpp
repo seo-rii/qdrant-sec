@@ -51,16 +51,59 @@ std::string join(const std::string& dir, const char* name) {
     return dir + "/" + name;
 }
 
-// Reads a whole regular file (no symlinks) of at most `cap` bytes. When `private_file`, the file
-// must not be readable or writable by group/other.
-std::string read_file(const std::string& path, size_t cap, bool private_file) {
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+// Owned by the worker's effective user or by root.
+bool trusted_owner(const struct stat& st) {
+    return st.st_uid == ::geteuid() || st.st_uid == 0;
+}
+
+// The key directory, opened once (no symlink) and checked on the descriptor: a directory owned
+// by the worker's user (or root), not writable by group/other, and not accessible by group/other
+// at all when it holds the secret key. Files are then opened relative to this descriptor, so a
+// rename of a path component cannot redirect them.
+class KeyDir {
+  public:
+    KeyDir(const std::string& path, bool secret) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd_ < 0)
+            throw EngineError("cannot open key directory");
+        struct stat st;
+        if (::fstat(fd_, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            ::close(fd_);
+            throw EngineError("key directory is not a directory");
+        }
+        if (!trusted_owner(st)) {
+            ::close(fd_);
+            throw EngineError("key directory must be owned by the worker user or root");
+        }
+        if ((st.st_mode & (secret ? 077 : 022)) != 0) {
+            ::close(fd_);
+            throw EngineError(secret ? "key directory must not be accessible by group/other (chmod 700)"
+                                     : "key directory must not be writable by group/other");
+        }
+    }
+    ~KeyDir() { ::close(fd_); }
+    KeyDir(const KeyDir&)            = delete;
+    KeyDir& operator=(const KeyDir&) = delete;
+    int fd() const { return fd_; }
+
+  private:
+    int fd_ = -1;
+};
+
+// Reads a whole regular file (no symlinks) of at most `cap` bytes, owned by the worker's user or
+// root. When `private_file`, the file must not be readable or writable by group/other.
+std::string read_file(const KeyDir& dir, const char* name, size_t cap, bool private_file) {
+    int fd = ::openat(dir.fd(), name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         throw EngineError("cannot open key file");
     struct stat st;
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
         throw EngineError("key file is not a regular file");
+    }
+    if (!trusted_owner(st)) {
+        ::close(fd);
+        throw EngineError("key file must be owned by the worker user or root");
     }
     if (private_file && (st.st_mode & 077) != 0) {
         ::close(fd);
@@ -220,9 +263,28 @@ void verify_context(const CryptoContext<DCRTPoly>& cc, const ProfileSpec& profil
 Digest32 Engine::keygen(const ProfileSpec& profile, const std::string& key_dir) {
     if (::mkdir(key_dir.c_str(), 0700) != 0 && errno != EEXIST)
         throw EngineError("cannot create key directory");
-    struct stat st;
-    if (::lstat(key_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
-        throw EngineError("key directory is not a directory");
+    {
+        // An existing directory (e.g. one made with the default umask) must be ours; it is then
+        // tightened to 0700, the mode `load` requires of a directory holding a secret key. A
+        // directory owned by someone else is refused rather than changed.
+        int dfd = ::open(key_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dfd < 0)
+            throw EngineError("cannot open key directory");
+        struct stat st;
+        if (::fstat(dfd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            ::close(dfd);
+            throw EngineError("key directory is not a directory");
+        }
+        if (st.st_uid != ::geteuid()) {
+            ::close(dfd);
+            throw EngineError("key directory must be owned by the worker user");
+        }
+        if ((st.st_mode & 077) != 0 && ::fchmod(dfd, 0700) != 0) {
+            ::close(dfd);
+            throw EngineError("cannot restrict key directory to 0700");
+        }
+        ::close(dfd);
+    }
 
     reset_openfhe_state();
     CCParams<CryptoContextCKKSRNS> params;
@@ -291,13 +353,14 @@ void Engine::load(const std::string& key_dir, bool public_only) {
     masks_.clear();
     public_only_ = public_only;
 
-    std::string profile_name = parse_profile_file(read_file(join(key_dir, kFileProfile), kMaxProfileFile, false));
+    const KeyDir dir(key_dir, !public_only);
+    std::string profile_name = parse_profile_file(read_file(dir, kFileProfile, kMaxProfileFile, false));
     profile_ = find_profile(profile_name);
     if (!profile_)
         throw EngineError("unknown CKKS profile in profile.txt");
 
-    cc_bytes_ = read_file(join(key_dir, kFileContext), kMaxContextFile, false);
-    pk_bytes_ = read_file(join(key_dir, kFilePublic), kMaxPublicFile, false);
+    cc_bytes_ = read_file(dir, kFileContext, kMaxContextFile, false);
+    pk_bytes_ = read_file(dir, kFilePublic, kMaxPublicFile, false);
     try {
         std::istringstream is(cc_bytes_);
         Serial::Deserialize(cc_, is, SerType::BINARY);
@@ -317,7 +380,7 @@ void Engine::load(const std::string& key_dir, bool public_only) {
         throw EngineError("public key does not belong to the crypto context");
 
     if (!public_only) {
-        std::string sk_bytes = read_file(join(key_dir, kFileSecret), kMaxSecretFile, true);
+        std::string sk_bytes = read_file(dir, kFileSecret, kMaxSecretFile, true);
         try {
             std::istringstream is(sk_bytes);
             Serial::Deserialize(sk_, is, SerType::BINARY);
@@ -330,11 +393,11 @@ void Engine::load(const std::string& key_dir, bool public_only) {
         if (!sk_ || sk_->GetCryptoContext() != cc_ || sk_->GetKeyTag() != pk_->GetKeyTag())
             throw EngineError("secret key does not match the public key");
         try {
-            std::string mult = read_file(join(key_dir, kFileEvalMult), kMaxEvalMultFile, true);
+            std::string mult = read_file(dir, kFileEvalMult, kMaxEvalMultFile, true);
             std::istringstream mis(mult);
             if (!CryptoContextImpl<DCRTPoly>::DeserializeEvalMultKey(mis, SerType::BINARY))
                 throw EngineError("cannot deserialize eval mult key");
-            std::string sum = read_file(join(key_dir, kFileEvalSum), kMaxEvalSumFile, true);
+            std::string sum = read_file(dir, kFileEvalSum, kMaxEvalSumFile, true);
             std::istringstream sis(sum);
             if (!CryptoContextImpl<DCRTPoly>::DeserializeEvalSumKey(sis, SerType::BINARY))
                 throw EngineError("cannot deserialize eval sum key");
@@ -441,10 +504,33 @@ Ciphertext<DCRTPoly> Engine::parse_ciphertext(const std::string& bytes) const {
     uint32_t slots = ct->GetSlots();
     if (slots < 2 || slots > info_.slots || (slots & (slots - 1)) != 0)
         throw WorkerError(kErrInvalidCiphertext, "ciphertext slot count out of range");
-    const size_t towers = cc_->GetElementParams()->GetParams().size();
+    // Structural checks of the polynomials themselves (all fields above come from the
+    // serialized object). They reject malformed input before evaluation; they do not make the
+    // decryption oracle safe (SECURITY_MODEL §2.6: chosen ciphertexts can still be scored).
+    const auto& ctx_params = cc_->GetElementParams();
+    const auto& towers     = ctx_params->GetParams();
     for (const auto& e : ct->GetElements()) {
-        if (e.GetRingDimension() != info_.ring_dim || e.GetNumOfElements() != towers)
+        if (e.GetRingDimension() != info_.ring_dim || e.GetNumOfElements() != towers.size())
             throw WorkerError(kErrInvalidCiphertext, "ciphertext shape does not match context");
+        if (e.GetFormat() != Format::EVALUATION || !e.GetParams() ||
+            e.GetParams()->GetCyclotomicOrder() != ctx_params->GetCyclotomicOrder())
+            throw WorkerError(kErrInvalidCiphertext, "ciphertext element parameters do not match context");
+        const auto& polys = e.GetAllElements();
+        for (size_t i = 0; i < polys.size(); i++) {
+            const auto& p = polys[i];
+            const auto& q = towers[i]->GetModulus();
+            if (p.GetFormat() != Format::EVALUATION || !p.GetParams() || p.GetParams()->GetModulus() != q ||
+                p.GetParams()->GetRootOfUnity() != towers[i]->GetRootOfUnity() ||
+                p.GetParams()->GetCyclotomicOrder() != towers[i]->GetCyclotomicOrder())
+                throw WorkerError(kErrInvalidCiphertext, "ciphertext tower parameters do not match context");
+            const auto& v = p.GetValues();
+            if (v.GetLength() != info_.ring_dim || v.GetModulus() != q)
+                throw WorkerError(kErrInvalidCiphertext, "ciphertext tower shape does not match context");
+            for (size_t j = 0; j < v.GetLength(); j++) {
+                if (v[j] >= q)
+                    throw WorkerError(kErrInvalidCiphertext, "ciphertext coefficient is not reduced");
+            }
+        }
     }
     return ct;
 }

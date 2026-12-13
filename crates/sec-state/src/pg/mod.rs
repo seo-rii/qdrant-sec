@@ -9,6 +9,7 @@
 //! never payload encryption.
 
 mod migrate;
+pub mod tls;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -34,7 +35,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, NoTls, Row};
 use uuid::Uuid;
 
-pub use migrate::{MIGRATIONS, migrate};
+pub use migrate::{MIGRATIONS, latest_version, migrate};
 
 use crate::codec;
 use crate::layout::{find_layout, index_layouts};
@@ -82,6 +83,15 @@ fn classify_db_error(code: Option<&SqlState>, constraint: Option<&str>) -> SecEr
             if *c == SqlState::UNIQUE_VIOLATION && constraint.is_some_and(is_race_constraint) =>
         {
             err::unavailable("state store contention")
+        }
+        // lock_timeout, statement_timeout, idle_in_transaction_session_timeout (the service's
+        // session deadlines): the request may be retried.
+        Some(c)
+            if *c == SqlState::LOCK_NOT_AVAILABLE
+                || *c == SqlState::QUERY_CANCELED
+                || *c == SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT =>
+        {
+            err::unavailable("state store timeout")
         }
         _ => SecError::internal(),
     }
@@ -161,6 +171,9 @@ macro_rules! in_tx {
                     Err(e)
                 }
             };
+            // The connection goes back to the pool before any backoff: a retrying request
+            // never pins one while it sleeps.
+            drop(client);
             match res {
                 Ok(v) => break Ok(v),
                 Err(TxErr::Sec(e)) => break Err(e),
@@ -173,6 +186,31 @@ macro_rules! in_tx {
             }
         }
     }};
+}
+
+/// Pool and transport settings of [`PgStore::connect_with_options`].
+#[derive(Debug, Clone)]
+pub struct PgConnectOptions {
+    pub pool_size: usize,
+    /// Longest wait for a free pooled connection.
+    pub wait_timeout: Duration,
+    /// Longest time to establish (or recycle-check) one connection; also the driver's
+    /// connect timeout unless the URL sets one.
+    pub create_timeout: Duration,
+    /// Verifying TLS connector; `None` connects without TLS.
+    pub tls: Option<tls::PgTls>,
+}
+
+impl PgConnectOptions {
+    /// No TLS, 30 s pool wait, 10 s connect.
+    pub fn new(pool_size: usize) -> PgConnectOptions {
+        PgConnectOptions {
+            pool_size,
+            wait_timeout: Duration::from_secs(30),
+            create_timeout: Duration::from_secs(10),
+            tls: None,
+        }
+    }
 }
 
 /// PostgreSQL state store.
@@ -205,21 +243,46 @@ impl PgStore {
         Self::connect_config(pg, cfg, max_size).await
     }
 
-    /// Connect with a parsed driver configuration.
+    /// Connect with a parsed driver configuration (no TLS, default pool timeouts).
     pub async fn connect_config(
         pg: tokio_postgres::Config,
         cfg: StoreConfig,
         max_size: usize,
     ) -> StoreResult<PgStore> {
-        let mgr = Manager::from_config(
-            pg,
-            NoTls,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
+        Self::connect_with_options(pg, cfg, PgConnectOptions::new(max_size)).await
+    }
+
+    /// Connect with a parsed driver configuration, an optional verifying TLS connector and
+    /// bounded pool waits: a checkout that finds no free connection within
+    /// `options.wait_timeout`, or a new connection that is not established within
+    /// `options.create_timeout`, is `UNAVAILABLE` instead of waiting forever.
+    pub async fn connect_with_options(
+        mut pg: tokio_postgres::Config,
+        cfg: StoreConfig,
+        options: PgConnectOptions,
+    ) -> StoreResult<PgStore> {
+        let manager_config = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        if pg.get_connect_timeout().is_none() {
+            pg.connect_timeout(options.create_timeout);
+        }
+        let mgr = match options.tls {
+            Some(tls) => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+                Manager::from_config(pg, tls, manager_config)
+            }
+            None => {
+                pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                Manager::from_config(pg, NoTls, manager_config)
+            }
+        };
         let pool = Pool::builder(mgr)
-            .max_size(max_size)
+            .max_size(options.pool_size)
+            .runtime(deadpool_postgres::Runtime::Tokio1)
+            .wait_timeout(Some(options.wait_timeout))
+            .create_timeout(Some(options.create_timeout))
+            .recycle_timeout(Some(options.create_timeout))
             .build()
             .map_err(|_| SecError::invalid("invalid pool configuration"))?;
         let store = PgStore { pool, cfg };
@@ -234,8 +297,21 @@ impl PgStore {
         Ok(store)
     }
 
+    /// Apply pending migrations. Refuses a database migrated by a newer release; errors carry
+    /// the server's explanation (startup only).
     pub async fn migrate(&self) -> StoreResult<usize> {
-        let mut client = self.client().await?;
+        let mut client = self.pool.get().await.map_err(|e| match e {
+            deadpool_postgres::PoolError::Backend(e) => {
+                migrate::startup_error("cannot connect to the state store", &e)
+            }
+            other => {
+                tracing::error!(error = %other, "cannot connect to the state store");
+                SecError::new(
+                    sec_protocol::ErrorCode::Unavailable,
+                    format!("cannot connect to the state store: {other}"),
+                )
+            }
+        })?;
         migrate::migrate(&mut client).await
     }
 
@@ -256,14 +332,285 @@ impl PgStore {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
+    /// `now` bounded by the database clock (`expiry_now`) outside a transaction.
+    async fn bounded_now(&self, now: u64) -> StoreResult<u64> {
+        if self.cfg.max_clock_ahead_ms.is_none() {
+            return Ok(now);
+        }
+        in_tx!(self, |tx| expiry_now(&tx, &self.cfg, now).await)
+    }
+
     /// Expire due sessions of one collection in its own short transaction.
     async fn expire_coll(&self, t: &TenantId, c: &CollectionId, now: u64) -> StoreResult<u64> {
         in_tx!(self, |tx| {
+            // The one lock order of every head transition: the collection row, then the head
+            // row (`load_coll`). Taking the head row first here deadlocked against writers.
+            match load_coll(&tx, t, c, true).await {
+                Ok(_) => {}
+                Err(TxErr::Sec(_)) => return Ok(0),
+                Err(e) => return Err(e),
+            }
+            let now = expiry_now(&tx, &self.cfg, now).await?;
             let n = expire_due(&tx, t, c, now).await?;
             lift_stale_export_freeze(&tx, t, c, now).await?;
             Ok(n)
         })
     }
+
+    /// Move a generation to `dropping` (`dropped == false`) or `dropped`. Only a droppable
+    /// generation (`logic::droppable`) may be claimed; a generation already claimed may be
+    /// marked dropped. Repeats are no-ops.
+    async fn claim_drop(
+        &self,
+        t: &TenantId,
+        c: &CollectionId,
+        generation: u64,
+        now: u64,
+        dropped: bool,
+    ) -> StoreResult<()> {
+        in_tx!(self, |tx| {
+            let s = load_coll(&tx, t, c, true).await?;
+            let g = load_gen(&tx, t, c, generation)
+                .await?
+                .ok_or_else(|| err::not_found("projection generation not found"))?;
+            let target = if dropped {
+                ProjectionStatus::Dropped
+            } else {
+                ProjectionStatus::Dropping
+            };
+            if g.status == ProjectionStatus::Dropped || g.status == target {
+                return Ok(());
+            }
+            if !(dropped && g.status == ProjectionStatus::Dropping) {
+                let now = expiry_now(&tx, &self.cfg, now).await?;
+                if !load_droppable(&tx, t, c, &s, now)
+                    .await?
+                    .iter()
+                    .any(|d| d.generation == generation)
+                {
+                    return Err(TxErr::Sec(err::unavailable(
+                        "projection generation is still in use",
+                    )));
+                }
+            }
+            set_gen_status(&tx, t, c, generation, target, now).await?;
+            Ok(())
+        })
+    }
+
+    /// Delete the versions superseded at or below `floor` by a version written after `done`
+    /// (the floor of the last completed pass), `StoreConfig::version_gc_page` new versions per
+    /// transaction, without the collection lock: concurrent writes only add versions above
+    /// the floor, and reads below the floor are already refused. A tombstone left as the only
+    /// version of its key goes too. When every page is done, `done` moves to `floor`; a pass
+    /// cut short repeats the remaining range next time (deletes are idempotent). Returns
+    /// `(deleted rows, transactions)`.
+    async fn gc_versions_paged(
+        &self,
+        t: &TenantId,
+        c: &CollectionId,
+        kind: GcKind,
+        done: u64,
+        floor: u64,
+    ) -> StoreResult<(u64, u64)> {
+        if done >= floor {
+            return Ok((0, 0));
+        }
+        let page = i64::from(self.cfg.version_gc_page.max(1));
+        let (lo, hi) = (to_i64(done)?, to_i64(floor)?);
+        let tn = t.as_str();
+        let mut cursor = VersionCursor::start(lo);
+        let (mut deleted, mut batches) = (0u64, 0u64);
+        loop {
+            let (n, next) = in_tx!(self, |tx| {
+                let (n, next) = match kind {
+                    GcKind::Records => gc_record_page(&tx, tn, c, lo, hi, &cursor, page).await?,
+                    GcKind::Buckets => gc_bucket_page(&tx, tn, c, lo, hi, &cursor, page).await?,
+                };
+                Ok((n, next))
+            })?;
+            deleted += n;
+            batches += 1;
+            match next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        let col = kind.done_column();
+        in_tx!(self, |tx| {
+            exec(
+                &tx,
+                &format!(
+                    "UPDATE collection_heads SET {col} = GREATEST({col}, $3) \
+                     WHERE tenant_id = $1 AND collection_id = $2"
+                ),
+                &[&tn, &c.0, &hi],
+            )
+            .await?;
+            Ok(())
+        })?;
+        Ok((deleted, batches))
+    }
+}
+
+/// Which versions a paged GC pass collects.
+#[derive(Clone, Copy)]
+enum GcKind {
+    Records,
+    Buckets,
+}
+
+impl GcKind {
+    fn done_column(self) -> &'static str {
+        match self {
+            GcKind::Records => "record_gc_done",
+            GcKind::Buckets => "bucket_gc_done",
+        }
+    }
+}
+
+/// Floor of the last completed version-GC pass.
+async fn gc_done(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, kind: GcKind) -> TxResult<u64> {
+    let r = opt_row(
+        tx,
+        &format!(
+            "SELECT {} FROM collection_heads WHERE tenant_id = $1 AND collection_id = $2",
+            kind.done_column()
+        ),
+        &[&t.as_str(), &c.0],
+    )
+    .await?
+    .ok_or_else(SecError::internal)?;
+    Ok(u(r.get(0))?)
+}
+
+/// Keyset position in the new versions of a paged GC pass: `(version, key...)` of the last
+/// version examined.
+struct VersionCursor {
+    version: i64,
+    index: String,
+    key: String,
+    bucket: i64,
+}
+
+impl VersionCursor {
+    fn start(done: i64) -> VersionCursor {
+        VersionCursor {
+            version: done,
+            index: String::new(),
+            key: String::new(),
+            bucket: -1,
+        }
+    }
+}
+
+/// One page of record-version GC: up to `page` versions in `(lo, hi]` after `cur`, ordered by
+/// `(data_generation, logical_id)` (index `records_generation`).
+async fn gc_record_page(
+    tx: &Tx<'_>,
+    tn: &str,
+    c: &CollectionId,
+    lo: i64,
+    hi: i64,
+    cur: &VersionCursor,
+    page: i64,
+) -> TxResult<(u64, Option<VersionCursor>)> {
+    let news = rows(
+        tx,
+        "SELECT logical_id, data_generation FROM records \
+         WHERE tenant_id = $1 AND collection_id = $2 AND data_generation > $3 \
+           AND data_generation <= $4 AND (data_generation, logical_id) > ($5, $6) \
+         ORDER BY data_generation, logical_id LIMIT $7",
+        &[&tn, &c.0, &lo, &hi, &cur.version, &cur.key, &page],
+    )
+    .await?;
+    let ids: Vec<String> = news.iter().map(|r| r.get(0)).collect();
+    let gens: Vec<i64> = news.iter().map(|r| r.get(1)).collect();
+    if ids.is_empty() {
+        return Ok((0, None));
+    }
+    // Older versions of every key that has a new version at or below the floor.
+    let superseded = exec(
+        tx,
+        "DELETE FROM records r USING unnest($3::text[], $4::bigint[]) AS n(lid, g) \
+         WHERE r.tenant_id = $1 AND r.collection_id = $2 AND r.logical_id = n.lid \
+           AND r.data_generation < n.g",
+        &[&tn, &c.0, &ids, &gens],
+    )
+    .await?;
+    // A new tombstone that is now the only version of its key.
+    let tombstones = exec(
+        tx,
+        "DELETE FROM records r USING unnest($3::text[], $4::bigint[]) AS n(lid, g) \
+         WHERE r.tenant_id = $1 AND r.collection_id = $2 AND r.logical_id = n.lid \
+           AND r.data_generation = n.g AND r.tombstone \
+           AND NOT EXISTS (SELECT 1 FROM records o WHERE o.tenant_id = r.tenant_id \
+             AND o.collection_id = r.collection_id AND o.logical_id = r.logical_id \
+             AND o.data_generation <> r.data_generation)",
+        &[&tn, &c.0, &ids, &gens],
+    )
+    .await?;
+    let next = (i64::try_from(ids.len()).unwrap_or(i64::MAX) >= page).then(|| VersionCursor {
+        version: gens[gens.len() - 1],
+        key: ids[ids.len() - 1].clone(),
+        ..VersionCursor::start(lo)
+    });
+    Ok((superseded + tombstones, next))
+}
+
+/// One page of bucket-version GC: up to `page` versions in `(lo, hi]` after `cur`, ordered by
+/// `(write_revision, index_name, bucket_id)` (index `bucket_versions_revision`).
+async fn gc_bucket_page(
+    tx: &Tx<'_>,
+    tn: &str,
+    c: &CollectionId,
+    lo: i64,
+    hi: i64,
+    cur: &VersionCursor,
+    page: i64,
+) -> TxResult<(u64, Option<VersionCursor>)> {
+    let news = rows(
+        tx,
+        "SELECT index_name, bucket_id, write_revision FROM bucket_versions \
+         WHERE tenant_id = $1 AND collection_id = $2 AND write_revision > $3 \
+           AND write_revision <= $4 \
+           AND (write_revision, index_name, bucket_id) > ($5, $6, $7) \
+         ORDER BY write_revision, index_name, bucket_id LIMIT $8",
+        &[
+            &tn,
+            &c.0,
+            &lo,
+            &hi,
+            &cur.version,
+            &cur.index,
+            &cur.bucket,
+            &page,
+        ],
+    )
+    .await?;
+    if news.is_empty() {
+        return Ok((0, None));
+    }
+    let names: Vec<String> = news.iter().map(|r| r.get(0)).collect();
+    let buckets: Vec<i64> = news.iter().map(|r| r.get(1)).collect();
+    let revs: Vec<i64> = news.iter().map(|r| r.get(2)).collect();
+    let deleted = exec(
+        tx,
+        "DELETE FROM bucket_versions b \
+         USING unnest($3::text[], $4::bigint[], $5::bigint[]) AS n(ix, bid, rev) \
+         WHERE b.tenant_id = $1 AND b.collection_id = $2 AND b.index_name = n.ix \
+           AND b.bucket_id = n.bid AND b.write_revision < n.rev",
+        &[&tn, &c.0, &names, &buckets, &revs],
+    )
+    .await?;
+    let last = news.len() - 1;
+    let next = (i64::try_from(news.len()).unwrap_or(i64::MAX) >= page).then(|| VersionCursor {
+        version: revs[last],
+        index: names[last].clone(),
+        key: String::new(),
+        bucket: buckets[last],
+    });
+    Ok((deleted, next))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,7 +685,8 @@ const COLL_SELECT: &str = "SELECT c.manifest, c.manifest_digest, c.policy_digest
      c.created_at_ms, h.incarnation_id, h.manifest_digest, h.data_generation, h.access_revision, \
      h.root_set, h.checkpoint_commitment, h.last_request_digest, h.head_signature, \
      h.lease_generation, h.fence, h.frozen_by_export, h.active_projection_generation, \
-     h.record_gc_floor, h.bucket_gc_floor, h.acked_access_revision, c.origin_request_id \
+     h.record_gc_floor, h.bucket_gc_floor, h.acked_access_revision, c.origin_request_id, \
+     c.deleted_at_ms, c.delete_request_id, c.purged_at_ms \
      FROM collections c JOIN collection_heads h \
        ON h.tenant_id = c.tenant_id AND h.collection_id = c.collection_id \
      WHERE c.tenant_id = $1 AND c.collection_id = $2";
@@ -388,6 +736,13 @@ fn coll_from_row(c: CollectionId, r: &Row) -> StoreResult<CollState> {
                 .map(RequestId::new)
                 .transpose()
                 .map_err(|_| SecError::internal())?,
+            deleted_at_ms: r.get::<_, Option<i64>>(21).map(u).transpose()?,
+            delete_request_id: r
+                .get::<_, Option<String>>(22)
+                .map(RequestId::new)
+                .transpose()
+                .map_err(|_| SecError::internal())?,
+            purged_at_ms: r.get::<_, Option<i64>>(23).map(u).transpose()?,
         },
     })
 }
@@ -427,7 +782,8 @@ async fn save_coll(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, s: &CollState) -
     exec(
         tx,
         "UPDATE collections SET status = $3, manifest = $4, manifest_digest = $5, \
-         policy_digest = $6 WHERE tenant_id = $1 AND collection_id = $2",
+         policy_digest = $6, deleted_at_ms = $7, delete_request_id = $8, purged_at_ms = $9 \
+         WHERE tenant_id = $1 AND collection_id = $2",
         &[
             &t.as_str(),
             &c.0,
@@ -435,6 +791,9 @@ async fn save_coll(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, s: &CollState) -
             &codec::to_json(&s.manifest)?,
             &s.manifest_digest.0.to_vec(),
             &s.policy_digest.0.to_vec(),
+            &m.deleted_at_ms.map(to_i64).transpose()?,
+            &m.delete_request_id.as_ref().map(|r| r.as_str()),
+            &m.purged_at_ms.map(to_i64).transpose()?,
         ],
     )
     .await?;
@@ -448,7 +807,7 @@ async fn save_coll(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, s: &CollState) -
 const SESSION_COLS: &str = "session_id, kind, original_session_id, owner_key_id, \
      lease_generation, fence, baseline_data_generation, baseline_access_revision, \
      baseline_roots, opened_at_ms, expires_at_ms, status, prepared_request_id, \
-     prepared_request_digest, request_id, grant_digest";
+     prepared_request_digest, request_id, grant_digest, grant_expires_at_ms";
 
 fn session_from_row(r: &Row) -> StoreResult<SessionRecord> {
     Ok(SessionRecord {
@@ -476,10 +835,23 @@ fn session_from_row(r: &Row) -> StoreResult<SessionRecord> {
             .transpose()
             .map_err(|_| SecError::internal())?,
         grant_digest: opt_digest(r.get(15))?,
+        // NULL for sessions opened before migration 0005.
+        grant_expires_at_ms: match r.get::<_, Option<i64>>(16) {
+            Some(v) => u(v)?,
+            None => u(r.get(10))?,
+        },
     })
 }
 
 /// Load sessions matching `cond` (SQL over alias `s`, params from $3) with their windows.
+/// Sessions of one collection matching `cond` (`$1` tenant, `$2` collection).
+fn sessions_sql(cond: &str) -> String {
+    format!(
+        "SELECT {SESSION_COLS} FROM sessions s WHERE s.tenant_id = $1 AND s.collection_id = $2 \
+         AND ({cond}) ORDER BY s.lease_generation"
+    )
+}
+
 async fn load_sessions(
     tx: &Tx<'_>,
     t: &TenantId,
@@ -487,10 +859,7 @@ async fn load_sessions(
     cond: &str,
     extra: &[&(dyn ToSql + Sync)],
 ) -> TxResult<Vec<SessionRecord>> {
-    let sql = format!(
-        "SELECT {SESSION_COLS} FROM sessions s WHERE s.tenant_id = $1 AND s.collection_id = $2 \
-         AND ({cond}) ORDER BY s.lease_generation"
-    );
+    let sql = sessions_sql(cond);
     let tname = t.as_str();
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![&tname, &c.0];
     params.extend_from_slice(extra);
@@ -627,7 +996,10 @@ fn op_from_row(r: &Row) -> StoreResult<OperationRecord> {
     })
 }
 
-/// Insert or overwrite an operation row (prepared → committed keeps the same key).
+/// Insert or overwrite an operation row (prepared → committed keeps the same key). A row of
+/// the same request id with another request digest is never overwritten: `ReplayConflict`
+/// (`MemStore` refuses the same way), so a head change can never commit next to a stale
+/// operation row.
 async fn upsert_op(
     tx: &Tx<'_>,
     t: &TenantId,
@@ -641,7 +1013,7 @@ async fn upsert_op(
         .as_ref()
         .map(codec::to_json)
         .transpose()?;
-    exec(
+    let written = exec(
         tx,
         "INSERT INTO operations (tenant_id, collection_id, request_id, request_digest, operation, \
            status, session_id, receipt, prepared_binding, acked, ack_checkpoint, created_at_ms) \
@@ -667,6 +1039,11 @@ async fn upsert_op(
         ],
     )
     .await?;
+    if written == 0 {
+        return Err(TxErr::Sec(err::replay(
+            "request id reused with a different request",
+        )));
+    }
     Ok(())
 }
 
@@ -686,18 +1063,58 @@ async fn first_group_prepared(
     Ok(None)
 }
 
-/// Expire every due session of a collection (design §5, spec §15).
-async fn expire_due(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, now: u64) -> TxResult<u64> {
-    // Lock order: head first, like every head transition.
-    let locked = opt_row(
-        tx,
-        "SELECT 1 FROM collection_heads WHERE tenant_id = $1 AND collection_id = $2 FOR UPDATE",
-        &[&t.as_str(), &c.0],
-    )
-    .await?;
-    if locked.is_none() {
-        return Ok(0);
+/// Clock for expiry decisions in this transaction: the caller's `now`, bounded by the
+/// database clock plus `StoreConfig::max_clock_ahead_ms` (no bound configured: `now`).
+async fn expiry_now(tx: &Tx<'_>, cfg: &StoreConfig, now: u64) -> TxResult<u64> {
+    let Some(ahead) = cfg.max_clock_ahead_ms else {
+        return Ok(now);
+    };
+    let db = db_clock_ms(tx).await?;
+    let bound = db.saturating_add(ahead);
+    if now > bound {
+        warn_clock_ahead(now - db);
     }
+    Ok(now.min(bound))
+}
+
+/// The database clock (`clock_timestamp()`) in Unix milliseconds.
+async fn db_clock_ms(tx: &Tx<'_>) -> TxResult<u64> {
+    let r = opt_row(
+        tx,
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+        &[],
+    )
+    .await?
+    .ok_or_else(SecError::internal)?;
+    Ok(u(r.get(0))?)
+}
+
+/// Log (at most once a minute per process) that this instance's clock runs ahead of the
+/// database by more than the configured bound.
+fn warn_clock_ahead(ahead_ms: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if wall.saturating_sub(last) >= 60_000
+        && LAST
+            .compare_exchange(last, wall, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(
+            ahead_ms,
+            "this instance's clock is ahead of the database clock beyond the configured bound; \
+             expiry decisions use the bound"
+        );
+    }
+}
+
+/// Expire every due session of a collection (design §5, spec §15). The caller holds the
+/// collection lock (`load_coll(.., true)`).
+async fn expire_due(tx: &Tx<'_>, t: &TenantId, c: &CollectionId, now: u64) -> TxResult<u64> {
     let now_i = to_i64(now)?;
     let due = load_sessions(
         tx,
@@ -1077,6 +1494,30 @@ async fn load_owner_request(
     }))
 }
 
+/// Move a session's lease to `(opened_at_ms, expires_at_ms)` (`logic::progress_lease`).
+async fn set_session_lease(
+    tx: &Tx<'_>,
+    tenant: &TenantId,
+    collection: &CollectionId,
+    session: &SessionId,
+    (start, expires): (u64, u64),
+) -> TxResult<()> {
+    exec(
+        tx,
+        "UPDATE sessions SET opened_at_ms = $4, expires_at_ms = $5 WHERE tenant_id = $1 \
+         AND collection_id = $2 AND session_id = $3",
+        &[
+            &tenant.as_str(),
+            &collection.0,
+            &session.0,
+            &to_i64(start)?,
+            &to_i64(expires)?,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn abandon_request_id_taken(
     tx: &Tx<'_>,
     t: &TenantId,
@@ -1235,18 +1676,118 @@ async fn load_gens(
     t: &TenantId,
     c: &CollectionId,
 ) -> TxResult<Vec<ProjectionGeneration>> {
-    let found = rows(
-        tx,
-        "SELECT generation, source_revision, status, point_count, created_at_ms \
-         FROM projection_generations WHERE tenant_id = $1 AND collection_id = $2 \
-         ORDER BY generation",
-        &[&t.as_str(), &c.0],
-    )
-    .await?;
+    let found = rows(tx, LIVE_GENS_SQL, &[&t.as_str(), &c.0]).await?;
     found
         .iter()
         .map(|r| gen_from_row(r).map_err(TxErr::Sec))
         .collect()
+}
+
+/// Tables purged with a deleted collection, children before their parents. `collections` and
+/// `collection_heads` stay as the tombstone.
+const PURGE_TABLES: [&str; 13] = [
+    "record_owner_marks",
+    "read_windows",
+    "staged_buckets",
+    "staged_chunks",
+    "sessions",
+    "records",
+    "bucket_versions",
+    "operations",
+    "outbox",
+    "read_leases",
+    "exports",
+    "owner_requests",
+    "projection_generations",
+];
+
+/// Delete a collection loaded under its lock (`logic::plan_delete`): mark it deleted, revoke
+/// its read leases and claim every live projection generation for dropping, in the caller's
+/// transaction. Returns the generations still to drop from Qdrant.
+async fn delete_coll(
+    tx: &Tx<'_>,
+    t: &TenantId,
+    c: &CollectionId,
+    s: &mut CollState,
+    request_id: Option<&RequestId>,
+    now: u64,
+) -> TxResult<DeleteOutcome> {
+    let replayed = logic::plan_delete(s, request_id)?;
+    if !replayed {
+        logic::apply_delete(s, request_id, now);
+        save_coll(tx, t, c, s).await?;
+        exec(
+            tx,
+            "DELETE FROM read_leases WHERE tenant_id = $1 AND collection_id = $2",
+            &[&t.as_str(), &c.0],
+        )
+        .await?;
+        exec(
+            tx,
+            "UPDATE projection_generations SET status = 'dropping' \
+             WHERE tenant_id = $1 AND collection_id = $2 AND status <> 'dropped'",
+            &[&t.as_str(), &c.0],
+        )
+        .await?;
+    }
+    let pending = rows(
+        tx,
+        "SELECT generation FROM projection_generations \
+         WHERE tenant_id = $1 AND collection_id = $2 AND status = 'dropping' \
+         ORDER BY generation",
+        &[&t.as_str(), &c.0],
+    )
+    .await?;
+    Ok(DeleteOutcome {
+        status: s.status,
+        replayed,
+        pending_generations: pending
+            .iter()
+            .map(|r| u(r.get(0)))
+            .collect::<StoreResult<_>>()?,
+    })
+}
+
+/// Live generations (`projection_generations_live` index): dropped rows are history.
+const LIVE_GENS_SQL: &str = "SELECT generation, source_revision, status, point_count, \
+     created_at_ms FROM projection_generations WHERE tenant_id = $1 AND collection_id = $2 \
+       AND status <> 'dropped' ORDER BY generation";
+
+const GEN_BY_KEY_SQL: &str = "SELECT generation, source_revision, status, point_count, \
+     created_at_ms FROM projection_generations WHERE tenant_id = $1 AND collection_id = $2 \
+       AND generation = $3";
+
+/// One generation by key (any status, dropped included).
+async fn load_gen(
+    tx: &Tx<'_>,
+    t: &TenantId,
+    c: &CollectionId,
+    g: u64,
+) -> TxResult<Option<ProjectionGeneration>> {
+    Ok(
+        opt_row(tx, GEN_BY_KEY_SQL, &[&t.as_str(), &c.0, &to_i64(g)?])
+            .await?
+            .map(|r| gen_from_row(&r))
+            .transpose()?,
+    )
+}
+
+/// Generations that may be claimed for dropping (`logic::droppable`), from live rows only.
+async fn load_droppable(
+    tx: &Tx<'_>,
+    t: &TenantId,
+    c: &CollectionId,
+    s: &CollState,
+    now: u64,
+) -> TxResult<Vec<ProjectionGeneration>> {
+    let gens = load_gens(tx, t, c).await?;
+    let leases = load_leases(tx, t, c, now).await?;
+    Ok(logic::droppable(
+        &gens,
+        s.meta.active_projection_generation,
+        &leases,
+        now,
+    ))
 }
 
 async fn set_gen_status(
@@ -1435,10 +1976,120 @@ impl StateStore for PgStore {
         self.expire_coll(tenant, collection, now_ms).await?;
         in_tx!(self, |tx| {
             let mut c = load_coll(&tx, tenant, collection, true).await?;
+            if status == CollectionStatus::Deleted {
+                c.not_deleted()?;
+                delete_coll(&tx, tenant, collection, &mut c, None, now_ms).await?;
+                return Ok(c.view());
+            }
             let has_unresolved = !unresolved(&tx, tenant, collection).await?.is_empty();
             c.status = logic::plan_set_status(&c, status, has_unresolved)?;
             save_coll(&tx, tenant, collection, &c).await?;
             Ok(c.view())
+        })
+    }
+
+    async fn delete_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        request_id: &RequestId,
+        now_ms: u64,
+    ) -> StoreResult<DeleteOutcome> {
+        in_tx!(self, |tx| {
+            let mut c = load_coll(&tx, tenant, collection, true).await?;
+            delete_coll(&tx, tenant, collection, &mut c, Some(request_id), now_ms).await
+        })
+    }
+
+    async fn list_deleted_collections(
+        &self,
+        after: Option<CollectionKey>,
+        limit: u32,
+    ) -> StoreResult<Vec<CollectionKey>> {
+        let (at, ac) = match &after {
+            Some(k) => (Some(k.tenant_id.as_str()), Some(k.collection_id.0)),
+            None => (None, None),
+        };
+        in_tx!(self, |tx| {
+            let found = rows(
+                &tx,
+                "SELECT tenant_id, collection_id FROM collections \
+                 WHERE status = 'deleted' AND purged_at_ms IS NULL \
+                   AND ($1::text IS NULL OR (tenant_id COLLATE \"C\", collection_id) \
+                        > ($1::text COLLATE \"C\", $2::uuid)) \
+                 ORDER BY tenant_id COLLATE \"C\", collection_id LIMIT $3",
+                &[&at, &ac, &i64::from(limit)],
+            )
+            .await?;
+            let mut out = Vec::with_capacity(found.len());
+            for r in found {
+                out.push(CollectionKey {
+                    tenant_id: TenantId::new(r.get::<_, String>(0))
+                        .map_err(|_| SecError::internal())?,
+                    collection_id: CollectionId(r.get(1)),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    async fn purge_deleted_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        retention: Retention,
+        now_ms: u64,
+    ) -> StoreResult<PurgeReport> {
+        let page = i64::from(self.cfg.version_gc_page.max(1));
+        in_tx!(self, |tx| {
+            let mut c = load_coll(&tx, tenant, collection, true).await?;
+            if c.meta.purged_at_ms.is_some() {
+                return Ok(PurgeReport {
+                    rows: 0,
+                    purged: true,
+                });
+            }
+            let now = expiry_now(&tx, &self.cfg, now_ms).await?;
+            let live = opt_row(
+                &tx,
+                "SELECT count(*) FROM projection_generations \
+                 WHERE tenant_id = $1 AND collection_id = $2 AND status <> 'dropped'",
+                &[&tenant.as_str(), &collection.0],
+            )
+            .await?
+            .map(|r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+            if !logic::purge_due(
+                &c,
+                usize::try_from(live).unwrap_or(usize::MAX),
+                &retention,
+                now,
+            ) {
+                return Ok(PurgeReport::default());
+            }
+            // One page per table per transaction, children before their parents; the
+            // collection is deleted, so nothing adds rows meanwhile.
+            let mut deleted = 0u64;
+            for table in PURGE_TABLES {
+                let sql = format!(
+                    "DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} \
+                     WHERE tenant_id = $1 AND collection_id = $2 LIMIT $3)"
+                );
+                let n = exec(&tx, &sql, &[&tenant.as_str(), &collection.0, &page]).await?;
+                deleted += n;
+                if n >= page as u64 {
+                    return Ok(PurgeReport {
+                        rows: deleted,
+                        purged: false,
+                    });
+                }
+            }
+            c.meta.purged_at_ms = Some(now);
+            save_coll(&tx, tenant, collection, &c).await?;
+            Ok(PurgeReport {
+                rows: deleted,
+                purged: true,
+            })
         })
     }
 
@@ -1469,6 +2120,18 @@ impl StateStore for PgStore {
             }
         }
         let now = to_i64(op.now_ms)?;
+        // Logical ids whose new version carries an owner record version (client_ckks_storage).
+        let versioned: Vec<&str> = op
+            .mutations
+            .iter()
+            .filter_map(|m| match m {
+                RecordMutation::Put {
+                    logical_id,
+                    content,
+                } if content.owner_version.is_some() => Some(logical_id.as_str()),
+                _ => None,
+            })
+            .collect();
         in_tx!(self, |tx| {
             let mut c = load_coll(&tx, t, cid, true).await?;
             let existing = load_op(&tx, t, cid, &op.request_id).await?;
@@ -1480,6 +2143,39 @@ impl StateStore for PgStore {
                 Existing::None => {}
             }
             let plan = logic::plan_write(&c, &op, signer)?;
+            if !versioned.is_empty() {
+                let marks = rows(
+                    &tx,
+                    "SELECT logical_id, owner_version FROM record_owner_marks \
+                     WHERE tenant_id = $1 AND collection_id = $2 AND logical_id = ANY($3::text[])",
+                    &[&t.as_str(), &cid.0, &versioned],
+                )
+                .await?
+                .iter()
+                .map(|r| {
+                    let id =
+                        LogicalId::new(r.get::<_, String>(0)).map_err(|_| SecError::internal())?;
+                    Ok((id, logic::owner_mark_from_i64(r.get(1))))
+                })
+                .collect::<StoreResult<BTreeMap<_, _>>>()?;
+                let new = logic::plan_owner_marks(&marks, &op.mutations)?;
+                let ids: Vec<&str> = new.iter().map(|(id, _)| id.as_str()).collect();
+                let versions: Vec<i64> = new
+                    .iter()
+                    .map(|(_, v)| logic::owner_mark_to_i64(*v))
+                    .collect();
+                exec(
+                    &tx,
+                    "INSERT INTO record_owner_marks \
+                       (tenant_id, collection_id, logical_id, owner_version) \
+                     SELECT $1, $2, n.lid, n.v FROM unnest($3::text[], $4::bigint[]) AS n(lid, v) \
+                     ON CONFLICT (tenant_id, collection_id, logical_id) DO UPDATE \
+                       SET owner_version = GREATEST(record_owner_marks.owner_version, \
+                         EXCLUDED.owner_version)",
+                    &[&t.as_str(), &cid.0, &ids, &versions],
+                )
+                .await?;
+            }
             let g = to_i64(plan.new_generation)?;
             for (id, tomb, public, vector, sealed) in &encoded {
                 exec(
@@ -1587,12 +2283,8 @@ impl StateStore for PgStore {
         in_tx!(self, |tx| {
             let c = load_coll(&tx, &input.tenant_id, &input.collection_id, true).await?;
             if let LeasePurpose::Projection { generation } = input.purpose {
-                let gens = load_gens(&tx, &input.tenant_id, &input.collection_id).await?;
-                logic::check_projection_leasable(
-                    gens.iter()
-                        .find(|g| g.generation == generation)
-                        .map(|g| g.status),
-                )?;
+                let g = load_gen(&tx, &input.tenant_id, &input.collection_id, generation).await?;
+                logic::check_projection_leasable(g.map(|g| g.status))?;
             }
             let lease = logic::plan_lease(&c, &input, &self.cfg)?;
             insert_lease(&tx, &lease).await?;
@@ -1674,37 +2366,29 @@ impl StateStore for PgStore {
         collection: &CollectionId,
         now_ms: u64,
     ) -> StoreResult<GcReport> {
-        in_tx!(self, |tx| {
+        // 1. A short transaction under the collection lock fixes the horizon and raises the
+        //    floor: from its commit on, reads below the floor are refused, so every version
+        //    superseded at or below it is garbage.
+        let (floor, done) = in_tx!(self, |tx| {
             let mut c = load_coll(&tx, tenant, collection, true).await?;
             c.not_deleted()?;
-            let leases = load_leases(&tx, tenant, collection, now_ms).await?;
-            let h = logic::record_horizon(&c, &leases, now_ms);
-            let hi = to_i64(h)?;
-            let superseded = exec(
-                &tx,
-                "DELETE FROM records r WHERE r.tenant_id = $1 AND r.collection_id = $2 \
-                 AND EXISTS (SELECT 1 FROM records n WHERE n.tenant_id = r.tenant_id \
-                   AND n.collection_id = r.collection_id AND n.logical_id = r.logical_id \
-                   AND n.data_generation > r.data_generation AND n.data_generation <= $3)",
-                &[&tenant.as_str(), &collection.0, &hi],
-            )
-            .await?;
-            let tombstones = exec(
-                &tx,
-                "DELETE FROM records r WHERE r.tenant_id = $1 AND r.collection_id = $2 \
-                 AND r.tombstone AND r.data_generation <= $3 \
-                 AND NOT EXISTS (SELECT 1 FROM records o WHERE o.tenant_id = r.tenant_id \
-                   AND o.collection_id = r.collection_id AND o.logical_id = r.logical_id \
-                   AND o.data_generation <> r.data_generation)",
-                &[&tenant.as_str(), &collection.0, &hi],
-            )
-            .await?;
+            let now = expiry_now(&tx, &self.cfg, now_ms).await?;
+            let leases = load_leases(&tx, tenant, collection, now).await?;
+            let h = logic::record_horizon(&c, &leases, now);
             c.meta.record_gc_floor = c.meta.record_gc_floor.max(h);
             save_coll(&tx, tenant, collection, &c).await?;
-            Ok(GcReport {
-                deleted: superseded + tombstones,
-                floor: c.meta.record_gc_floor,
-            })
+            let done = gc_done(&tx, tenant, collection, GcKind::Records).await?;
+            Ok((c.meta.record_gc_floor, done))
+        })?;
+        // 2. Without the lock, page by page: only versions written since the last completed
+        //    pass (`record_gc_done`) can supersede anything not yet collected.
+        let (deleted, batches) = self
+            .gc_versions_paged(tenant, collection, GcKind::Records, done, floor)
+            .await?;
+        Ok(GcReport {
+            deleted,
+            floor,
+            batches,
         })
     }
 
@@ -1715,32 +2399,34 @@ impl StateStore for PgStore {
         now_ms: u64,
     ) -> StoreResult<GcReport> {
         self.expire_coll(tenant, collection, now_ms).await?;
-        in_tx!(self, |tx| {
+        let (floor, done) = in_tx!(self, |tx| {
             let mut c = load_coll(&tx, tenant, collection, true).await?;
             c.not_deleted()?;
-            let leases = load_leases(&tx, tenant, collection, now_ms).await?;
+            let now = expiry_now(&tx, &self.cfg, now_ms).await?;
+            let leases = load_leases(&tx, tenant, collection, now).await?;
             let pinned = load_pinning(&tx, tenant, collection).await?;
-            let h = logic::bucket_horizon(&c, &leases, &pinned, now_ms);
-            let deleted = exec(
-                &tx,
-                "DELETE FROM bucket_versions b WHERE b.tenant_id = $1 AND b.collection_id = $2 \
-                 AND EXISTS (SELECT 1 FROM bucket_versions n WHERE n.tenant_id = b.tenant_id \
-                   AND n.collection_id = b.collection_id AND n.index_name = b.index_name \
-                   AND n.bucket_id = b.bucket_id AND n.write_revision > b.write_revision \
-                   AND n.write_revision <= $3)",
-                &[&tenant.as_str(), &collection.0, &to_i64(h)?],
-            )
-            .await?;
+            let h = logic::bucket_horizon(&c, &leases, &pinned, now);
             c.meta.bucket_gc_floor = c.meta.bucket_gc_floor.max(h);
             save_coll(&tx, tenant, collection, &c).await?;
-            Ok(GcReport {
-                deleted,
-                floor: c.meta.bucket_gc_floor,
-            })
+            let done = gc_done(&tx, tenant, collection, GcKind::Buckets).await?;
+            Ok((c.meta.bucket_gc_floor, done))
+        })?;
+        let (deleted, batches) = self
+            .gc_versions_paged(tenant, collection, GcKind::Buckets, done, floor)
+            .await?;
+        Ok(GcReport {
+            deleted,
+            floor,
+            batches,
         })
     }
 
-    async fn register_writer(&self, key_id: &KeyId, key_epoch: KeyEpoch) -> StoreResult<u32> {
+    async fn register_writer_above(
+        &self,
+        key_id: &KeyId,
+        key_epoch: KeyEpoch,
+        floor: u32,
+    ) -> StoreResult<u32> {
         let epoch = to_i64(key_epoch.0)?;
         in_tx!(self, |tx| {
             exec(
@@ -1758,6 +2444,7 @@ impl StateStore for PgStore {
             .await?;
             let max = u32_of(r.first().ok_or_else(SecError::internal)?.get(0))?;
             let we = max
+                .max(floor)
                 .checked_add(1)
                 .ok_or_else(|| err::budget("writer epochs exhausted"))?;
             exec(
@@ -1907,7 +2594,7 @@ impl StateStore for PgStore {
                 &format!(
                     "INSERT INTO sessions (tenant_id, collection_id, {SESSION_COLS}) VALUES \
                      ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, NULL, \
-                     $15, NULL)"
+                     $15, NULL, $16)"
                 ),
                 &[
                     &t.as_str(),
@@ -1925,6 +2612,7 @@ impl StateStore for PgStore {
                     &to_i64(s.expires_at_ms)?,
                     &s.status.as_str(),
                     &s.request_id.as_ref().map(|r| r.as_str()),
+                    &to_i64(s.grant_expires_at_ms)?,
                 ],
             )
             .await?;
@@ -1961,17 +2649,14 @@ impl StateStore for PgStore {
             load_coll(&tx, tenant, collection, true).await?;
             let mut s = load_session(&tx, tenant, collection, session).await?;
             logic::check_live(&s, fence, now_ms)?;
+            s.opened_at_ms = now_ms;
             s.expires_at_ms = logic::now_plus(now_ms, ttl_ms, self.cfg.max_session_ttl_ms)?;
-            exec(
+            set_session_lease(
                 &tx,
-                "UPDATE sessions SET expires_at_ms = $4 WHERE tenant_id = $1 \
-                 AND collection_id = $2 AND session_id = $3",
-                &[
-                    &tenant.as_str(),
-                    &collection.0,
-                    &session.0,
-                    &to_i64(s.expires_at_ms)?,
-                ],
+                tenant,
+                collection,
+                session,
+                (s.opened_at_ms, s.expires_at_ms),
             )
             .await?;
             Ok(s)
@@ -1994,7 +2679,11 @@ impl StateStore for PgStore {
                 }
                 _ => Vec::new(),
             };
-            match logic::plan_window(&c, &s, &prior, &input)? {
+            let decision = logic::plan_window(&c, &s, &prior, &input)?;
+            if let Some(lease) = logic::progress_lease(&s, input.now_ms) {
+                set_session_lease(&tx, t, cid, &s.session_id, lease).await?;
+            }
+            match decision {
                 WindowDecision::Existing(r) => Ok(r),
                 WindowDecision::Insert(w, r) => {
                     exec(
@@ -2089,7 +2778,7 @@ impl StateStore for PgStore {
         session: &SessionId,
         seq: u32,
     ) -> StoreResult<ReadWindowResponse> {
-        let (window, baseline, incarnation, layout) = in_tx!(self, |tx| {
+        let (window, transcript, baseline, incarnation, layout) = in_tx!(self, |tx| {
             let c = load_coll(&tx, tenant, collection, false).await?;
             c.not_deleted()?;
             let s = load_session(&tx, tenant, collection, session).await?;
@@ -2100,8 +2789,10 @@ impl StateStore for PgStore {
                 .ok_or_else(|| err::not_found("window not recorded"))?;
             let layouts = index_layouts(&c.manifest.manifest)?;
             let layout = find_layout(&layouts, &w.window.index)?.clone();
+            let group = group_of(&tx, tenant, collection, &s).await?;
             Ok((
                 w.window.clone(),
+                logic::session_transcript(&s, &group),
                 s.baseline_access_revision,
                 c.head().incarnation_id,
                 layout,
@@ -2113,6 +2804,7 @@ impl StateStore for PgStore {
             collection,
             session,
             window,
+            &transcript,
             baseline,
             incarnation,
             &layout,
@@ -2182,6 +2874,9 @@ impl StateStore for PgStore {
             .map(|r| u(r.get(0)))
             .collect::<StoreResult<_>>()?;
             let decision = logic::plan_stage(&c, &s, &transcript, chunk, &staged_ids, &input)?;
+            if let Some(lease) = logic::progress_lease(&s, input.now_ms) {
+                set_session_lease(&tx, t, cid, &s.session_id, lease).await?;
+            }
             if let StageDecision::Insert { digest } = decision {
                 for b in &input.buckets {
                     exec(
@@ -2444,8 +3139,17 @@ impl StateStore for PgStore {
     ) -> StoreResult<ProjectionGeneration> {
         in_tx!(self, |tx| {
             let c = load_coll(&tx, tenant, collection, true).await?;
-            let gens = load_gens(&tx, tenant, collection).await?;
-            let g = logic::plan_register_projection(&c, &gens, source_revision, now_ms)?;
+            let max = opt_row(
+                &tx,
+                "SELECT max(generation) FROM projection_generations \
+                 WHERE tenant_id = $1 AND collection_id = $2",
+                &[&tenant.as_str(), &collection.0],
+            )
+            .await?
+            .and_then(|r| r.get::<_, Option<i64>>(0))
+            .map(u)
+            .transpose()?;
+            let g = logic::plan_register_projection(&c, max, source_revision, now_ms)?;
             exec(
                 &tx,
                 "INSERT INTO projection_generations (tenant_id, collection_id, generation, \
@@ -2552,6 +3256,50 @@ impl StateStore for PgStore {
         })
     }
 
+    async fn get_projection_generation(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<ProjectionGeneration>> {
+        in_tx!(self, |tx| {
+            load_coll(&tx, tenant, collection, false).await?;
+            load_gen(&tx, tenant, collection, generation).await
+        })
+    }
+
+    async fn projection_generation_owner(
+        &self,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<GenerationOwner>> {
+        in_tx!(self, |tx| {
+            let Some(r) = opt_row(
+                &tx,
+                "SELECT c.tenant_id, c.status, h.active_projection_generation \
+                 FROM collections c JOIN collection_heads h \
+                   ON h.tenant_id = c.tenant_id AND h.collection_id = c.collection_id \
+                 WHERE c.collection_id = $1 ORDER BY c.tenant_id COLLATE \"C\" LIMIT 1",
+                &[&collection.0],
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let tenant_id =
+                TenantId::new(r.get::<_, String>(0)).map_err(|_| SecError::internal())?;
+            let deleted = parse_status(r.get(1))? == CollectionStatus::Deleted;
+            let active = r.get::<_, Option<i64>>(2).map(u).transpose()?;
+            let generation = load_gen(&tx, &tenant_id, collection, generation).await?;
+            Ok(Some(GenerationOwner {
+                tenant_id,
+                deleted,
+                active,
+                generation,
+            }))
+        })
+    }
+
     async fn droppable_projection_generations(
         &self,
         tenant: &TenantId,
@@ -2559,10 +3307,9 @@ impl StateStore for PgStore {
         now_ms: u64,
     ) -> StoreResult<Vec<ProjectionGeneration>> {
         in_tx!(self, |tx| {
-            load_coll(&tx, tenant, collection, false).await?;
-            let gens = load_gens(&tx, tenant, collection).await?;
-            let leases = load_leases(&tx, tenant, collection, now_ms).await?;
-            Ok(logic::droppable(&gens, &leases, now_ms))
+            let s = load_coll(&tx, tenant, collection, false).await?;
+            let now = expiry_now(&tx, &self.cfg, now_ms).await?;
+            load_droppable(&tx, tenant, collection, &s, now).await
         })
     }
 
@@ -2580,10 +3327,12 @@ impl StateStore for PgStore {
                 return Ok(AbandonOutcome {
                     abandoned: 0,
                     status: c.status,
+                    revealed: Vec::new(),
                 });
             }
             let all = load_sessions(&tx, t, cid, "s.status IN ('open', 'expired')", &[]).await?;
             let (ids, status) = logic::plan_abandon(&c, &all, &input)?;
+            let revealed = logic::abandoned_windows(&all, &ids);
             let rec = logic::OwnerRecord {
                 use_: logic::OwnerUse::Abandon,
                 request_id: input.request_id.clone(),
@@ -2606,6 +3355,7 @@ impl StateStore for PgStore {
             Ok(AbandonOutcome {
                 abandoned: ids.len() as u64,
                 status,
+                revealed,
             })
         })
     }
@@ -2722,39 +3472,8 @@ impl StateStore for PgStore {
         generation: u64,
         now_ms: u64,
     ) -> StoreResult<()> {
-        in_tx!(self, |tx| {
-            load_coll(&tx, tenant, collection, true).await?;
-            let gens = load_gens(&tx, tenant, collection).await?;
-            let g = gens
-                .iter()
-                .find(|g| g.generation == generation)
-                .ok_or_else(|| err::not_found("projection generation not found"))?;
-            if matches!(
-                g.status,
-                ProjectionStatus::Dropping | ProjectionStatus::Dropped
-            ) {
-                return Ok(());
-            }
-            let leases = load_leases(&tx, tenant, collection, now_ms).await?;
-            if !logic::droppable(&gens, &leases, now_ms)
-                .iter()
-                .any(|d| d.generation == generation)
-            {
-                return Err(TxErr::Sec(err::unavailable(
-                    "projection generation is still in use",
-                )));
-            }
-            set_gen_status(
-                &tx,
-                tenant,
-                collection,
-                generation,
-                ProjectionStatus::Dropping,
-                now_ms,
-            )
-            .await?;
-            Ok(())
-        })
+        self.claim_drop(tenant, collection, generation, now_ms, false)
+            .await
     }
 
     async fn mark_projection_dropped(
@@ -2764,37 +3483,8 @@ impl StateStore for PgStore {
         generation: u64,
         now_ms: u64,
     ) -> StoreResult<()> {
-        in_tx!(self, |tx| {
-            load_coll(&tx, tenant, collection, true).await?;
-            let gens = load_gens(&tx, tenant, collection).await?;
-            let g = gens
-                .iter()
-                .find(|g| g.generation == generation)
-                .ok_or_else(|| err::not_found("projection generation not found"))?;
-            if g.status == ProjectionStatus::Dropped {
-                return Ok(());
-            }
-            let leases = load_leases(&tx, tenant, collection, now_ms).await?;
-            if g.status != ProjectionStatus::Dropping
-                && !logic::droppable(&gens, &leases, now_ms)
-                    .iter()
-                    .any(|d| d.generation == generation)
-            {
-                return Err(TxErr::Sec(err::unavailable(
-                    "projection generation is still in use",
-                )));
-            }
-            set_gen_status(
-                &tx,
-                tenant,
-                collection,
-                generation,
-                ProjectionStatus::Dropped,
-                now_ms,
-            )
-            .await?;
-            Ok(())
-        })
+        self.claim_drop(tenant, collection, generation, now_ms, true)
+            .await
     }
 
     async fn claim_outbox(
@@ -2803,6 +3493,8 @@ impl StateStore for PgStore {
         claim_ttl_ms: u64,
         now_ms: u64,
     ) -> StoreResult<Vec<OutboxItem>> {
+        // Another instance's claim is taken over only once it expired by the bounded clock.
+        let now_ms = self.bounded_now(now_ms).await?;
         let until = logic::now_plus(now_ms, claim_ttl_ms, self.cfg.max_lease_ttl_ms)?;
         let now = to_i64(now_ms)?;
         in_tx!(self, |tx| {
@@ -2876,6 +3568,7 @@ impl StateStore for PgStore {
         // Sessions due for expiry are settled first (their staged data goes, recovery state is
         // derived) so the retention rules see final statuses.
         self.expire_coll(tenant, collection, now_ms).await?;
+        let now_ms = self.bounded_now(now_ms).await?;
         let now = to_i64(now_ms)?;
         let cutoff = to_i64(now_ms.saturating_sub(retention.history_ms))?;
         let page = i64::from(self.cfg.history_gc_page.max(1));
@@ -3246,6 +3939,170 @@ impl StateStore for PgStore {
 mod tests {
     use super::*;
     use sec_protocol::ErrorCode;
+
+    /// Run `f` against a fresh temporary database (skipped without PostgreSQL, see
+    /// `conformance::pg_env`); the database is dropped even if `f` panics.
+    #[cfg(feature = "conformance")]
+    async fn with_pg<F, Fut>(f: F)
+    where
+        F: FnOnce(PgStore) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use crate::conformance::Backend;
+        use crate::conformance::pg_env::{PgBackend, admin_config};
+        let Some(admin) = admin_config().await else {
+            return;
+        };
+        let b = PgBackend::create(admin).await.expect("create database");
+        let s = b.open_pg(StoreConfig::default()).await.expect("open");
+        let outcome = tokio::spawn(f(s)).await;
+        b.cleanup().await.expect("drop database");
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+
+    /// `upsert_op` never silently keeps a row of the same request id with another digest
+    /// (it used to update nothing and report success, unlike `MemStore`).
+    #[cfg(feature = "conformance")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upsert_op_refuses_another_digest() {
+        with_pg(|s| async move {
+            let fx = crate::conformance::fixtures::ManagedFixture::create(&s).await;
+            let (t, c) = (fx.tenant.clone(), fx.collection);
+            let op = |d: u8, status: OperationStatus| OperationRecord {
+                request_id: RequestId::new("r1").expect("id"),
+                request_digest: Digest32([d; 32]),
+                operation: Operation::WriteRecords,
+                status,
+                session_id: None,
+                receipt: None,
+                prepared_binding: None,
+                acked: false,
+                ack_checkpoint: None,
+            };
+            let r: StoreResult<()> = async {
+                in_tx!(&s, |tx| {
+                    upsert_op(&tx, &t, &c, &op(1, OperationStatus::Prepared), 1).await?;
+                    upsert_op(&tx, &t, &c, &op(1, OperationStatus::Aborted), 2).await
+                })
+            }
+            .await;
+            r.expect("same digest overwrites");
+            let r: StoreResult<()> = async {
+                in_tx!(&s, |tx| {
+                    upsert_op(&tx, &t, &c, &op(2, OperationStatus::Committed), 3).await
+                })
+            }
+            .await;
+            assert_eq!(r.expect_err("refused").code, ErrorCode::ReplayConflict);
+            let kept = s
+                .get_operation(&t, &c, &RequestId::new("r1").expect("id"))
+                .await
+                .expect("get")
+                .expect("row");
+            assert_eq!(
+                (kept.request_digest, kept.status),
+                (Digest32([1; 32]), OperationStatus::Aborted)
+            );
+        })
+        .await;
+    }
+
+    /// Rows the plan of `sql` touched: rows returned and rows removed by filters, over every
+    /// node and loop (`EXPLAIN ANALYZE`).
+    #[cfg(feature = "conformance")]
+    async fn rows_touched(s: &PgStore, sql: &str, params: &[&(dyn ToSql + Sync)]) -> f64 {
+        fn walk(n: &serde_json::Value) -> f64 {
+            let f = |k: &str| n.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let loops = f("Actual Loops").max(1.0);
+            let own = (f("Actual Rows")
+                + f("Rows Removed by Filter")
+                + f("Rows Removed by Index Recheck"))
+                * loops;
+            own + n
+                .get("Plans")
+                .and_then(|p| p.as_array())
+                .map(|p| p.iter().map(walk).sum())
+                .unwrap_or(0.0)
+        }
+        let c = s.client().await.expect("client");
+        let r = c
+            .query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), params)
+            .await
+            .expect("explain");
+        let plan: serde_json::Value = r.get(0);
+        walk(&plan[0]["Plan"])
+    }
+
+    /// The hot reads (unresolved sessions under the head lock at open/expiry/status change;
+    /// the projection generation of a search) touch a bounded number of rows however much
+    /// finished history the collection retains.
+    #[cfg(feature = "conformance")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hot_reads_do_not_scan_history() {
+        with_pg(|s| async move {
+            let fx = crate::conformance::fixtures::ManagedFixture::create(&s).await;
+            let (t, c) = (fx.tenant.as_str().to_owned(), fx.collection.0);
+            let client = s.client().await.expect("client");
+            client
+                .execute(
+                    "INSERT INTO sessions (tenant_id, collection_id, session_id, kind, \
+                       owner_key_id, lease_generation, fence, baseline_data_generation, \
+                       baseline_access_revision, baseline_roots, opened_at_ms, expires_at_ms, \
+                       status) \
+                     SELECT $1, $2, gen_random_uuid(), 'search', 'k', i, i, 0, 0, '[]', 0, 1, \
+                       CASE WHEN i % 1000 = 0 THEN 'expired' ELSE 'committed' END \
+                     FROM generate_series(1, 20000) i",
+                    &[&t, &c],
+                )
+                .await
+                .expect("sessions");
+            client
+                .execute(
+                    "INSERT INTO projection_generations (tenant_id, collection_id, generation, \
+                       source_revision, status, created_at_ms) \
+                     SELECT $1, $2, i, 0, CASE WHEN i = 20000 THEN 'active' ELSE 'dropped' END, 0 \
+                     FROM generate_series(1, 20000) i",
+                    &[&t, &c],
+                )
+                .await
+                .expect("generations");
+            client
+                .batch_execute("ANALYZE sessions; ANALYZE projection_generations")
+                .await
+                .expect("analyze");
+            let p: [&(dyn ToSql + Sync); 2] = [&t, &c];
+            let unresolved = rows_touched(&s, &sessions_sql(UNRESOLVED_COND), &p).await;
+            assert!(
+                unresolved < 200.0,
+                "unresolved sessions touched {unresolved} rows"
+            );
+            let live = rows_touched(&s, LIVE_GENS_SQL, &p).await;
+            assert!(live < 50.0, "live generations touched {live} rows");
+            let g = 20000i64;
+            let by_key = rows_touched(&s, GEN_BY_KEY_SQL, &[&t, &c, &g]).await;
+            assert!(by_key < 10.0, "generation by key touched {by_key} rows");
+        })
+        .await;
+    }
+
+    /// The service's session deadlines (lock_timeout, statement_timeout,
+    /// idle_in_transaction_session_timeout) surface as retryable `UNAVAILABLE`.
+    #[test]
+    fn session_deadlines_are_unavailable() {
+        for c in [
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::QUERY_CANCELED,
+            SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+        ] {
+            assert_eq!(
+                classify_db_error(Some(&c), None).code,
+                ErrorCode::Unavailable,
+                "{c:?}"
+            );
+        }
+    }
 
     #[test]
     fn exhausted_races_are_unavailable_not_internal() {

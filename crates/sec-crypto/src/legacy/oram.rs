@@ -1,9 +1,11 @@
 //! Legacy private HNSW ORAM v1 and private result ORAM v1 signature messages, and the append
 //! client checkpoint digest v2 (family B; notes 01 §7, §8, §11).
 
+#[cfg(feature = "legacy-vectors")]
 use std::collections::HashSet;
 
 use super::encoding::{LegacyWriter, b64_encode};
+#[cfg(feature = "legacy-vectors")]
 use crate::{CryptoError, Result};
 
 pub const HNSW_MANIFEST_DOMAIN: &str = "qdrant-sec/private-hnsw-oram-manifest-signature/v1";
@@ -149,6 +151,7 @@ impl LegacyResultOramManifest {
 /// Common identity of the v1 per-index messages. `vector_name` is `Some` for HNSW and `None`
 /// for the result ORAM (which has no vector name in any message).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyOramIdentity {
     pub collection_id: String,
     pub vector_name: Option<String>,
@@ -157,6 +160,7 @@ pub struct LegacyOramIdentity {
     pub rk_epoch: u64,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyOramIdentity {
     fn write(&self, w: &mut LegacyWriter) {
         w.str(&self.collection_id);
@@ -169,6 +173,7 @@ impl LegacyOramIdentity {
 
 /// v1 commit (writeback) message for either index kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyOramCommit {
     pub identity: LegacyOramIdentity,
     pub old_epoch: u64,
@@ -181,6 +186,7 @@ pub struct LegacyOramCommit {
     pub signature_key_id: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyOramCommit {
     pub fn signature_message(&self) -> Result<Vec<u8>> {
         if self.old_epoch.checked_add(1) != Some(self.new_epoch) {
@@ -224,6 +230,7 @@ impl LegacyOramCommit {
 
 /// HNSW v1 read-paths authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyHnswReadPaths {
     pub identity: LegacyOramIdentity,
     pub index_epoch: u64,
@@ -235,6 +242,7 @@ pub struct LegacyHnswReadPaths {
     pub signature_key_id: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyHnswReadPaths {
     pub fn signature_message(&self) -> Result<Vec<u8>> {
         let vector_name = self
@@ -277,6 +285,7 @@ impl LegacyHnswReadPaths {
 
 /// Result ORAM v1 read-buckets authorization (repeated ids allowed).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyResultReadBuckets {
     pub identity: LegacyOramIdentity,
     pub index_epoch: u64,
@@ -287,6 +296,7 @@ pub struct LegacyResultReadBuckets {
     pub signature_key_id: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyResultReadBuckets {
     pub fn signature_message(&self) -> Result<Vec<u8>> {
         let mut w = LegacyWriter::family_b(RESULT_READ_BUCKETS_DOMAIN);
@@ -314,6 +324,7 @@ impl LegacyResultReadBuckets {
 
 /// Append client checkpoint digest v2 (the ciphertext bytes are bound only via their hash).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyAppendCheckpoint {
     pub version: u16,
     pub collection_id: String,
@@ -323,6 +334,7 @@ pub struct LegacyAppendCheckpoint {
     pub ciphertext_sha256: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyAppendCheckpoint {
     pub fn digest_message(&self) -> Vec<u8> {
         let mut w = LegacyWriter::family_b(APPEND_CHECKPOINT_DIGEST_DOMAIN);
@@ -340,7 +352,7 @@ impl LegacyAppendCheckpoint {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-vectors"))]
 mod tests {
     use super::*;
 

@@ -43,6 +43,8 @@ struct MemColl {
     owner_requests: BTreeMap<Digest32, logic::OwnerRecord>,
     /// Creation time of each operation (retention).
     op_created: BTreeMap<RequestId, u64>,
+    /// Highest owner record version ever written per logical id (`logic::plan_owner_marks`).
+    owner_marks: BTreeMap<LogicalId, u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +151,17 @@ impl MemState {
 }
 
 impl MemColl {
+    /// Insert or overwrite an operation (`logic::check_op_overwrite`), recording its creation
+    /// time on first insert. Call before mutating anything else for the same request.
+    fn put_op(&mut self, op: OperationRecord, now_ms: u64) -> StoreResult<()> {
+        logic::check_op_overwrite(self.ops.get(&op.request_id), &op)?;
+        self.op_created
+            .entry(op.request_id.clone())
+            .or_insert(now_ms);
+        self.ops.insert(op.request_id.clone(), op);
+        Ok(())
+    }
+
     fn expire_due(&mut self, now_ms: u64) -> u64 {
         let due: Vec<SessionId> = self
             .sessions
@@ -337,8 +350,50 @@ impl MemColl {
         self.leases.values().cloned().collect()
     }
 
+    /// Live generations (not dropped).
     fn gens(&self) -> Vec<ProjectionGeneration> {
-        self.projections.values().cloned().collect()
+        self.projections
+            .values()
+            .filter(|g| g.status != ProjectionStatus::Dropped)
+            .cloned()
+            .collect()
+    }
+
+    fn droppable(&self, now_ms: u64) -> Vec<ProjectionGeneration> {
+        logic::droppable(
+            &self.gens(),
+            self.state.meta.active_projection_generation,
+            &self.leases_vec(),
+            now_ms,
+        )
+    }
+
+    /// Delete (`logic::plan_delete`): mark deleted, revoke leases, claim live generations.
+    fn delete(
+        &mut self,
+        request_id: Option<&RequestId>,
+        now_ms: u64,
+    ) -> StoreResult<DeleteOutcome> {
+        let replayed = logic::plan_delete(&self.state, request_id)?;
+        if !replayed {
+            logic::apply_delete(&mut self.state, request_id, now_ms);
+            self.leases.clear();
+            for g in self.projections.values_mut() {
+                if g.status != ProjectionStatus::Dropped {
+                    g.status = ProjectionStatus::Dropping;
+                }
+            }
+        }
+        Ok(DeleteOutcome {
+            status: self.state.status,
+            replayed,
+            pending_generations: self
+                .projections
+                .values()
+                .filter(|g| g.status == ProjectionStatus::Dropping)
+                .map(|g| g.generation)
+                .collect(),
+        })
     }
 }
 
@@ -372,6 +427,7 @@ impl StateStore for MemStore {
                 leases: BTreeMap::new(),
                 owner_requests: BTreeMap::new(),
                 op_created: BTreeMap::new(),
+                owner_marks: BTreeMap::new(),
             },
         );
         Ok(view)
@@ -427,9 +483,107 @@ impl StateStore for MemStore {
         let mut st = self.lock()?;
         let c = st.coll_mut(tenant, collection)?;
         c.settle(now_ms);
+        if status == CollectionStatus::Deleted {
+            c.state.not_deleted()?;
+            c.delete(None, now_ms)?;
+            return Ok(c.state.view());
+        }
         let target = logic::plan_set_status(&c.state, status, !c.unresolved().is_empty())?;
         c.state.status = target;
         Ok(c.state.view())
+    }
+
+    async fn delete_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        request_id: &RequestId,
+        now_ms: u64,
+    ) -> StoreResult<DeleteOutcome> {
+        let mut st = self.lock()?;
+        let c = st.coll_mut(tenant, collection)?;
+        c.delete(Some(request_id), now_ms)
+    }
+
+    async fn list_deleted_collections(
+        &self,
+        after: Option<CollectionKey>,
+        limit: u32,
+    ) -> StoreResult<Vec<CollectionKey>> {
+        let st = self.lock()?;
+        let mut v: Vec<CollectionKey> = st
+            .collections
+            .iter()
+            .filter(|(_, c)| {
+                c.state.status == CollectionStatus::Deleted && c.state.meta.purged_at_ms.is_none()
+            })
+            .map(|((t, id), _)| CollectionKey {
+                tenant_id: t.clone(),
+                collection_id: *id,
+            })
+            .filter(|k| after.as_ref().is_none_or(|a| k > a))
+            .collect();
+        v.sort();
+        v.truncate(limit as usize);
+        Ok(v)
+    }
+
+    async fn purge_deleted_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        retention: Retention,
+        now_ms: u64,
+    ) -> StoreResult<PurgeReport> {
+        let mut st = self.lock()?;
+        let c = st.coll_mut(tenant, collection)?;
+        if c.state.meta.purged_at_ms.is_some() {
+            return Ok(PurgeReport {
+                rows: 0,
+                purged: true,
+            });
+        }
+        if !logic::purge_due(&c.state, c.gens().len(), &retention, now_ms) {
+            return Ok(PurgeReport::default());
+        }
+        let rows = c.records.values().map(|v| v.len()).sum::<usize>()
+            + c.buckets
+                .values()
+                .flat_map(|i| i.values())
+                .map(|v| v.len())
+                .sum::<usize>()
+            + c.sessions
+                .values()
+                .map(|s| 1 + s.windows.len())
+                .sum::<usize>()
+            + c.staged.values().map(|m| m.len()).sum::<usize>()
+            + c.chunks.len()
+            + c.ops.len()
+            + c.projections.len()
+            + c.exports.len()
+            + c.leases.len()
+            + c.owner_requests.len()
+            + c.owner_marks.len();
+        c.records.clear();
+        c.buckets.clear();
+        c.sessions.clear();
+        c.staged.clear();
+        c.chunks.clear();
+        c.ops.clear();
+        c.op_created.clear();
+        c.projections.clear();
+        c.exports.clear();
+        c.leases.clear();
+        c.owner_requests.clear();
+        c.owner_marks.clear();
+        c.state.meta.purged_at_ms = Some(now_ms);
+        let before = st.outbox.len();
+        st.outbox
+            .retain(|_, o| !(o.tenant_id == *tenant && o.collection_id == *collection));
+        Ok(PurgeReport {
+            rows: (rows + before - st.outbox.len()) as u64,
+            purged: true,
+        })
     }
 
     async fn write_records(
@@ -445,6 +599,9 @@ impl StateStore for MemStore {
             Existing::None => {}
         }
         let plan = logic::plan_write(&c.state, &op, signer)?;
+        let marks = logic::plan_owner_marks(&c.owner_marks, &op.mutations)?;
+        c.put_op(plan.op, op.now_ms)?;
+        c.owner_marks.extend(marks);
         for m in &op.mutations {
             let content = match m {
                 RecordMutation::Put { content, .. } => Some(content.clone()),
@@ -456,10 +613,6 @@ impl StateStore for MemStore {
                 .insert(plan.new_generation, content);
         }
         c.state.head = plan.new_head;
-        c.op_created
-            .entry(op.request_id.clone())
-            .or_insert(op.now_ms);
-        c.ops.insert(op.request_id.clone(), plan.op);
         if let Some(kind) = plan.outbox {
             st.next_outbox += 1;
             let id = st.next_outbox;
@@ -624,6 +777,7 @@ impl StateStore for MemStore {
         Ok(GcReport {
             deleted,
             floor: c.state.meta.record_gc_floor,
+            batches: 0,
         })
     }
 
@@ -636,7 +790,7 @@ impl StateStore for MemStore {
         let mut st = self.lock()?;
         let c = st.coll_mut(tenant, collection)?;
         c.state.not_deleted()?;
-        c.expire_due(now_ms);
+        c.settle(now_ms);
         let pinned = logic::pinning_sessions(&c.all_sessions());
         let h = logic::bucket_horizon(&c.state, &c.leases_vec(), &pinned, now_ms);
         let mut deleted = 0u64;
@@ -655,14 +809,21 @@ impl StateStore for MemStore {
         Ok(GcReport {
             deleted,
             floor: c.state.meta.bucket_gc_floor,
+            batches: 0,
         })
     }
 
-    async fn register_writer(&self, key_id: &KeyId, key_epoch: KeyEpoch) -> StoreResult<u32> {
+    async fn register_writer_above(
+        &self,
+        key_id: &KeyId,
+        key_epoch: KeyEpoch,
+        floor: u32,
+    ) -> StoreResult<u32> {
         let mut st = self.lock()?;
         let k = st.keys.entry((key_id.clone(), key_epoch)).or_default();
         let we = k
             .max_writer
+            .max(floor)
             .checked_add(1)
             .ok_or_else(|| err::budget("writer epochs exhausted"))?;
         k.max_writer = we;
@@ -784,6 +945,7 @@ impl StateStore for MemStore {
         logic::check_live(s, fence, now_ms)?;
         let expires = logic::now_plus(now_ms, ttl_ms, self.cfg.max_session_ttl_ms)?;
         let s = c.sessions.get_mut(session).ok_or_else(SecError::internal)?;
+        s.opened_at_ms = now_ms;
         s.expires_at_ms = expires;
         Ok(s.clone())
     }
@@ -803,13 +965,19 @@ impl StateStore for MemStore {
             ),
             _ => Vec::new(),
         };
-        match logic::plan_window(&c.state, &s, &prior, &input)? {
+        let decision = logic::plan_window(&c.state, &s, &prior, &input)?;
+        let lease = logic::progress_lease(&s, input.now_ms);
+        let s = c
+            .sessions
+            .get_mut(&input.session_id)
+            .ok_or_else(SecError::internal)?;
+        if let Some((start, expires)) = lease {
+            s.opened_at_ms = start;
+            s.expires_at_ms = expires;
+        }
+        match decision {
             WindowDecision::Existing(r) => Ok(r),
             WindowDecision::Insert(stored, r) => {
-                let s = c
-                    .sessions
-                    .get_mut(&input.session_id)
-                    .ok_or_else(SecError::internal)?;
                 s.windows.push(stored);
                 s.windows.sort_by_key(|w| w.window.seq);
                 Ok(r)
@@ -860,7 +1028,7 @@ impl StateStore for MemStore {
         session: &SessionId,
         seq: u32,
     ) -> StoreResult<ReadWindowResponse> {
-        let (window, baseline, incarnation, layout) = {
+        let (window, transcript, baseline, incarnation, layout) = {
             let st = self.lock()?;
             let c = st.coll(tenant, collection)?;
             c.state.not_deleted()?;
@@ -872,8 +1040,15 @@ impl StateStore for MemStore {
                 .ok_or_else(|| err::not_found("window not recorded"))?;
             let layouts = index_layouts(&c.state.manifest.manifest)?;
             let layout = find_layout(&layouts, &w.window.index)?.clone();
+            let group = match &s.kind {
+                SessionKind::Recovery {
+                    original_session_id,
+                } => c.group(original_session_id),
+                _ => Vec::new(),
+            };
             (
                 w.window.clone(),
+                logic::session_transcript(s, &group),
                 s.baseline_access_revision,
                 c.state.head().incarnation_id,
                 layout,
@@ -885,6 +1060,7 @@ impl StateStore for MemStore {
             collection,
             session,
             window,
+            &transcript,
             baseline,
             incarnation,
             &layout,
@@ -901,10 +1077,7 @@ impl StateStore for MemStore {
         match logic::plan_prepare(&c.state, &s, existing.as_ref(), &input)? {
             None => existing.ok_or_else(SecError::internal),
             Some(op) => {
-                c.op_created
-                    .entry(op.request_id.clone())
-                    .or_insert(input.now_ms);
-                c.ops.insert(op.request_id.clone(), op.clone());
+                c.put_op(op.clone(), input.now_ms)?;
                 let s = c
                     .sessions
                     .get_mut(&input.session_id)
@@ -937,6 +1110,14 @@ impl StateStore for MemStore {
             })
             .unwrap_or_default();
         let decision = logic::plan_stage(&c.state, &s, &transcript, chunk, &staged_ids, &input)?;
+        if let Some((start, expires)) = logic::progress_lease(&s, input.now_ms) {
+            let s = c
+                .sessions
+                .get_mut(&input.session_id)
+                .ok_or_else(SecError::internal)?;
+            s.opened_at_ms = start;
+            s.expires_at_ms = expires;
+        }
         if let StageDecision::Insert { digest } = decision {
             let m = c.staged.entry(input.session_id).or_default();
             for b in &input.buckets {
@@ -993,6 +1174,7 @@ impl StateStore for MemStore {
         };
         let lookup = |i: &IndexName, id: u64| c.bucket_at(i, id, head_rev).map(|b| b.node_hash);
         let plan = logic::plan_commit(&ctx, &lookup, signer)?;
+        logic::check_op_overwrite(c.ops.get(&plan.op.request_id), &plan.op)?;
         // Apply (step 8).
         for (index, b) in plan.buckets {
             c.buckets
@@ -1021,10 +1203,7 @@ impl StateStore for MemStore {
                 gs.status = SessionStatus::Recovered;
             }
         }
-        c.op_created
-            .entry(plan.op.request_id.clone())
-            .or_insert(input.now_ms);
-        c.ops.insert(plan.op.request_id.clone(), plan.op);
+        c.put_op(plan.op, input.now_ms)?;
         if let Some(sess) = c.sessions.get_mut(&s.session_id) {
             sess.status = SessionStatus::Committed;
         }
@@ -1101,9 +1280,12 @@ impl StateStore for MemStore {
             return Ok(AbandonOutcome {
                 abandoned: 0,
                 status: c.state.status,
+                revealed: Vec::new(),
             });
         }
-        let (ids, status) = logic::plan_abandon(&c.state, &c.all_sessions(), &input)?;
+        let all = c.all_sessions();
+        let (ids, status) = logic::plan_abandon(&c.state, &all, &input)?;
+        let revealed = logic::abandoned_windows(&all, &ids);
         c.owner_requests.insert(
             input.owner_request.digest,
             logic::OwnerRecord {
@@ -1128,6 +1310,7 @@ impl StateStore for MemStore {
         Ok(AbandonOutcome {
             abandoned: ids.len() as u64,
             status,
+            revealed,
         })
     }
 
@@ -1162,14 +1345,11 @@ impl StateStore for MemStore {
             Existing::None => {}
         }
         let plan = logic::plan_rotate(&c.state, &input, signer)?;
+        c.put_op(plan.op, input.now_ms)?;
         c.state.manifest = plan.manifest;
         c.state.manifest_digest = plan.manifest_digest;
         c.state.policy_digest = plan.policy_digest;
         c.state.head = plan.new_head;
-        c.op_created
-            .entry(plan.op.request_id.clone())
-            .or_insert(input.now_ms);
-        c.ops.insert(plan.op.request_id.clone(), plan.op);
         let _ = plan.new_generation;
         Ok(plan.receipt)
     }
@@ -1214,7 +1394,8 @@ impl StateStore for MemStore {
         ) {
             return Ok(());
         }
-        let ok = logic::droppable(&c.gens(), &c.leases_vec(), now_ms)
+        let ok = c
+            .droppable(now_ms)
             .iter()
             .any(|d| d.generation == generation);
         if !ok {
@@ -1276,7 +1457,8 @@ impl StateStore for MemStore {
     ) -> StoreResult<ProjectionGeneration> {
         let mut st = self.lock()?;
         let c = st.coll_mut(tenant, collection)?;
-        let g = logic::plan_register_projection(&c.state, &c.gens(), source_revision, now_ms)?;
+        let max = c.projections.keys().next_back().copied();
+        let g = logic::plan_register_projection(&c.state, max, source_revision, now_ms)?;
         c.projections.insert(g.generation, g.clone());
         Ok(g)
     }
@@ -1341,6 +1523,38 @@ impl StateStore for MemStore {
         Ok(st.coll(tenant, collection)?.gens())
     }
 
+    async fn get_projection_generation(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<ProjectionGeneration>> {
+        let st = self.lock()?;
+        Ok(st
+            .coll(tenant, collection)?
+            .projections
+            .get(&generation)
+            .cloned())
+    }
+
+    async fn projection_generation_owner(
+        &self,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<GenerationOwner>> {
+        let st = self.lock()?;
+        Ok(st
+            .collections
+            .iter()
+            .find(|((_, id), _)| id == collection)
+            .map(|((t, _), c)| GenerationOwner {
+                tenant_id: t.clone(),
+                deleted: c.state.status == CollectionStatus::Deleted,
+                active: c.state.meta.active_projection_generation,
+                generation: c.projections.get(&generation).cloned(),
+            }))
+    }
+
     async fn droppable_projection_generations(
         &self,
         tenant: &TenantId,
@@ -1349,7 +1563,7 @@ impl StateStore for MemStore {
     ) -> StoreResult<Vec<ProjectionGeneration>> {
         let st = self.lock()?;
         let c = st.coll(tenant, collection)?;
-        Ok(logic::droppable(&c.gens(), &c.leases_vec(), now_ms))
+        Ok(c.droppable(now_ms))
     }
 
     async fn mark_projection_dropped(
@@ -1369,7 +1583,7 @@ impl StateStore for MemStore {
             return Ok(());
         }
         let ok = g.status == ProjectionStatus::Dropping
-            || logic::droppable(&c.gens(), &c.leases_vec(), now_ms)
+            || c.droppable(now_ms)
                 .iter()
                 .any(|d| d.generation == generation);
         if !ok {
@@ -1648,6 +1862,7 @@ pub(crate) async fn build_window_response<S: StateStore + ?Sized>(
     collection: &CollectionId,
     session: &SessionId,
     window: RecordedWindow,
+    transcript: &[RecordedWindow],
     baseline: u64,
     incarnation: sec_protocol::ids::IncarnationId,
     layout: &crate::layout::IndexLayout,
@@ -1655,13 +1870,33 @@ pub(crate) async fn build_window_response<S: StateStore + ?Sized>(
     let h = layout.params.tree_height;
     let union = merkle::union_of_paths(&window.leaves, h).map_err(SecError::from)?;
     let frontier_ids = merkle::frontier(&union, h);
-    let buckets = store
-        .read_buckets(tenant, collection, &window.index, baseline, &union)
-        .await?;
+    // Buckets an earlier window of the same transcript and index already served are elided
+    // (spec §14.1): the client keeps their verified ciphertext hashes for the Merkle check.
+    // The set depends on the recorded leaves only, which the server already knows, so the
+    // response shape still carries nothing beyond the leaves.
+    let mut served = std::collections::BTreeSet::new();
+    for w in transcript
+        .iter()
+        .filter(|w| w.seq < window.seq && w.index == window.index)
+    {
+        served.extend(merkle::union_of_paths(&w.leaves, h).map_err(SecError::from)?);
+    }
+    let send: Vec<u64> = union
+        .iter()
+        .copied()
+        .filter(|b| !served.contains(b))
+        .collect();
+    let buckets = if send.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .read_buckets(tenant, collection, &window.index, baseline, &send)
+            .await?
+    };
     let frontier = store
         .node_hashes(tenant, collection, &window.index, baseline, &frontier_ids)
         .await?;
-    if buckets.len() != union.len() || frontier.len() != frontier_ids.len() {
+    if buckets.len() != send.len() || frontier.len() != frontier_ids.len() {
         return Err(err::integrity("bucket version missing"));
     }
     Ok(ReadWindowResponse {
@@ -1678,4 +1913,39 @@ pub(crate) async fn build_window_response<S: StateStore + ?Sized>(
             .map(|(bucket_id, hash)| FrontierHash { bucket_id, hash })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(digest: u8, status: OperationStatus) -> OperationRecord {
+        OperationRecord {
+            request_id: RequestId::new("r1").expect("id"),
+            request_digest: Digest32([digest; 32]),
+            operation: sec_protocol::profile::Operation::WriteRecords,
+            status,
+            session_id: None,
+            receipt: None,
+            prepared_binding: None,
+            acked: false,
+            ack_checkpoint: None,
+        }
+    }
+
+    /// An operation row is only ever overwritten by the same request: another digest under the
+    /// same request id is `ReplayConflict` and leaves the row as it was (the PostgreSQL store
+    /// refuses the same way instead of silently skipping the update).
+    #[test]
+    fn put_op_refuses_another_digest() {
+        let mut ops = BTreeMap::new();
+        let a = op(1, OperationStatus::Prepared);
+        assert!(logic::check_op_overwrite(ops.get(&a.request_id), &a).is_ok());
+        ops.insert(a.request_id.clone(), a.clone());
+        let same = op(1, OperationStatus::Committed);
+        assert!(logic::check_op_overwrite(ops.get(&a.request_id), &same).is_ok());
+        let other = op(2, OperationStatus::Committed);
+        let e = logic::check_op_overwrite(ops.get(&a.request_id), &other).expect_err("refused");
+        assert_eq!(e.code, sec_protocol::ErrorCode::ReplayConflict);
+    }
 }

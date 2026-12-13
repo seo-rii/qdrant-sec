@@ -654,13 +654,7 @@ pub async fn lease_protected_record_gc(b: Arc<dyn Backend>) {
             .await,
         "gc 1",
     );
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 1,
-            floor: 2
-        }
-    );
+    assert_eq!((gc.deleted, gc.floor), (1, 2));
     assert_eq!(
         scan_all(&*s, &fx, 2).await,
         pairs(&[("a", "v2"), ("b", "v1")])
@@ -679,13 +673,7 @@ pub async fn lease_protected_record_gc(b: Arc<dyn Backend>) {
             .await,
         "gc 2",
     );
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 3,
-            floor: 4
-        }
-    );
+    assert_eq!((gc.deleted, gc.floor), (3, 4));
     expect_code(
         s.scan_records(&fx.tenant, &fx.collection, 2, None, 10)
             .await,
@@ -717,12 +705,76 @@ pub async fn lease_protected_record_gc(b: Arc<dyn Backend>) {
             .await,
         "gc 3",
     );
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 0,
-            floor: 4
+    assert_eq!((gc.deleted, gc.floor), (0, 4));
+}
+
+/// client_ckks_storage owner version marks: a record's owner version must be above every
+/// version ever written for its id, also after the id was deleted and its versions collected
+/// (before the fix the service compared only with the record at the head, and a deleted id had
+/// none, so an old owner-signed record could be written back). Versions above `i64::MAX` keep
+/// their order.
+pub async fn owner_version_marks_survive_delete_and_gc(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let put = |req: &str, id: &str, v: u64| {
+        let mut op = fx.put(req, None, &[(id, "en")], T0);
+        op.request_digest = dg(&format!("owner-put|{req}|{id}|{v}"));
+        for m in &mut op.mutations {
+            if let RecordMutation::Put { content, .. } = m {
+                content.owner_version = Some(v);
+            }
         }
+        op
+    };
+    ok(s.write_records(put("w1", "a", 10), &fx.signer).await, "v10");
+    expect_code(
+        s.write_records(put("w2", "a", 10), &fx.signer).await,
+        StaleRevision,
+        "same version again",
+    );
+    ok(
+        s.write_records(put("w1", "a", 10), &fx.signer).await,
+        "exact retry of the committed write",
+    );
+    ok(s.write_records(put("w3", "a", 11), &fx.signer).await, "v11");
+    ok(
+        s.write_records(fx.delete("d1", None, &["a"], T0), &fx.signer)
+            .await,
+        "delete",
+    );
+    ok(
+        s.gc_record_versions(&fx.tenant, &fx.collection, T0 + 60 * MIN)
+            .await,
+        "gc",
+    );
+    let lookup = ok(
+        s.get_records(&fx.tenant, &fx.collection, &[lid("a")], None)
+            .await,
+        "lookup",
+    );
+    assert!(lookup.found.is_empty(), "deleted");
+    for (req, v) in [("w4", 10), ("w5", 11)] {
+        expect_code(
+            s.write_records(put(req, "a", v), &fx.signer).await,
+            StaleRevision,
+            "an old version after the delete",
+        );
+    }
+    ok(s.write_records(put("w6", "a", 12), &fx.signer).await, "v12");
+    // The bigint encoding keeps u64 order above i64::MAX.
+    ok(
+        s.write_records(put("w7", "b", u64::MAX - 1), &fx.signer)
+            .await,
+        "huge",
+    );
+    expect_code(
+        s.write_records(put("w8", "b", 5), &fx.signer).await,
+        StaleRevision,
+        "below a huge version",
+    );
+    ok(
+        s.write_records(put("w9", "b", u64::MAX), &fx.signer).await,
+        "max",
     );
 }
 
@@ -860,6 +912,34 @@ pub async fn nonce_ranges_survive_restart(b: Arc<dyn Backend>) {
     );
     let other = ok(s2.register_writer(&key, KeyEpoch(2)).await, "other epoch");
     assert_eq!(other, 1, "epochs of another key epoch are independent");
+}
+
+/// `register_writer_above` skips past an epoch used outside the database (the service's nonce
+/// floor after a restore) and stays monotonic for plain registrations.
+pub async fn writer_epoch_above_floor(b: Arc<dyn Backend>) {
+    let key = kid("tenant-a/managed-floor");
+    let ep = KeyEpoch(1);
+    let s = store(&b).await;
+    let w1 = ok(s.register_writer(&key, ep).await, "writer 1");
+    assert_eq!(w1, 1);
+    let w2 = ok(s.register_writer_above(&key, ep, 10).await, "above floor");
+    assert_eq!(w2, 11, "strictly above the floor");
+    let w3 = ok(
+        s.register_writer_above(&key, ep, 5).await,
+        "floor below stored",
+    );
+    assert_eq!(w3, 12, "strictly above the stored maximum");
+    let w4 = ok(s.register_writer(&key, ep).await, "plain");
+    assert_eq!(w4, 13);
+    let l = ok(s.reserve_nonces(&key, ep, w2, 4).await, "reserve");
+    assert_eq!((l.writer_epoch, l.next, l.end), (11, 0, 4));
+    let u = ok(s.nonce_usage(&key, ep).await, "usage");
+    assert_eq!(u.max_writer_epoch, 13);
+    expect_code(
+        s.register_writer_above(&key, ep, u32::MAX).await,
+        BudgetExceeded,
+        "writer epochs exhausted",
+    );
 }
 
 pub async fn nonce_budget_exhaustion(b: Arc<dyn Backend>) {
@@ -1136,13 +1216,18 @@ pub async fn projection_generations(b: Arc<dyn Backend>) {
     ok(s.mark_projection_dropped(t, c, 1, T0).await, "drop retry");
     let list = ok(s.list_projection_generations(t, c).await, "list");
     let st: Vec<(u64, ProjectionStatus)> = list.iter().map(|g| (g.generation, g.status)).collect();
+    // Listing returns live generations only; a dropped one is still found by key.
     assert_eq!(
         st,
-        vec![
-            (1, ProjectionStatus::Dropped),
-            (2, ProjectionStatus::Active),
-            (3, ProjectionStatus::Ready)
-        ]
+        vec![(2, ProjectionStatus::Active), (3, ProjectionStatus::Ready)]
+    );
+    assert_eq!(
+        ok(s.get_projection_generation(t, c, 1).await, "get dropped").map(|g| g.status),
+        Some(ProjectionStatus::Dropped)
+    );
+    assert_eq!(
+        ok(s.get_projection_generation(t, c, 7).await, "get missing"),
+        None
     );
     expect_code(
         s.register_projection_generation(t, c, 99, T0).await,
@@ -1155,6 +1240,271 @@ pub async fn projection_generations(b: Arc<dyn Backend>) {
             .await,
         UnsupportedCapability,
         "ids_hidden projection",
+    );
+}
+
+/// Deleting a collection claims its projection generations for dropping in the same step; an
+/// exact retry of the delete is answered again; once every generation is dropped and the
+/// retention has passed, the purge removes the collection's data and keeps the tombstone.
+pub async fn delete_lifecycle_and_purge(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let (t, c) = (&fx.tenant, &fx.collection);
+    ok(
+        s.write_records(fx.put("d1", None, &[("a", "en")], T0), &fx.signer)
+            .await,
+        "write",
+    );
+    ok(s.register_projection_generation(t, c, 1, T0).await, "g1");
+    ok(s.mark_projection_ready(t, c, 1, 1).await, "ready 1");
+    ok(
+        s.activate_projection_generation(t, c, 1, None, T0).await,
+        "activate 1",
+    );
+    ok(s.register_projection_generation(t, c, 1, T0).await, "g2");
+    ok(
+        s.acquire_read_lease(AcquireLeaseInput {
+            tenant_id: t.clone(),
+            collection_id: *c,
+            purpose: LeasePurpose::Projection { generation: 1 },
+            data_generation: Some(1),
+            ttl_ms: MIN,
+            now_ms: T0,
+        })
+        .await,
+        "lease",
+    );
+
+    let del = ok(
+        s.delete_collection(t, c, &rid("delete-1"), T0 + 1).await,
+        "delete",
+    );
+    assert_eq!(
+        (del.status, del.replayed, del.pending_generations.clone()),
+        (CollectionStatus::Deleted, false, vec![1, 2])
+    );
+    let again = ok(
+        s.delete_collection(t, c, &rid("delete-1"), T0 + 2).await,
+        "delete retry",
+    );
+    assert_eq!(
+        (again.status, again.replayed, again.pending_generations),
+        (CollectionStatus::Deleted, true, vec![1, 2])
+    );
+    expect_code(
+        s.delete_collection(t, c, &rid("delete-2"), T0 + 2).await,
+        NotFound,
+        "another delete",
+    );
+    expect_code(
+        s.set_collection_status(t, c, CollectionStatus::Deleted, T0 + 2)
+            .await,
+        NotFound,
+        "status delete of a deleted collection",
+    );
+    expect_code(s.get_collection(t, c).await, NotFound, "get");
+    let key = CollectionKey {
+        tenant_id: t.clone(),
+        collection_id: *c,
+    };
+    assert!(ok(s.list_deleted_collections(None, 100).await, "list deleted").contains(&key));
+    let owner = ok(s.projection_generation_owner(c, 1).await, "owner").expect("owner");
+    assert_eq!(
+        (
+            &owner.tenant_id,
+            owner.deleted,
+            owner.active,
+            owner.generation.map(|g| g.status)
+        ),
+        (t, true, None, Some(ProjectionStatus::Dropping))
+    );
+    assert_eq!(
+        ok(
+            s.projection_generation_owner(&CollectionId::new_random(), 1)
+                .await,
+            "unknown owner"
+        ),
+        None
+    );
+
+    let retention = Retention {
+        history_ms: 60 * MIN,
+    };
+    let later = T0 + 1 + retention.history_ms;
+    assert_eq!(
+        ok(
+            s.purge_deleted_collection(t, c, retention, later).await,
+            "purge with live generations"
+        ),
+        PurgeReport::default()
+    );
+    ok(s.mark_projection_dropped(t, c, 1, T0 + 3).await, "drop 1");
+    ok(s.mark_projection_dropped(t, c, 2, T0 + 3).await, "drop 2");
+    assert!(ok(s.list_projection_generations(t, c).await, "live after drop").is_empty());
+    assert_eq!(
+        ok(
+            s.purge_deleted_collection(t, c, retention, later - 1).await,
+            "purge before retention"
+        ),
+        PurgeReport::default()
+    );
+    let mut rows = 0;
+    for _ in 0..100 {
+        let r = ok(
+            s.purge_deleted_collection(t, c, retention, later).await,
+            "purge",
+        );
+        rows += r.rows;
+        if r.purged {
+            break;
+        }
+    }
+    assert!(rows > 0, "purged rows");
+    assert_eq!(
+        ok(
+            s.purge_deleted_collection(t, c, retention, later).await,
+            "purge again"
+        ),
+        PurgeReport {
+            rows: 0,
+            purged: true
+        }
+    );
+    assert!(!ok(s.list_deleted_collections(None, 100).await, "list deleted").contains(&key));
+    let owner = ok(s.projection_generation_owner(c, 1).await, "owner").expect("tombstone");
+    assert!(owner.deleted && owner.generation.is_none());
+    // The id stays taken.
+    expect_code(
+        s.create_collection(fx.create_input()).await,
+        AlreadyExists,
+        "recreate",
+    );
+
+    // An administrative delete has the same effects; deleted collections are listed in
+    // (tenant, collection) order, one page after the other.
+    let fx2 = ManagedFixture::create(&*s).await;
+    ok(
+        s.register_projection_generation(&fx2.tenant, &fx2.collection, 0, T0)
+            .await,
+        "fx2 g1",
+    );
+    let fx3 = ManagedFixture::create(&*s).await;
+    for f in [&fx2, &fx3] {
+        ok(
+            s.set_collection_status(&f.tenant, &f.collection, CollectionStatus::Deleted, T0)
+                .await,
+            "status delete",
+        );
+    }
+    let st: Vec<ProjectionStatus> = ok(
+        s.list_projection_generations(&fx2.tenant, &fx2.collection)
+            .await,
+        "fx2 gens",
+    )
+    .iter()
+    .map(|g| g.status)
+    .collect();
+    assert_eq!(st, vec![ProjectionStatus::Dropping]);
+    let mut want: Vec<CollectionKey> = [&fx2, &fx3]
+        .iter()
+        .map(|f| CollectionKey {
+            tenant_id: f.tenant.clone(),
+            collection_id: f.collection,
+        })
+        .collect();
+    want.sort();
+    let first = ok(s.list_deleted_collections(None, 1).await, "page 1");
+    let second = ok(
+        s.list_deleted_collections(first.last().cloned(), 10).await,
+        "page 2",
+    );
+    assert_eq!(first, want[..1].to_vec());
+    assert_eq!(second, want[1..].to_vec());
+}
+
+/// A `building` or `ready` generation below the active one lost its build (or its builder
+/// died): it is droppable like a retired one, unless a live projection lease holds it.
+pub async fn losing_builds_are_droppable(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let (t, c) = (&fx.tenant, &fx.collection);
+    ok(
+        s.write_records(fx.put("l1", None, &[("a", "en")], T0), &fx.signer)
+            .await,
+        "write",
+    );
+    ok(
+        s.register_projection_generation(t, c, 1, T0).await,
+        "g1 building",
+    );
+    ok(s.register_projection_generation(t, c, 1, T0).await, "g2");
+    ok(s.mark_projection_ready(t, c, 2, 1).await, "g2 ready");
+    ok(s.register_projection_generation(t, c, 1, T0).await, "g3");
+    ok(s.mark_projection_ready(t, c, 3, 1).await, "g3 ready");
+    let gens = |v: Vec<ProjectionGeneration>| v.iter().map(|g| g.generation).collect::<Vec<_>>();
+    // Nothing is active yet: no build has lost.
+    assert!(ok(s.droppable_projection_generations(t, c, T0).await, "none").is_empty());
+    ok(
+        s.activate_projection_generation(t, c, 3, None, T0).await,
+        "activate 3",
+    );
+    ok(
+        s.register_projection_generation(t, c, 1, T0).await,
+        "g4 building",
+    );
+    assert_eq!(
+        gens(ok(
+            s.droppable_projection_generations(t, c, T0).await,
+            "losers"
+        )),
+        vec![1, 2]
+    );
+    let lease = ok(
+        s.acquire_read_lease(AcquireLeaseInput {
+            tenant_id: t.clone(),
+            collection_id: *c,
+            purpose: LeasePurpose::Projection { generation: 2 },
+            data_generation: Some(1),
+            ttl_ms: MIN,
+            now_ms: T0,
+        })
+        .await,
+        "lease on a loser",
+    );
+    assert_eq!(
+        gens(ok(
+            s.droppable_projection_generations(t, c, T0).await,
+            "leased"
+        )),
+        vec![1]
+    );
+    expect_code(
+        s.begin_drop_projection(t, c, 2, T0).await,
+        Unavailable,
+        "leased loser",
+    );
+    expect_code(
+        s.begin_drop_projection(t, c, 4, T0).await,
+        Unavailable,
+        "newer build",
+    );
+    ok(s.begin_drop_projection(t, c, 1, T0).await, "claim loser");
+    ok(s.mark_projection_dropped(t, c, 1, T0).await, "drop loser");
+    ok(s.release_read_lease(t, c, lease.lease_id).await, "release");
+    ok(
+        s.mark_projection_dropped(t, c, 2, T0).await,
+        "drop ready loser",
+    );
+    let live: Vec<(u64, ProjectionStatus)> = ok(s.list_projection_generations(t, c).await, "list")
+        .iter()
+        .map(|g| (g.generation, g.status))
+        .collect();
+    assert_eq!(
+        live,
+        vec![
+            (3, ProjectionStatus::Active),
+            (4, ProjectionStatus::Building)
+        ]
     );
 }
 
@@ -1525,6 +1875,43 @@ pub async fn abort_rules(b: Arc<dyn Backend>) {
     assert_eq!(head_of(&*s, &t, &c).await, fx.head);
 }
 
+/// Lease renewal by progress: every accepted read window (exact retries included) restarts
+/// the session's lease for its own TTL, so a long search outlives its first lease while it
+/// makes progress; a session still expires one TTL after its last request.
+pub async fn reads_renew_the_session_lease(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = PrivateFixture::loaded(&*s).await;
+    let (t, c) = (fx.tenant.clone(), fx.collection);
+    let now = T0 + MIN;
+    let g = fx.open(&*s, SessionKind::Search, now).await;
+    assert_eq!(g.expires_at_unix_ms, now + 10 * MIN);
+    let input = |seq: u32, at: u64| fx.window_input(g.session_id, g.fence, seq, at);
+    ok(
+        s.record_read_window(input(0, now + 9 * MIN)).await,
+        "window 0",
+    );
+    let rec = ok(s.get_session(&t, &c, &g.session_id).await, "session");
+    assert_eq!(rec.expires_at_ms, now + 19 * MIN);
+    // Past the first lease, inside the renewed one.
+    ok(
+        s.record_read_window(input(1, now + 15 * MIN)).await,
+        "window 1",
+    );
+    // An exact retry renews as well.
+    ok(
+        s.record_read_window(input(1, now + 24 * MIN)).await,
+        "window 1 retry",
+    );
+    let rec = ok(s.get_session(&t, &c, &g.session_id).await, "session");
+    assert_eq!(rec.expires_at_ms, now + 34 * MIN);
+    // Without progress the session expires one TTL after its last request.
+    expect_code(
+        s.record_read_window(input(2, now + 34 * MIN)).await,
+        LeaseFenced,
+        "expired after the renewed lease",
+    );
+}
+
 pub async fn window_idempotency_and_shape(b: Arc<dyn Backend>) {
     let s = store(&b).await;
     let fx = PrivateFixture::loaded(&*s).await;
@@ -1630,6 +2017,11 @@ pub async fn load_window_verifies_against_head(b: Arc<dyn Backend>) {
     let g = fx.open(&*s, SessionKind::Search, T0 + 2 * MIN).await;
     assert_eq!(g.baseline_revision, 2);
     let windows = fx.record(&*s, &g, 0..WINDOWS, T0 + 2 * MIN).await;
+    // Buckets already served by an earlier window of the same index are elided; the rest
+    // of each union is filled in from what was served before and must verify.
+    let mut served: std::collections::BTreeMap<_, std::collections::BTreeMap<u64, BucketWire>> =
+        std::collections::BTreeMap::new();
+    let mut elided = 0usize;
     for w in &windows {
         let resp = ok(
             s.load_window(&fx.tenant, &fx.collection, &g.session_id, w.seq)
@@ -1641,19 +2033,32 @@ pub async fn load_window_verifies_against_head(b: Arc<dyn Backend>) {
         assert_eq!(resp.index, w.index);
         let l = fx.layout(&w.index);
         let root = fx.head.root(&w.index).copied().expect("root");
+        let union = merkle::union_of_paths(&w.leaves, l.params.tree_height).expect("union");
+        let seen = served.entry(w.index.clone()).or_default();
+        let fresh: Vec<u64> = union
+            .iter()
+            .copied()
+            .filter(|b| !seen.contains_key(b))
+            .collect();
+        let sent: Vec<u64> = resp.buckets.iter().map(|b| b.bucket_id).collect();
+        assert_eq!(sent, fresh, "exactly the buckets not served before");
+        elided += union.len() - fresh.len();
+        for bw in &resp.buckets {
+            assert_eq!(&fx.model[&w.index][&bw.bucket_id], bw, "bucket content");
+            seen.insert(bw.bucket_id, bw.clone());
+        }
+        let full: Vec<BucketWire> = union.iter().map(|b| seen[b].clone()).collect();
         merkle::verify_window(
             &w.index,
             l.params.tree_height,
             &w.leaves,
-            &resp.buckets,
+            &full,
             &resp.frontier,
             &root,
         )
         .expect("window verifies against the head root");
-        for bw in &resp.buckets {
-            assert_eq!(&fx.model[&w.index][&bw.bucket_id], bw, "bucket content");
-        }
     }
+    assert!(elided > 0, "later windows elide buckets already served");
     expect_code(
         s.load_window(&fx.tenant, &fx.collection, &g.session_id, 7)
             .await,
@@ -2351,13 +2756,7 @@ pub async fn ack_rules_and_bucket_gc(b: Arc<dyn Backend>) {
     fx.apply(&pc);
     let cp1 = pc.binding.checkpoint_commitment;
     let gc = ok(s.gc_bucket_versions(&t, &c, T0).await, "gc before ack");
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 0,
-            floor: 0
-        }
-    );
+    assert_eq!((gc.deleted, gc.floor), (0, 0));
 
     expect_code(
         s.ack_operation(&t, &c, &d1, None, T0).await,
@@ -2386,13 +2785,7 @@ pub async fn ack_rules_and_bucket_gc(b: Arc<dyn Backend>) {
         s.gc_bucket_versions(&t, &c, T0 + MIN).await,
         "gc before second ack",
     );
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 0,
-            floor: 1
-        }
-    );
+    assert_eq!((gc.deleted, gc.floor), (0, 1));
     ok(
         s.read_buckets(&t, &c, &idx("hnsw"), 1, &[0, 1, 2]).await,
         "revision 1 retained until the ack",
@@ -2434,13 +2827,7 @@ pub async fn ack_rules_and_bucket_gc(b: Arc<dyn Backend>) {
         "gc after ack",
     );
     // hnsw: all 7 buckets rewritten; result: union of leaves 1, 2 = 5 buckets.
-    assert_eq!(
-        gc,
-        GcReport {
-            deleted: 12,
-            floor: 2
-        }
-    );
+    assert_eq!((gc.deleted, gc.floor), (12, 2));
     expect_code(
         s.read_buckets(&t, &c, &idx("hnsw"), 1, &[0]).await,
         StaleRevision,
@@ -2926,6 +3313,16 @@ pub async fn recovery_of_windowless_original(b: Arc<dyn Backend>) {
     let mut transcript = w;
     transcript.extend(fx.record(&*s, &r2, 2..WINDOWS, now).await);
     let gd = sign::signed_session_grant_digest(&fx.signer.sign_grant(r2.clone()));
+    // A recovery session whose grant digest was never recorded (the service stopped between
+    // the open and recording the grant, so the grant never left it) accepts no commit, not
+    // even one naming the right grant.
+    let unrecorded = fx.plan_search(&r2, "q1", &transcript, Some(gd), 3);
+    expect_code(
+        s.commit_private(fx.commit_input(&unrecorded, true, now), &fx.signer)
+            .await,
+        LeaseFenced,
+        "recovery commit without a recorded grant",
+    );
     ok(
         s.set_session_grant_digest(&t, &c, &r2.session_id, gd).await,
         "grant digest",
@@ -3023,6 +3420,55 @@ pub async fn open_is_idempotent_per_request(b: Arc<dyn Backend>) {
     );
 }
 
+/// Lease renewal (by progress or explicit) does not change the session's grant: an idempotent
+/// re-open after the session made progress gets the identical grant, so the grant digest the
+/// service recorded at the first open is accepted again. Before the fix the grant carried the
+/// renewed lease end, the re-signed grant had another digest and the re-open failed with
+/// `REPLAY_CONFLICT` for the rest of the lease.
+pub async fn reopen_after_renewal_keeps_the_grant(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = PrivateFixture::loaded(&*s).await;
+    let (t, c) = (fx.tenant.clone(), fx.collection);
+    let now = T0 + MIN;
+    let mut input = fx.open_input(SessionKind::Search, now);
+    input.request_id = Some(rid("renewed-open"));
+    let g1 = ok(s.open_session(input.clone()).await, "open");
+    ok(
+        s.set_session_grant_digest(&t, &c, &g1.session_id, dg("grant-1"))
+            .await,
+        "record grant digest",
+    );
+    ok(
+        s.record_read_window(fx.window_input(g1.session_id, g1.fence, 0, now + MIN))
+            .await,
+        "window 0 renews the lease",
+    );
+    ok(
+        s.renew_session(&t, &c, &g1.session_id, g1.fence, 10 * MIN, now + 2 * MIN)
+            .await,
+        "explicit renewal",
+    );
+    let rec = session_of(&*s, &fx, &g1.session_id).await;
+    assert!(rec.expires_at_ms > g1.expires_at_unix_ms, "the lease moved");
+    let mut again = input.clone();
+    again.now_ms = now + 3 * MIN;
+    let g2 = ok(s.open_session(again).await, "re-open after progress");
+    assert_eq!(g1, g2, "the re-open gets the identical grant");
+    ok(
+        s.set_session_grant_digest(&t, &c, &g1.session_id, dg("grant-1"))
+            .await,
+        "the recorded grant digest is accepted again",
+    );
+    // Past the first lease end but inside the renewed lease the session is still live.
+    let mut late = input.clone();
+    late.now_ms = g1.expires_at_unix_ms + MIN;
+    let g3 = ok(
+        s.open_session(late).await,
+        "re-open past the first lease end",
+    );
+    assert_eq!(g1, g3);
+}
+
 /// The owner can abandon an unresolved group without a commit.
 pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
     let s = store(&b).await;
@@ -3031,12 +3477,6 @@ pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
     let mut now = T0 + MIN;
     let g = fx.open(&*s, SessionKind::Search, now).await;
     fx.record(&*s, &g, 0..2, now).await;
-    now += 11 * MIN;
-    s.expire_sessions(now).await.expect("expire");
-    assert_eq!(
-        status_of(&*s, &t, &c).await,
-        CollectionStatus::RecoveryRequired
-    );
     let head = head_of(&*s, &t, &c).await;
     let input = |rev: u64, now: u64| AbandonInput {
         tenant_id: t.clone(),
@@ -3049,6 +3489,18 @@ pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
         },
         now_ms: now,
     };
+    // The operation's own session is still live: nothing is abandoned under it.
+    expect_code(
+        s.abandon_unresolved(input(head.access_revision, now)).await,
+        LeaseFenced,
+        "abandon while the operation's session is open",
+    );
+    now += 11 * MIN;
+    s.expire_sessions(now).await.expect("expire");
+    assert_eq!(
+        status_of(&*s, &t, &c).await,
+        CollectionStatus::RecoveryRequired
+    );
     expect_code(
         s.abandon_unresolved(input(head.access_revision + 1, now))
             .await,
@@ -3064,22 +3516,23 @@ pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
             now,
         )
         .await;
-    expect_code(
-        s.abandon_unresolved(input(head.access_revision, now)).await,
-        LeaseFenced,
-        "abandon while a recovery is open",
-    );
-    ok(
-        s.abort_session(&t, &c, &r.session_id, r.fence, now, &fx.signer)
-            .await,
-        "abort the recovery",
-    );
+    // A recovery that is still open is abandoned together with its operation (a replay that
+    // can never complete must not fence the owner's abandon until its lease runs out).
     let out = ok(
         s.abandon_unresolved(input(head.access_revision, now)).await,
-        "abandon",
+        "abandon while the recovery is open",
     );
-    assert_eq!(out.abandoned, 1);
+    assert_eq!(out.abandoned, 2);
+    assert_eq!(
+        session_of(&*s, &fx, &r.session_id).await.status,
+        SessionStatus::Aborted
+    );
     assert_eq!(out.status, CollectionStatus::Active);
+    // The windows the abandoned operation recorded, for the owner's refresh (RECOVERY §7.2).
+    assert_eq!(
+        out.revealed.iter().map(|w| w.seq).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
     assert_eq!(
         session_of(&*s, &fx, &g.session_id).await.status,
@@ -3090,6 +3543,7 @@ pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
         "abandon again",
     );
     assert_eq!(again.abandoned, 0);
+    assert!(again.revealed.is_empty());
     fx.open(&*s, SessionKind::Search, now).await;
 }
 
@@ -3584,25 +4038,65 @@ pub async fn frozen_collection_stays_frozen_on_expiry(b: Arc<dyn Backend>) {
         Unavailable,
         "recovery while frozen",
     );
+    // Unfreezing hands the collection to the owner's recovery instead of refusing (the
+    // freeze also refuses recovery and abandon, so a refusal left no way out but delete).
+    let v = ok(
+        s.set_collection_status(&t, &c, CollectionStatus::Active, now)
+            .await,
+        "unfreeze with an unresolved session",
+    );
+    assert_eq!(v.status, CollectionStatus::RecoveryRequired);
+    // Clearing recovery_required itself is still refused while the session is unresolved.
     expect_code(
         s.set_collection_status(&t, &c, CollectionStatus::Active, now)
             .await,
         RecoveryRequired,
-        "unfreeze with an unresolved session",
+        "clear recovery_required with an unresolved session",
     );
+    let r = fx
+        .open(
+            &*s,
+            SessionKind::Recovery {
+                original_session_id: g.session_id,
+            },
+            now,
+        )
+        .await;
     ok(
-        s.set_collection_status(&t, &c, CollectionStatus::RecoveryRequired, now)
+        s.abort_session(&t, &c, &r.session_id, r.fence, now, &fx.signer)
             .await,
-        "unfreeze into recovery",
+        "abort the recovery",
     );
-    fx.open(
-        &*s,
-        SessionKind::Recovery {
-            original_session_id: g.session_id,
-        },
-        now,
-    )
-    .await;
+    // The owner may also give the operation up.
+    let head = head_of(&*s, &t, &c).await;
+    let out = ok(
+        s.abandon_unresolved(AbandonInput {
+            tenant_id: t.clone(),
+            collection_id: c,
+            request_id: rid("abandon-frozen"),
+            baseline_revision: head.access_revision,
+            owner_request: OwnerRequest {
+                digest: dg("abandon-frozen"),
+                valid_until_ms: now + MIN,
+            },
+            now_ms: now,
+        })
+        .await,
+        "abandon after unfreeze",
+    );
+    assert_eq!(out.status, CollectionStatus::Active);
+    // A freeze without an unresolved session unfreezes to active.
+    ok(
+        s.set_collection_status(&t, &c, CollectionStatus::Frozen, now)
+            .await,
+        "freeze again",
+    );
+    let v = ok(
+        s.set_collection_status(&t, &c, CollectionStatus::Active, now)
+            .await,
+        "unfreeze",
+    );
+    assert_eq!(v.status, CollectionStatus::Active);
 }
 
 /// An export whose producer died (lease expired) no longer freezes the collection.

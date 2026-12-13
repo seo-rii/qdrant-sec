@@ -29,19 +29,24 @@ Python은 wheel 빌드(maturin)와 스모크 테스트에만 필요합니다.
 | --- | --- |
 | `OwnerKeys.generate(signing_key_id, data_key_id, epoch, path)` / `OwnerKeys.load(path)` | `OwnerKeys::generate` + `save`(0600, 덮어쓰기 거부) / `OwnerKeys::load` |
 | `OwnerKeys.signing_key_ref()`, `.data_key_id`, `.data_key_epoch`, `.sign_manifest(m)`, `.sign_record(...)` | owner 서명 키 참조·매니페스트/레코드 서명 |
-| `Client(base_url, token=None, authority_key=None, trust_on_first_use=False, no_proxy=False)` | `SecClientBuilder`(authority 공개키 고정 또는 TOFU) |
-| `Client.capabilities()`, `.get_collection(id)`, `.create_collection(req)`, `.write_records(req)`, `.search(id, req)` | 같은 이름의 `SecClient` 메서드(서명 검증·재시도 포함) |
+| `Client(base_url, token=None, authority_key=None, trust_on_first_use=False, no_proxy=False, ca_file=None, allow_insecure_http=False, owner_keys=None)` | `SecClientBuilder`(authority 공개키 고정 또는 TOFU). `ca_file`은 사설 CA 번들(PEM). loopback이 아닌 호스트로의 평문 `http://`는 `allow_insecure_http=True`일 때만 허용. `owner_keys`(owner 공개키 `SigningKeyRef` 목록)를 주면 client_ckks_storage 읽기에서 서비스가 준 매니페스트가 그중 하나로 서명되어야 한다(`SecClientBuilder::owner_key`) |
+| `Client.capabilities()`, `.get_collection(id)`, `.create_collection(req)`, `.write_records(req)`, `.get_records(id, req)`, `.delete_records(req)`, `.search(id, req)` | 같은 이름의 `SecClient` 메서드(서명 검증·재시도 포함). `get_records`는 client_ckks_storage 레코드의 owner 서명(v2, owner record version 포함)을 검증한다 |
+| `Client.meta(id, request_id=None, expected_revision=None, expect_current_revision=False, ttl_ms=None)` | `SecClient::meta` + `RequestMetaBuilder`(검증된 view의 tenant·policy digest, 새 nonce·만료). 반환값은 `RequestMeta` JSON(dict) |
+| `Client.get_operation(request_id, collection_id=None)`, `.ack(request_id, ack_request)` | `SecClient::get_operation`(view 안의 영수증 검증), `SecClient::ack_operation` |
 | `PrivateCollection.create(client, owner, signed_manifest, state_dir)` / `.open(client, owner, id, state_dir)` | `sec_client::PrivateCollection`(체크포인트·저널을 `state_dir`에 보관, 열 때 중단된 작업 복구) |
-| `PrivateCollection.bulk_build([(id, vector, payload_or_None), ...])`, `.search(query, k)`, `.recover()`, `.close()` | 영수증 검증·체크포인트 승격·ack 후에만 결과 반환 |
+| `PrivateCollection.bulk_build([(id, vector, payload_or_None), ...])`, `.search(query, k)`, `.recover()`, `.take_recovered()`, `.close()` | 영수증 검증·체크포인트 승격·ack 후에만 결과 반환. `recover()`와 `take_recovered()`(open이 수행한 복구 결과, 한 번만)는 `{"outcome": "clean"\|"aborted"\|"completed"\|"refreshed", "request_id", "hits"}` dict를 돌려주며, 완료된 검색의 결과(`hits`)를 버리지 않는다 |
 | `private_params(capacity, dimension, max_payload_bytes=0, fixed_result_k=10)` | `PrivateParamsBuilder`(권장 기본값: 모든 grid corpus에서 recall 목표를 맞추는 예산, `docs/PRIVATE_INDEX.md` §13.2) |
 | `default_limits()`, `private_index_advice(limits, params)` | `Limits::default`, `sec_client::private_index_advice`(Z < 4, stash 한도 < 64, write-back 한도 < 최악값, `ef_search` < layer-0 fetch 용량, 예산 < 권장값 경고) |
 | `private_manifest(owner, tenant_id, display_name, dimension, distance, params, ids_hidden=True, client_payloads=False, limits=None)` | `ManifestBuilder::private_ann`(`limits=None`이면 private 한도를 `params`에 맞게 넓힘: `fit_private_limits`) |
 | `new_request_id(prefix)` | `sec_client::new_request_id` |
 
+예외(`SecError`)의 메시지에는 입력 값이 들어가지 않습니다. JSON 변환 오류는 serde 메시지(값을 인용할 수
+있음) 대신 오류 종류와 위치만 알립니다.
+
 네트워크 호출은 GIL을 놓고(`Python::detach`) 프로세스 전역 tokio 런타임에서 실행됩니다.
-`PrivateCollection`은 Rust 쪽과 같이 한 번에 한 작업만 수행합니다. `state_dir`에는 프로세스 간 잠금이
-없으므로 같은 `state_dir`를 두 프로세스에서 동시에 열지 마십시오(서비스의 lease/revision 검사가 늦게 온
-쪽을 거부하지만, 로컬 상태는 그 뒤 `recover()`가 필요할 수 있습니다).
+`PrivateCollection`은 Rust 쪽과 같이 한 번에 한 작업만 수행합니다. `state_dir`은 `state.lock`(OS 파일 잠금과
+프로세스 안 등록)으로 한 클라이언트만 엽니다. 같은 `state_dir`를 이미 연 클라이언트가 있으면(같은 프로세스든 다른
+프로세스든) 두 번째 열기는 `UNAVAILABLE`로 실패합니다. 앞의 객체를 닫거나 버린 뒤 다시 여십시오.
 
 ## 테스트
 

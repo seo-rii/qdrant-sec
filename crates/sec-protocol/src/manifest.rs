@@ -10,6 +10,10 @@ use crate::profile::{
 use crate::{Digest32, SecError, domains};
 
 /// Hard upper bounds that no manifest may exceed, independent of configuration.
+/// Top-level public field names reserved for the projection's own payload keys
+/// (`_sec_lid`, `_sec_rev`, ...).
+pub const RESERVED_FIELD_PREFIX: &str = "_sec_";
+
 pub mod hard_limits {
     pub const MAX_DIMENSION: u32 = 4096;
     pub const MAX_PUBLIC_FIELDS: usize = 64;
@@ -154,6 +158,22 @@ impl Limits {
 pub enum CkksPacking {
     /// Slots `[0, dimension)` of one ciphertext hold one vector; the rest are zero.
     OneVectorPerCiphertext,
+}
+
+/// CKKS profiles of `docs/CRYPTO_PROFILES.md` as `(name, slots)`; the slot count is the
+/// largest vector dimension (one vector per ciphertext). `sec_ckks::profile::PROFILES` holds
+/// the full parameters; a test keeps both tables in step.
+pub const CKKS_PROFILE_SLOTS: &[(&str, u32)] = &[
+    ("ckks-v2-n16384-d2-s50", 8192),
+    ("ckks-v2-n8192-d2-s50", 4096),
+];
+
+/// Slot count of the CKKS profile `name`, if it is one of [`CKKS_PROFILE_SLOTS`].
+pub fn ckks_profile_slots(name: &str) -> Option<u32> {
+    CKKS_PROFILE_SLOTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, s)| *s)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +447,18 @@ impl SecurityManifest {
             return Err(SecError::invalid("too many public fields"));
         }
         for (i, a) in self.public_fields.iter().enumerate() {
+            // The projection stores its own bookkeeping under `_sec_*` top-level keys; a
+            // public field there could never be projected.
+            if a.path
+                .as_str()
+                .split('.')
+                .next()
+                .is_some_and(|first| first.starts_with(RESERVED_FIELD_PREFIX))
+            {
+                return Err(SecError::invalid(
+                    "public field names starting with _sec_ are reserved",
+                ));
+            }
             for b in &self.public_fields[i + 1..] {
                 if a.path.overlaps(&b.path) {
                     return Err(SecError::invalid("public field paths must not overlap"));

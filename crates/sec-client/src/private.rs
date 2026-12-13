@@ -109,6 +109,15 @@ impl PrivateTransport for HttpPrivateTransport {
             .await
     }
 
+    async fn abandon(
+        &self,
+        req: &AbandonSessionRequest,
+    ) -> Result<AbandonSessionResponse, SecError> {
+        self.client
+            .abandon_private_operations(&self.collection_id, req)
+            .await
+    }
+
     async fn get_operation(&self, request_id: &RequestId) -> Result<OperationView, SecError> {
         self.client
             .get_operation(request_id, Some(&self.collection_id))
@@ -192,6 +201,8 @@ pub enum PrivateRecovery {
         request_id: RequestId,
         hits: Vec<PrivateHit>,
     },
+    /// The positions an abandoned operation revealed were re-randomized (RECOVERY §7.2).
+    Refreshed { request_id: RequestId },
 }
 
 /// Owner-side private ANN collection.
@@ -213,7 +224,9 @@ impl fmt::Debug for PrivateCollection {
     }
 }
 
-/// Errors after which a recovery may succeed later (the operation stays journaled).
+/// Errors after which the collection still opens with the operation journaled: a recovery
+/// may succeed later, or (limit and budget errors, which every deterministic retry repeats)
+/// the owner resolves it with [`PrivateCollection::abandon_unresolved`].
 fn recovery_retryable(e: &SecError) -> bool {
     matches!(
         e.code,
@@ -222,6 +235,7 @@ fn recovery_retryable(e: &SecError) -> bool {
             | ErrorCode::LeaseFenced
             | ErrorCode::RecoveryRequired
             | ErrorCode::LimitExceeded
+            | ErrorCode::BudgetExceeded
             | ErrorCode::Internal
     )
 }
@@ -359,40 +373,33 @@ impl PrivateCollection {
                 request_id,
                 hits: self.open_hits(hits)?,
             }),
+            RecoveryOutcome::Refreshed { request_id } => {
+                Ok(PrivateRecovery::Refreshed { request_id })
+            }
         }
     }
 
     /// Abandon every unresolved private operation on the service at this checkpoint's
-    /// revision, for when the journal that could finish it is lost (another machine, deleted
-    /// state). The owner signs the request; the read windows of the abandoned operations stay
-    /// observed by the service (RECOVERY.md). A journaled operation of this client is
-    /// recovered first: one with reads is completed by [`Self::recover`] (no second access
-    /// pattern), so nothing of this client's own journal is ever abandoned.
+    /// revision, then re-randomize every position those operations revealed (RECOVERY §7).
+    ///
+    /// For an operation that cannot be finished: its journal was lost (another machine,
+    /// deleted state), or every deterministic retry of it fails the same way (for example a
+    /// writeback over the manifest limit). A journaled operation of this client is recovered
+    /// first; only if that fails with a non-transient error is it abandoned (an operation the
+    /// service may have committed never is). The owner signs the abandon; the service answers
+    /// with the windows the abandoned operations recorded, and refreshes (search-shaped
+    /// sessions without results, as many as the writeback limit needs) give every block behind
+    /// those leaves a fresh uniform position before the next search. The revealed transcript
+    /// itself stays observed by the service, but later queries are no longer linked to it.
+    ///
+    /// The replay inside this call needs the operation's earlier sessions to be gone (else
+    /// `LEASE_FENCED`, and nothing is abandoned); the recovery session it leaves open is
+    /// abandoned together with the operation. Once the abandon is journaled, a retry sends it
+    /// without another replay.
     pub async fn abandon_unresolved(&mut self) -> Result<AbandonSessionResponse> {
-        if self.engine.needs_recovery() {
-            // A journal without reads (an operation refused at open) is cleared here; one with
-            // reads must be finished with `recover`, which also unblocks the service.
-            let r = self.recover().await?;
-            self.recovered = Some(r);
-        }
-        let m = &self.manifest.manifest;
-        let request_id = new_request_id("abandon")?;
-        let baseline_revision = self.access_revision().unwrap_or(0);
-        let expires_at_unix_ms = crate::meta::now_unix_ms()
-            .saturating_add(sec_private_index::client::OPEN_AUTHORIZATION_TTL_MS);
-        let owner_signature =
-            self.keys
-                .sign_private_abandon(m, &request_id, baseline_revision, expires_at_unix_ms);
-        let req = AbandonSessionRequest {
-            tenant_id: m.tenant_id.clone(),
-            request_id,
-            baseline_revision,
-            expires_at_unix_ms,
-            owner_signature,
-        };
-        self.client
-            .abandon_private_operations(&m.collection_id, &req)
-            .await
+        let r = self.engine.abandon_unresolved().await?;
+        self.recovered = None;
+        Ok(r)
     }
 
     async fn ensure_recovered(&mut self) -> Result<()> {

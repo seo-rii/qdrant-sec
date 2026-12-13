@@ -14,6 +14,8 @@ use serde::Serialize;
 use crate::app::AppState;
 use crate::commands::{sub_request_digest, sub_request_id};
 use crate::config::{ConfigResult, cfg_err};
+use crate::keyring::AnchorReport;
+use crate::nonce_floor::ReincarnationOrigin;
 
 /// Create a new secret file with mode 0600; refuses to overwrite.
 pub fn write_secret_file(path: &Path, content: &[u8]) -> ConfigResult<()> {
@@ -65,10 +67,10 @@ pub struct ReincarnateReport {
 
 const PAGE: u32 = 512;
 
-/// Deterministic id of a reincarnation output: version 8 UUID of
-/// `SHA-256(canonical(REQUEST; "qdrant-sec/v2/reincarnate", purpose, tenant, old collection,
-/// old incarnation, data generation))`. A re-run over the same frozen head resumes the same new
-/// collection (its batches are idempotent sub-requests).
+/// Deterministic id of a reincarnation output, used only where no nonce floor exists
+/// (`trusted_ckks` without managed keys: no service nonce depends on the identity): version 8
+/// UUID of `SHA-256(canonical(REQUEST; "qdrant-sec/v2/reincarnate", purpose, tenant, old
+/// collection, old incarnation, data generation))`.
 fn reincarnation_uuid(
     purpose: &str,
     tenant: &TenantId,
@@ -93,16 +95,21 @@ fn reincarnation_uuid(
 /// Create a new incarnation of a service-keyed collection after a database restore
 /// (design §14(c)).
 ///
-/// 1. The old collection is frozen first, so no write can land after the copy point.
-/// 2. The new collection id and incarnation id derive from the old identity and the frozen
-///    head (fresh managed sub-keys); the incarnation is recorded as created after the restore in
-///    the nonce floor file.
-/// 3. Every current record is copied under a scan lease at the frozen head (managed protected
-///    fields are opened under the old identity and re-sealed under the new one; trusted_ckks
-///    owner record signatures bind the old identity and are dropped: SECURITY_MODEL §9).
+/// 1. For `managed_payload`, the key's nonce floor check runs first, so a restore this process
+///    is the first to see is recorded (suspension) before an identity is chosen.
+/// 2. The old collection is frozen, so no write can land after the copy point.
+/// 3. The new collection id and incarnation id are **random**. They are recorded in the nonce
+///    floor (with the source collection and frozen head) as created after the latest
+///    suspension: a re-run after a failure resumes them, but a re-run after a later detected
+///    restore never does, so restoring the same backup twice never reproduces an identity that
+///    already sealed. Without a floor (no managed keys) the ids derive deterministically from
+///    the old identity and the frozen head.
+/// 4. Every current record is copied under a scan lease at the frozen head (managed protected
+///    fields are opened under the old identity and re-sealed under the new one, with a writer
+///    epoch above the floor; trusted_ckks owner record signatures bind the old identity and
+///    are dropped: SECURITY_MODEL §9).
 ///
-/// A failed run leaves the old collection frozen and can simply be run again: it resumes the
-/// same new collection.
+/// A failed run leaves the old collection frozen and can simply be run again.
 ///
 /// Client-keyed collections cannot be re-encrypted by the service: their owner must import
 /// into a new collection.
@@ -118,6 +125,9 @@ pub async fn reincarnate(
             ErrorCode::PolicyMismatch,
             "client-keyed collections cannot be reincarnated by the service; the owner must re-import them into a new collection",
         ));
+    }
+    if old.profile == Profile::ManagedPayload {
+        state.sealer.check_key(&old.key_id, old.key_epoch).await?;
     }
     if view.status != CollectionStatus::Frozen {
         state
@@ -138,20 +148,53 @@ pub async fn reincarnate(
         .head
         .head;
     let mut m = old.clone();
-    m.collection_id = CollectionId(reincarnation_uuid(
-        "collection",
-        tenant,
-        &old,
-        head.data_generation,
-    ));
-    m.incarnation_id = IncarnationId(reincarnation_uuid(
-        "incarnation",
-        tenant,
-        &old,
-        head.data_generation,
-    ));
-    if let Some(floor) = &state.floor {
-        floor.bless(m.incarnation_id)?;
+    match state.sealer.floor() {
+        Some(floor) => {
+            floor.refresh()?;
+            let (cid, iid) = match floor.find_reincarnation(
+                tenant,
+                collection,
+                &old.incarnation_id,
+                head.data_generation,
+            ) {
+                Some(ids) => ids,
+                None => {
+                    let ids = (CollectionId::new_random(), IncarnationId::new_random());
+                    floor.bless(
+                        ids.1,
+                        Some(ReincarnationOrigin {
+                            tenant_id: tenant.clone(),
+                            from_collection: *collection,
+                            from_incarnation: old.incarnation_id,
+                            data_generation: head.data_generation,
+                            collection_id: ids.0,
+                        }),
+                    )?;
+                    ids
+                }
+            };
+            m.collection_id = cid;
+            m.incarnation_id = iid;
+        }
+        None if old.profile == Profile::ManagedPayload => {
+            // dev_mode without a floor: never reuse an identity that may have sealed.
+            m.collection_id = CollectionId::new_random();
+            m.incarnation_id = IncarnationId::new_random();
+        }
+        None => {
+            m.collection_id = CollectionId(reincarnation_uuid(
+                "collection",
+                tenant,
+                &old,
+                head.data_generation,
+            ));
+            m.incarnation_id = IncarnationId(reincarnation_uuid(
+                "incarnation",
+                tenant,
+                &old,
+                head.data_generation,
+            ));
+        }
     }
     let signed = state.authority.sign_manifest(m.clone());
     let now = state.clock.now_ms();
@@ -302,6 +345,21 @@ async fn copy_records(
     Ok(copied)
 }
 
+/// `admin nonce-anchor`: report the nonce floor state of every configured managed key and,
+/// with `acknowledge`, lift its suspension (RECOVERY.md §8). Lifting a `restore` suspension
+/// accepts the rolled-back state for every incarnation of the key; nonce safety does not depend
+/// on it (every new writer epoch is above the floor). Lifting an `unanchored` or `foreign`
+/// suspension trusts the database's writer epoch maximum: if the database was also restored,
+/// the new writer epoch may be one a lost timeline used, and only the random counter base of
+/// each registration keeps the nonces apart (probabilistically); reincarnating instead gives
+/// fresh sub-keys.
+pub async fn nonce_anchor(
+    state: &AppState,
+    acknowledge: bool,
+) -> Result<Vec<AnchorReport>, SecError> {
+    state.sealer.anchor(acknowledge).await
+}
+
 /// `admin export-abort`: abort a producing export and lift the freeze it holds (the producer
 /// died or hangs). Idempotent for an already aborted export.
 pub async fn export_abort(
@@ -322,8 +380,10 @@ pub async fn export_abort(
         .await
 }
 
-/// `admin set-status`: administrative status change (freeze, unfreeze). Unfreezing while an
-/// unresolved private session exists fails with `RECOVERY_REQUIRED`.
+/// `admin set-status`: administrative status change (freeze, unfreeze). Unfreezing a frozen
+/// collection while an unresolved private session exists moves it to `recovery_required`
+/// instead of `active` (owner recovery or abandon resolves it); unfreezing from any other
+/// status with an unresolved session fails with `RECOVERY_REQUIRED`.
 pub async fn set_status(
     state: &AppState,
     tenant: &TenantId,

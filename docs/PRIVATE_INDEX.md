@@ -288,9 +288,16 @@ top-k node id를 큐에 넣고 `R_r`개 result window에 window당 최대 `P_r`�
 `OramSession`은 checkpoint의 `OramState{pos, stash}` 사본 위에서 동작한다.
 
 1. **plan(real, width):**
-   - 실제 block은 `pos[block]` leaf를 쓴다.
-   - 이미 stash에 있거나 이번 세션에 이미 접근한 block은 균일 무작위 leaf를 쓴다.
+   - 실제 block은 block이 어디에 있든(bucket, stash, 이번 세션에 이미 읽은 경로) 항상 `pos[block]` leaf를 쓴다.
+     `pos[block]`은 마지막 접근 때 균일하게 뽑혀 그 뒤 공개된 적이 없으므로 앞서 공개된 모든 leaf와 독립이고,
+     dummy와 같은 분포다. 한 window에 같은 block을 두 번 요청하면 내부 오류다.
    - 부족분은 균일 무작위 dummy leaf로 채워 정확히 `width`개를 만든다.
+   - 예전 규칙(stash에 있거나 이번 세션에 접근한 block은 균일 leaf로 대체)은 각 칸의 주변 분포는 균일했지만 칸들을
+     함께 보면 real 칸이 같은 세션의 앞선 leaf를 다시 여는 비율이 dummy의 약 0.2배여서, 반복 횟수로 real fetch 수를
+     추정할 수 있었다(`docs/SECURITY_MODEL.md` §6.1, `tests/transcript.rs`의
+     `real_and_dummy_slots_are_jointly_indistinguishable`). 이제 접근은 항상 position을 공개하고 remap한다(deferred
+     eviction을 쓰는 Path ORAM의 표준 규칙). 같은 세션에서 다시 접근한 block의 경로는 이미 drain되어 bucket을 다시
+     복호하지 않는다.
 2. **drain / overlay:** 세션 동안 서버는 고정 baseline revision을 제공한다.
    - bucket을 세션에서 **처음** 읽을 때만 그 baseline 내용을 복호해 stash로 옮긴다(`absorb_bucket`).
    - 이후 같은 bucket이 다른 window에 나오면 복호하지 않는다(`needs_bucket == false`).
@@ -318,8 +325,14 @@ window 하나는 다음 순서로 처리한다. 어떤 검사가 실패하면 �
    - `collection_id`, `incarnation_id`, `session_id`, `seq`, `index`, `baseline_revision`이 맞아야 한다.
    - `window_digest`는 `window_digest(collection, origin_session, seq, index, leaves)`와 같아야 한다.
      `origin_session`은 operation을 시작한 세션이다. §15의 차이 항목을 참고한다.
-3. `verify_window`로 bucket id 집합과 순서, frontier를 확인하고 root를 재계산한다.
+3. `verify_elided_window`로 bucket id 집합과 순서, frontier를 확인하고 root를 재계산한다.
    비교 대상은 checkpoint의 신뢰 root다. 서버가 준 root는 쓰지 않는다.
+   - **bucket 생략:** 서버는 같은 transcript(원 세션과 그 Recovery 세션들)의 앞선 window(seq가 더 작고 index가 같은
+     것)가 이미 보낸 bucket을 다시 보내지 않는다(`sec-state`의 `build_window_response`, `logic::session_transcript`).
+     생략 집합은 공개된 leaf만의 결정적 함수다. 응답의 bucket은 정확히 "요청 경로 합집합 − 이 세션이 이미 받은
+     bucket"(id 오름차순)이어야 한다. 받은 bucket마다 `(write_revision, sha256(ciphertext))`를 보관하고
+     (`OramSession::record_served`), 생략된 bucket은 그 값으로 node hash를 다시 만들어 root까지 재계산한다. 따라서
+     빠지거나 더해지거나 바뀐 bucket은 모두 root 불일치로 드러난다.
 4. 모든 bucket이 고정 암호문 크기를 가져야 하고, `write_revision <= baseline_revision`이어야 한다.
 5. 이 세션에서 아직 drain하지 않은 bucket만 복호한다. `decode_bucket`과 `absorb_bucket`을 거친다.
 6. frontier 해시(baseline node hash)를 보관한다. 새 root 계산에 쓴다.
@@ -392,7 +405,9 @@ window 하나는 다음 순서로 처리한다. 어떤 검사가 실패하면 �
 ### writeback 상한 (liveness 위험)
 
 `private_writeback_bytes` 초과(`LIMIT_EXCEEDED`)는 여전히 read 이후에 판정된다. 같은 operation의 replay도 같은
-writeback을 만들므로 완료할 수 없고, owner 서명 abandon(`docs/RECOVERY.md` §7.1) 또는 재구축이 필요하다. 매니페스트를
+writeback을 만들므로 완료할 수 없다. `abandon_unresolved()`가 이 operation을 포기하고, 공개된 leaf를 상한 안에 드는
+refresh 여러 개로 재무작위화한다(`docs/RECOVERY.md` §7.1, §7.2, `tests/abandon.rs`). 상한이 경로 하나도 담지 못하면
+재구축이 필요하다. 매니페스트를
 만들 때 `sec_client::private_writeback_worst_case`로 최악값을 계산하고 상한을 그 이상으로 둔다.
 `sec_client::private_index_advice`(Python: `qdrant_sec.private_index_advice`)가 Z < 4, `max_stash_blocks` < 64,
 writeback 상한 < 최악값을 경고한다(§13.3).
@@ -430,6 +445,17 @@ commitment     = SHA256(canonical(CHECKPOINT; bytes file))
 파일 위치는 `ClientConfig::state_dir/checkpoint.qcp`, journal은 `state_dir/journal.qj`다(`client.rs` 상수).
 클라이언트 AEAD 사용량이 checkpoint에 결합되어 있으므로, 오래된 checkpoint로 되돌리면 사용량도 되돌아간다.
 이 경우는 서버 head의 commitment와 revision 비교로 감지된다(`docs/RECOVERY.md` §5).
+
+- **사용량 사전 검사:** 검색은 세션을 열기 **전에** 두 bucket 키의 남은 봉인 횟수가 최악 writeback
+  (`min(2^(h+1)−1, R·P·(h+1))` bucket, index별)을 감당하는지 확인한다(`check_seal_budget`). 모자라면
+  `BUDGET_EXCEEDED`이고 journal도 서버 요청도 없다. 그래서 read 뒤 봉인 단계에서 실패해 collection이
+  `recovery_required`로 갇히지 않는다(`tests/durability.rs`의 `exhausted_seal_budget_is_refused_before_any_read`).
+  남은 검색 수는 `searches_remaining()`으로 본다.
+- **`state_dir` 소유:** `state_dir`은 클라이언트 하나가 쓴다. `open`이 `state.lock`에 OS advisory lock을 잡고 프로세스
+  안 등록과 함께 두 번째 클라이언트를 `UNAVAILABLE`로 거부한다. 원자적 쓰기의 temp 이름은 고유하고
+  (`{이름}.{pid}.{난수}.tmp`) 실패하면 지운다(`docs/RECOVERY.md` §2).
+- **로컬 I/O 오류:** `INTERNAL` "local state storage failed ({역할}: {종류})". 역할과 `ErrorKind` 이름만 담고 OS
+  메시지·경로는 담지 않는다.
 
 ---
 
@@ -472,6 +498,10 @@ PostgreSQL 스키마는 `crates/sec-state/migrations/0001_init.sql`에 있다. `
 - Genesis 세션은 window를 읽을 수 없다(`BUDGET_EXCEEDED`).
 - Recovery 세션에서 원래 기록된 seq를 다시 읽으면 leaves가 원본과 같아야 한다. 이 window는 `replay = true`로 저장되고 예산에 다시 계산되지 않는다.
 - 응답(`load_window`)은 baseline 이하의 최신 bucket 버전들과 frontier 해시(`node_hashes`)로 만든다. 없는 bucket은 무결성 오류다.
+  같은 transcript의 앞선 window가 이미 보낸 bucket은 생략한다(§7.5 3단계). frontier는 생략과 무관하게 그대로 보낸다.
+- 세션 lease는 window나 stage chunk를 받아들일 때마다 그 세션의 TTL만큼 다시 시작한다(`logic::progress_lease`,
+  `docs/RECOVERY.md` §4.1). 따라서 read 전체가 TTL보다 길어도 진행하는 동안은 만료되지 않는다. grant에 서명된
+  `expires_at_unix_ms`는 open 때의 값으로 남으므로 갱신 뒤의 멱등 재-open도 같은 grant(같은 grant digest)를 받는다.
 
 ### 11.3 Stage
 
@@ -672,6 +702,19 @@ writeback 상한 초과는 read 이후에 판정되어 operation을 완료할 �
 
 - 칸의 파라미터는 `tuning::recommended(N, d, …, P ≤ 64, window ≤ 4096)`(§13.2)이다. `SEC_GRID_BUDGET_PERCENT`를 주면
   층 0 예산을 N의 그 비율로 바꾼다.
+- **bucket 생략 효과(2026-12-13, release, 질의당 바이트 = 받은 window bucket + writeback):** 같은 실행에서
+  생략 없이 보냈을 바이트도 함께 기록한다(`bytes_per_query`, `unelided_bytes_per_query`).
+
+  | 칸 | 생략 후 | 생략 없음 | 비 |
+  | --- | --- | --- | --- |
+  | N=1k d=128 (5 corpus) | 약 6.4 MB | 약 17.8 MB | 0.36 |
+  | N=1k d=768 (5 corpus) | 약 27.1 MB | 약 82.2 MB | 0.33 |
+  | N=1k d=1536 (5 corpus) | 약 51.8 MB | 약 157 MB | 0.33 |
+  | N=10k d=128 clustered | 75.0 MB | 185.0 MB | 0.41 |
+
+  N=1k 15칸은 recall이 모두 통과했다(uniform d=128 0.995/1.0, 나머지 1.0/1.0). N=10k d=128 clustered는 1.0/1.0, p50
+  1735 ms다. N=10k d=768·1536은 이번에 다시 재지 않았다. 생략은 window 응답만 줄이고 writeback(경로 합집합 전체)은
+  그대로이므로, d ≥ 512의 권장 예산이 그래프 전체를 순회하는 비용은 남는다.
 - 결과(2026-12-13): N=1k·10k의 d ∈ {128, 768, 1536} × 5 corpus 30칸이 모두 통과했다(이전 파라미터에서는 N=1k 4/15,
   N=10k 5/15 통과, d=1536 중단). 대가로 질의당 전송량과 지연이 늘었다: N=1k는 1.9–2.2배, N=10k d=128은 1.6배,
   N=10k d=768은 2.9배(463 → 1342 MB, 2.6 → 5.7초).
@@ -694,9 +737,10 @@ writeback 상한 초과는 read 이후에 판정되어 operation을 완료할 �
 | codec round-trip, 고정 크기, 디코더 무 panic | `crates/sec-private-index/tests/codec_props.rs` |
 | 암호화/평문 동작 일치 | `crates/sec-private-index/tests/behaviour.rs` |
 | recall | `crates/sec-private-index/tests/recall.rs` |
-| transcript shape | `crates/sec-private-index/tests/transcript.rs` |
+| transcript shape, bucket 생략, real/dummy 결합 구별 불가 | `crates/sec-private-index/tests/transcript.rs` |
+| abandon·refresh(writeback 상한, journal 유실, leaf 재사용) | `crates/sec-private-index/tests/abandon.rs`, `crates/sec-client/tests/private_crash.rs` (`journal_lost`, `writeback_limit_abandon_*`) |
 | 무결성 (window·grant·receipt 변조) | `crates/sec-private-index/tests/integrity.rs` |
-| crash/복구 | `crates/sec-private-index/tests/durability.rs` (FakeServer) |
+| crash/복구, lease 갱신, 사용량 사전 검사, `state_dir` lock, I/O 오류 종류 | `crates/sec-private-index/tests/durability.rs` (FakeServer) |
 | stash (soft bound 포함) | `crates/sec-private-index/tests/stash.rs` |
 | 정확한 중복 벡터 | `crates/sec-private-index/src/hnsw.rs` tests, `tests/recall.rs` `recall_at_10_with_exact_duplicates` |
 | journal chunk 봉인 | `crates/sec-private-index/src/journal.rs` tests |
@@ -718,35 +762,20 @@ HTTP 응답 유실·요청 거부·클라이언트 재시작)와 `crates/sec-ser
 | HNSW `seed_commitment` | 설계 §2.4 `HnswParams`에 포함 | 없음 (`manifest.rs`의 `HnswParams`). build seed는 클라이언트 입력 또는 `op_seed`에서 파생 | 그래프는 ORAM에 저장되므로 seed를 다시 쓸 일이 없다. 매니페스트로 빌드 재현성을 증명할 수는 없다 |
 | 결과 fetch 수 | 설계 §7 "정확히 `fixed_result_k`개 접근" | 항상 `R_r × P_r` path (`>= fixed_result_k`) | 고정 shape라는 점은 같다. 접근 수는 `fixed_result_k`보다 클 수 있다 |
 | stash 초과 처리 | 스펙 §13.2 "안전한 상태로 정리한 뒤 오류" | genesis에서만 오류. 검색 뒤 초과는 commit하고 checkpoint에 padding 없이 저장(soft bound, §9) | read 이후 거부는 결정적 replay와 양립하지 않아 컬렉션을 가뒀다. 대가로 로컬 checkpoint 크기가 stash 크기를 드러낸다 |
-| window digest의 세션 binding | 설계에 명시 없음 | 클라이언트와 `sec-state`(`plan_window`) 모두 recovery 세션에서도 **원래 세션 id**로 window digest를 계산한다 | 해결됨 (아래 위험 1) |
-| recovery commit의 operation 종류 | — | 클라이언트와 `sec-state` 모두 Recovery 세션 receipt를 `PrivateRecover`로 기록·검사한다 | 해결됨 (아래 위험 2) |
-| recovery commit의 request_id | — | 클라이언트는 원래 `request_id`를 유지하고 binding만 다시 묶는다(`rebind`). 서버는 `prepare_commit`을 쓰지 않으므로(예약) 원본 prepared 행이 없다 | 해결됨 (아래 위험 3, RECOVERY.md §6) |
+| window digest의 세션 binding | 설계에 명시 없음 | 클라이언트와 `sec-state`(`plan_window`) 모두 recovery 세션에서도 **원래 세션 id**로 window digest를 계산한다 | recovery가 원래 세션의 window를 같은 digest로 재현한다(클라이언트 `SessionCtx::origin`과 같음) |
+| recovery commit의 operation 종류 | — | 클라이언트와 `sec-state` 모두 Recovery 세션 receipt를 `PrivateRecover`로 기록·검사한다 | 서버를 거친 종단 시험(`sec-client/tests/private_crash.rs`)이 확인한다 |
+| recovery commit의 request_id | — | 클라이언트는 원래 `request_id`를 유지하고 binding만 다시 묶는다(`rebind`). 서버는 `prepare_commit`을 쓰지 않으므로(예약) 원본 prepared 행이 없다 | 같은 request id로 재바인딩된 recovery commit이 충돌하지 않는다. 대신 서버는 recovery commit이 원래 writeback과 같은지 묶지 않는다(RECOVERY.md §6) |
 | 세션 open 인증 | 스펙 §13: owner가 operation을 시작 | open 요청은 owner 서명(`PRIVATE_OPEN`: tenant·collection·incarnation·request id·kind·ttl·baseline revision·만료)을 가진다. 서버(`sec-policy`)는 서명·`baseline == head`·만료 창을 검사하고, `sec-state`는 서명된 open을 세션 하나에만 쓴다 | token만 가진 principal이 세션을 열어(가로챈 owner open의 재전송 포함) 컬렉션을 `RECOVERY_REQUIRED`로 만들 수 없다 |
 | stage chunk 크기 | — | 클라이언트는 bucket 수(`stage_chunk_buckets`)와 암호문 바이트(`stage_chunk_bytes`) 두 한도로 chunk를 나눈다. 서비스의 요청 본문 한도(base64 4/3 + JSON)에 맞추려면 `stage_chunk_bytes`를 `max_request_bytes`의 약 60% 이하로 둔다. genesis는 `private_writeback_bytes` 검사에서 제외된다(`sec-policy`, `sec-state` 같음) | FakeServer도 `set_max_request_bytes`로 같은 본문 한도를 흉내낸다 |
 | commit request digest | 설계 §2.5 | `PrivateCommitBinding::canonical_digest()`가 멱등 키, receipt `request_digest`, head `last_request_digest`에 공통으로 쓰인다 | 설계 §2.5에 반영됨 |
 | recall 목표 단언 | 스펙 §22 recall 목표 | 상시 시험(n=1000)은 0.90/0.70만 단언한다. 목표 단언은 `#[ignore]` 시험뿐이고, CI `integration` 잡의 `cargo test --workspace --release -- --ignored`가 실행한다 | 평가 grid(§13.5)는 칸별 결과를 기록만 하고 실패 칸이 있어도 CI를 실패시키지 않는다(모든 칸이 aborted일 때만 실패) |
-| 지원 규모 | 스펙 §22 "통과한 실측 범위 안에서 선언" | grid 결과에서 통과한 칸만 지원 규모로 선언한다(`docs/SPEC.md`) | 권장 파라미터로 N ≤ 10k, d ≤ 1536의 30칸이 통과한다. 비용은 d ≥ 512에서 그래프 전체 순회(N=10k d=768 질의당 1.3 GB) |
+| 지원 규모 | 스펙 §22 "통과한 실측 범위 안에서 선언" | grid 결과에서 통과한 칸만 지원 규모로 선언한다(`docs/SPEC.md`) | 권장 파라미터로 N ≤ 10k, d ≤ 1536의 30칸이 통과한다. bucket 생략으로 window 응답은 1/3 안팎으로 줄었지만(§13.5), d ≥ 512에서는 여전히 그래프 전체를 순회하고 writeback은 그대로다(생략 전 N=10k d=768 질의당 1.3 GB) |
 
 ### 미해결 위험
 
-1. **window digest 불일치:** 해결됨. `sec-state`의 `plan_window`는 recovery 세션의 window도 원래 세션 id로 digest를
-   계산한다(클라이언트 `SessionCtx::origin`과 같음).
-2. **receipt operation 불일치:** 해결됨. recovery receipt는 `PrivateRecover`다.
-3. **request_id 규약:** 해결됨. 서버는 prepared commit을 기록하지 않으므로(`prepare_commit` 예약, RECOVERY.md §6) 같은
-   request id로 재바인딩된 recovery commit이 충돌하지 않는다. 대신 서버는 recovery commit이 원래 writeback과 같은지
-   묶지 않는다(RECOVERY.md §6).
-4. **세션 열기 멱등성:** 해결됨. `OpenSessionInput.request_id`가 세션에 저장되고(`sessions.request_id`), 같은 request
-   id·kind·owner의 재시도는 같은 grant를 받는다(conformance `open_is_idempotent_per_request`). 다른 request id는
-   `LEASE_FENCED`, 같은 id의 다른 kind는 `REPLAY_CONFLICT`다. 단 recovery는 원래 operation의 request id를 공유하므로,
-   원래 세션이 아직 lease 중이면 `LEASE_FENCED`(재시도 가능)다.
-5. **Recovery 세션 개시 시점:** `sec-state`는 원래 세션이 lease 중이면 `LEASE_FENCED`를 주고, 만료된 뒤에는 read
-   window를 기록한 operation뿐 아니라 **기록된 window가 0개인 만료된 search 세션**의 recovery도 허용한다(클라이언트가
-   window를 journal에 쓴 뒤 전송 전에 죽은 경우, conformance `recovery_of_windowless_original`,
-   `sec-client/tests/private_crash.rs` `crash_window_never_recorded_*`). FakeServer는 열린 세션도 fence하고 복구한다.
-   클라이언트 journal을 잃은 미해결 operation은 owner 서명 abandon(`POST .../private/abandon`, RECOVERY.md §7)으로만
-   풀 수 있다.
-6. **writeback overflow liveness:** §9, §13.3. stash overflow는 soft bound로 해소됐다(§9).
-7. **동기 파일 I/O:** async 함수 안에서 파일 I/O를 동기로 수행한다(`checkpoint.rs`의 `write_atomic`).
-8. **다중 장치:** checkpoint 동기화가 없다. 다른 장치나 오래된 checkpoint는 `STALE_REVISION`으로 거부된다(스펙 §13.2의 단일 checkpoint owner와 일치).
+세션 열기 멱등성·Recovery 개시 시점·owner abandon은 `docs/RECOVERY.md` §4.2, §7에 있다.
 
-1–5는 `sec-service`를 거친 종단 시험(`sec-client/tests/private_crash.rs`, `sec-service/tests/private_e2e.rs`)으로 확인했다.
+1. **동기 파일 I/O:** async 함수 안에서 파일 I/O를 동기로 수행한다(`checkpoint.rs`의 `write_atomic`).
+2. **다중 장치:** checkpoint 동기화가 없다. 다른 장치나 오래된 checkpoint는 `STALE_REVISION`으로 거부된다(스펙 §13.2의 단일 checkpoint owner와 일치).
+
+recovery 상호운용(window digest, receipt operation, request id)과 세션 열기 멱등성은 `sec-service`를 거친 종단 시험(`sec-client/tests/private_crash.rs`, `sec-service/tests/private_e2e.rs`)이 확인한다.

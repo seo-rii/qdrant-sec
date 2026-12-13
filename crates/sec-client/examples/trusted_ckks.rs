@@ -123,6 +123,7 @@ async fn main() -> Result<(), BoxError> {
         ct,
         None,
         Default::default(),
+        None,
     )?;
     client
         .write_records(&write_request(client.meta(&cid).await?.build()?, vec![rec]))

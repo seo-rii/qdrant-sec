@@ -12,9 +12,9 @@ use sec_private_index::transport::PrivateTransport;
 use sec_protocol::ids::{CollectionId, KeyId, RequestId, SessionId, TenantId};
 use sec_protocol::request::{OperationView, SignedReceipt};
 use sec_protocol::wire::{
-    AbortSessionRequest, AckRequest, OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest,
-    ReadWindowResponse, SignedSessionGrant, StageBucketsRequest, StageBucketsResponse,
-    private_commit_request_digest,
+    AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest,
+    OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest, ReadWindowResponse,
+    SignedSessionGrant, StageBucketsRequest, StageBucketsResponse, private_commit_request_digest,
 };
 use sec_protocol::{ErrorCode, SecError};
 use sec_service::clock::Clock;
@@ -316,6 +316,13 @@ impl PrivateTransport for HttpTransport {
             )
             .await?;
         Ok(())
+    }
+
+    async fn abandon(
+        &self,
+        req: &AbandonSessionRequest,
+    ) -> Result<AbandonSessionResponse, SecError> {
+        self.post(self.coll("/private/abandon"), req).await
     }
 
     async fn get_operation(&self, request_id: &RequestId) -> Result<OperationView, SecError> {

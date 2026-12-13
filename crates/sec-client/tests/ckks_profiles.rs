@@ -1,8 +1,12 @@
 //! CKKS profiles through the SDK.
 //!
-//! - client_ckks_storage: owner-signed manifest and records, client payload AEAD envelopes with
-//!   a persisted nonce budget, CAS on the expected revision. MemStore + fake CKKS backend;
-//!   PgStore + real OpenFHE (client-side public-only worker) when configured.
+//! - client_ckks_storage: the owner's own CKKS context (the service holds no key for it and
+//!   needs no worker), owner-signed manifest and records with owner record versions, client
+//!   payload AEAD envelopes with a persisted nonce budget, CAS on the expected revision, and
+//!   read-side verification: ciphertexts swapped in the database and rolled-back records are
+//!   detected by the SDK. MemStore and PgStore with fake ciphertexts; PgStore + real OpenFHE
+//!   (owner keygen, public-only worker) when configured. A service context is refused by the
+//!   service and, unless explicitly allowed, by the SDK.
 //! - trusted_ckks (real OpenFHE): plaintext ingest, owner-signed client ciphertext ingest and an
 //!   owner-signed client-encrypted query, the ciphertexts produced by a local public-only worker
 //!   started from the service's public material.
@@ -19,16 +23,17 @@ use sec_client::records::{
     delete_request, signed_ckks_record, trusted_plaintext_record, write_request,
 };
 use sec_client::{
-    CkksSearch, ErrorCode, LocalCkksEncryptor, ManifestBuilder, NonceBudgetStore, OwnerKeys,
-    PayloadSealer, SecClient, new_request_id,
+    CkksSearch, ClientCkksContext, ContextOrigin, ErrorCode, LocalCkksEncryptor, ManifestBuilder,
+    NonceBudgetStore, OwnerKeys, PayloadSealer, RecordFreshness, SecClient, new_request_id,
+    owner_version_now,
 };
 use sec_protocol::ids::{DisplayName, KeyEpoch, KeyId};
 use sec_protocol::manifest::{Limits, SignedManifest};
 use sec_protocol::profile::{Distance, PublicFieldKind};
 use sec_protocol::wire::{
-    CkksCiphertextWire, CkksProfileInfo, CreateCollectionRequest, GetRecordsRequest, SearchQuery,
-    SearchRequest,
+    CkksCiphertextWire, CreateCollectionRequest, GetRecordsRequest, SearchQuery, SearchRequest,
 };
+use sec_state::conformance::pg_env::PgBackend;
 
 const DIM: u32 = 8;
 
@@ -65,21 +70,45 @@ fn builder(name: &str) -> ManifestBuilder {
 }
 
 enum Encryptor {
-    Fake(Arc<FakeBackend>),
+    /// Fake arithmetic tagged with the owner's (dummy) context digest.
+    Fake(Arc<FakeBackend>, sec_protocol::Digest32),
     Local(LocalCkksEncryptor),
+}
+
+/// A client-owned context with dummy public material (fake ciphertexts).
+fn fake_client_context() -> ClientCkksContext {
+    ClientCkksContext::from_public(
+        OPENFHE_PROFILE,
+        b"fake owner crypto context".to_vec(),
+        b"fake owner public key".to_vec(),
+    )
+    .expect("client context")
+}
+
+/// SDK client with an owner-kept record freshness anchor next to the owner key file.
+fn anchored_client(h: &Harness, owner: &OwnerKeys) -> SecClient {
+    SecClient::builder(&h.base)
+        .bearer_token(TOKEN)
+        .authority_key(h.authority())
+        .no_proxy()
+        .record_freshness(Arc::new(RecordFreshness::next_to(
+            owner.path().expect("key path"),
+        )))
+        .build()
+        .expect("client")
 }
 
 impl Encryptor {
     async fn encrypt(&self, m: &SignedManifest, vs: &[Vec<f32>]) -> Vec<CkksCiphertextWire> {
         match self {
-            Encryptor::Fake(f) => {
+            Encryptor::Fake(f, digest) => {
                 let n: Vec<Vec<f64>> = vs.iter().map(|v| normalize(v)).collect();
                 f.encrypt(&n)
                     .await
                     .expect("encrypt")
                     .into_iter()
                     .map(|ciphertext| CkksCiphertextWire {
-                        context_digest: f.info().context_digest,
+                        context_digest: *digest,
                         ciphertext,
                     })
                     .collect()
@@ -91,31 +120,37 @@ impl Encryptor {
 
 #[tokio::test]
 async fn client_ckks_storage_mem_fake() {
-    let fake = Arc::new(FakeBackend::new(64));
-    let h = Harness::start(Options {
-        ckks_backends: vec![fake.clone() as Arc<dyn CkksBackend>],
+    // No CKKS backend at all: the service never needs (or holds) the owner's context.
+    let h = Harness::start(Options::default()).await.expect("harness");
+    let cc = fake_client_context();
+    let enc = Encryptor::Fake(Arc::new(FakeBackend::new(64)), cc.context_digest());
+    client_storage_flow(&h, &cc, &enc, None).await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_ckks_storage_pg_fake_detects_db_tampering() {
+    let Some(h) = Harness::start(Options {
+        store: StoreChoice::Pg,
         ..Options::default()
     })
     .await
-    .expect("harness");
-    let client = h.client();
-    let caps = client.capabilities().await.expect("caps");
-    let info = caps
-        .ckks_profiles
-        .iter()
-        .find(|p| p.context_digest == fake.info().context_digest)
-        .expect("fake profile")
-        .clone();
-    client_storage_flow(&client, &info, &Encryptor::Fake(fake)).await;
+    else {
+        return;
+    };
+    let cc = fake_client_context();
+    let enc = Encryptor::Fake(Arc::new(FakeBackend::new(64)), cc.context_digest());
+    let pg = h.pg.clone();
+    client_storage_flow(&h, &cc, &enc, pg.as_deref()).await;
     h.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_ckks_storage_pg_openfhe() {
     let Some(w) = openfhe_keygen() else { return };
+    // The service runs without any CKKS worker: the owner's secret key stays with the owner.
     let Some(h) = Harness::start(Options {
         store: StoreChoice::Pg,
-        openfhe: Some((w.program.clone(), w.sha, w.key_dir.path().to_path_buf())),
         ..Options::default()
     })
     .await
@@ -124,31 +159,44 @@ async fn client_ckks_storage_pg_openfhe() {
     };
     let client = h.client();
     let caps = client.capabilities().await.expect("caps");
-    let info = caps.ckks_profile(OPENFHE_PROFILE).expect("profile").clone();
-    assert!(info.real_backend);
-    // The owner encrypts locally with a public-only worker on the same context.
+    assert!(caps.ckks_profiles.is_empty());
+    // The owner's context: only its public material is read.
+    let cc = ClientCkksContext::load(w.key_dir.path()).expect("owner context");
     let enc = LocalCkksEncryptor::start(
         &w.program,
         w.sha,
         w.key_dir.path(),
-        Some(info.context_digest),
+        Some(cc.context_digest()),
     )
     .await
     .expect("local encryptor");
-    assert_eq!(enc.context_digest(), info.context_digest);
+    assert_eq!(enc.context_digest(), cc.context_digest());
+    assert_eq!(enc.origin(), ContextOrigin::OwnerKeyDir);
+    // A writer that only holds the owner's public view gets the same context.
+    let writer_ctx =
+        ClientCkksContext::from_view(cc.profile_name(), &cc.public_view(), cc.context_digest())
+            .expect("writer context");
+    assert_eq!(writer_ctx, cc);
     let enc = Encryptor::Local(enc);
-    client_storage_flow(&client, &info, &enc).await;
+    let pg = h.pg.clone();
+    client_storage_flow(&h, &cc, &enc, pg.as_deref()).await;
     if let Encryptor::Local(l) = &enc {
         l.shutdown();
     }
     h.finish().await;
 }
 
-async fn client_storage_flow(client: &SecClient, info: &CkksProfileInfo, enc: &Encryptor) {
+async fn client_storage_flow(
+    h: &Harness,
+    cc: &ClientCkksContext,
+    enc: &Encryptor,
+    pg: Option<&PgBackend>,
+) {
     let dir = tempfile::tempdir().expect("dir");
     let owner = owner_keys(dir.path());
+    let client = &anchored_client(h, &owner);
     let signed = builder("sdk-client-ckks")
-        .client_ckks_storage(&owner, info)
+        .client_ckks_storage(&owner, cc)
         .expect("manifest");
     let m = &signed.manifest;
     let cid = m.collection_id;
@@ -181,10 +229,30 @@ async fn client_storage_flow(client: &SecClient, info: &CkksProfileInfo, enc: &E
             let payload = sealer
                 .seal_wire(&id, format!("payload {i}").as_bytes())
                 .expect("seal");
-            signed_ckks_record(&owner, m, id, ct.clone(), Some(payload), public("ko", 2024))
-                .expect("record")
+            signed_ckks_record(
+                &owner,
+                m,
+                id,
+                ct.clone(),
+                Some(payload),
+                public("ko", 2024),
+                Some(owner_version_now()),
+            )
+            .expect("record")
         })
         .collect::<Vec<_>>();
+    // Unversioned client_ckks_storage records are refused by the SDK.
+    let e = signed_ckks_record(
+        &owner,
+        m,
+        lid("nv"),
+        cts[0].clone(),
+        None,
+        public("ko", 2024),
+        None,
+    )
+    .expect_err("unversioned");
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
     // The budget was charged before the nonces were used, and it is durable.
     let scope = BudgetScope {
         collection_id: cid,
@@ -250,6 +318,20 @@ async fn client_storage_flow(client: &SecClient, info: &CkksProfileInfo, enc: &E
         // Swapping the envelope to another record is detected.
         assert!(sealer.open_wire(&lid("c1"), env).is_err());
     }
+    owner_pins_and_manifest_anchor_bind_reads(h, &owner, m).await;
+    if let Some(pg) = pg {
+        db_tampering_is_detected(
+            client,
+            &owner,
+            &sealer,
+            &signed,
+            &records,
+            enc,
+            pg,
+            &h.client(),
+        )
+        .await;
+    }
 
     // Owner-signed record ids must match their signatures: a re-labelled record is refused.
     let mut forged = records[0].clone();
@@ -280,15 +362,233 @@ async fn client_storage_flow(client: &SecClient, info: &CkksProfileInfo, enc: &E
         .expect_current_revision()
         .build()
         .expect("meta");
+    let before = client.get_collection(&cid).await.expect("view");
     let del = client
         .delete_records(&delete_request(meta, vec![lid("c0")]))
         .await
         .expect("delete");
-    assert_eq!(del.receipt.data_generation, 2);
+    assert_eq!(
+        del.receipt.data_generation,
+        before.head.head.data_generation + 1
+    );
+    // A record deleted through this anchor may only come back with a higher version: the
+    // owner's anchor refuses a resurrected (replayed) old version.
+    let anchor = client.record_freshness().expect("anchor");
+    let mut old_c3 = client
+        .get_records(
+            &cid,
+            &GetRecordsRequest {
+                tenant_id: tenant(),
+                ids: vec![lid("c3")],
+                revision: None,
+                decrypt: false,
+            },
+        )
+        .await
+        .expect("get c3")
+        .records;
+    anchor
+        .observe_deleted(m, &[lid("c3")])
+        .expect("observe delete");
+    let e = anchor
+        .check_read(m, &old_c3)
+        .expect_err("resurrected record");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation);
+    old_c3[0].owner_version = old_c3[0].owner_version.map(|v| v + 1);
+    anchor.check_read(m, &old_c3).expect("newer version");
     client
         .delete_collection(&cid, &new_request_id("drop").expect("rid"))
         .await
         .expect("drop");
+}
+
+/// Read-side integrity against the operator, who holds the service authority key and could
+/// serve a substitute manifest naming its own owner key: a client that pins the owner key
+/// accepts only a manifest signed by it (a client pinned to another owner key refuses the
+/// collection), and a freshness anchor's manifest pin also applies to reads of an explicit
+/// past revision. Before the fix records were verified against whatever owner keys the served
+/// manifest named, and an explicit-revision read skipped the anchor entirely.
+async fn owner_pins_and_manifest_anchor_bind_reads(
+    h: &Harness,
+    owner: &OwnerKeys,
+    m: &sec_protocol::manifest::SecurityManifest,
+) {
+    let cid = m.collection_id;
+    let req = |revision| GetRecordsRequest {
+        tenant_id: tenant(),
+        ids: vec![lid("c0")],
+        revision,
+        decrypt: false,
+    };
+    let pinned = |key| {
+        SecClient::builder(&h.base)
+            .bearer_token(TOKEN)
+            .authority_key(h.authority())
+            .no_proxy()
+            .owner_key(key)
+            .build()
+            .expect("client")
+    };
+    let ok = pinned(owner.signing_key_ref());
+    assert_eq!(
+        ok.get_records(&cid, &req(None))
+            .await
+            .expect("pinned")
+            .records
+            .len(),
+        1
+    );
+    let other_dir = tempfile::tempdir().expect("dir");
+    let stranger = owner_keys(other_dir.path());
+    let e = pinned(stranger.signing_key_ref())
+        .get_records(&cid, &req(None))
+        .await
+        .expect_err("manifest not signed by the pinned owner key");
+    assert_eq!(e.code, ErrorCode::SignatureInvalid, "{e:?}");
+    // An anchor that pinned another manifest for this collection id refuses explicit-revision
+    // reads too.
+    let anchor = Arc::new(RecordFreshness::at(other_dir.path().join("fresh")));
+    let mut swapped = m.clone();
+    swapped.dimension += 1;
+    anchor
+        .check_manifest(&swapped)
+        .expect("pin the other manifest");
+    let anchored = SecClient::builder(&h.base)
+        .bearer_token(TOKEN)
+        .authority_key(h.authority())
+        .no_proxy()
+        .record_freshness(anchor)
+        .build()
+        .expect("client");
+    let head = anchored.get_collection(&cid).await.expect("view").head.head;
+    for revision in [None, Some(head.access_revision)] {
+        let e = anchored
+            .get_records(&cid, &req(revision))
+            .await
+            .expect_err("swapped manifest");
+        assert_eq!(e.code, ErrorCode::IntegrityViolation, "{revision:?} {e:?}");
+    }
+}
+
+/// The operator edits the database directly: a record's whole ciphertext-bearing part (CKKS
+/// ciphertext, payload envelope, owner signature) is swapped with another record's, and a
+/// newer record version is rolled back to its older row. Both are valid owner-signed data, and
+/// both are detected by the SDK on read.
+#[allow(clippy::too_many_arguments)]
+async fn db_tampering_is_detected(
+    client: &SecClient,
+    owner: &OwnerKeys,
+    sealer: &PayloadSealer<'_>,
+    signed: &SignedManifest,
+    records: &[sec_protocol::wire::RecordWrite],
+    enc: &Encryptor,
+    pg: &PgBackend,
+    plain: &SecClient,
+) {
+    let m = &signed.manifest;
+    let cid = m.collection_id;
+    let db = pg.client().await.expect("pg client");
+    let get = |ids: Vec<&str>| GetRecordsRequest {
+        tenant_id: tenant(),
+        ids: ids.into_iter().map(lid).collect(),
+        revision: None,
+        decrypt: false,
+    };
+    let latest = "SELECT sealed FROM records WHERE collection_id = $1 AND logical_id = $2 \
+                  ORDER BY data_generation DESC LIMIT 1";
+    let uuid = *cid.as_uuid();
+    let s0: Vec<u8> = db
+        .query_one(latest, &[&uuid, &"c0"])
+        .await
+        .expect("c0")
+        .get(0);
+    let s3: Vec<u8> = db
+        .query_one(latest, &[&uuid, &"c3"])
+        .await
+        .expect("c3")
+        .get(0);
+    let set = "UPDATE records SET sealed = $3 WHERE collection_id = $1 AND logical_id = $2 \
+               AND data_generation = (SELECT max(data_generation) FROM records \
+               WHERE collection_id = $1 AND logical_id = $2)";
+    db.execute(set, &[&uuid, &"c0", &s3])
+        .await
+        .expect("swap c0");
+    db.execute(set, &[&uuid, &"c3", &s0])
+        .await
+        .expect("swap c3");
+    let e = client
+        .get_records(&cid, &get(vec!["c0"]))
+        .await
+        .expect_err("swapped ciphertext");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{e:?}");
+    db.execute(set, &[&uuid, &"c0", &s0])
+        .await
+        .expect("restore c0");
+    db.execute(set, &[&uuid, &"c3", &s3])
+        .await
+        .expect("restore c3");
+    client
+        .get_records(&cid, &get(vec!["c0", "c3"]))
+        .await
+        .expect("restored");
+
+    // A newer version of c1, then the database is rolled back to the older row.
+    let ct = enc
+        .encrypt(signed, &vectors(1, DIM as usize, 99))
+        .await
+        .remove(0);
+    let payload = sealer
+        .seal_wire(&lid("c1"), b"payload 1, v2")
+        .expect("seal");
+    let v2 = signed_ckks_record(
+        owner,
+        m,
+        lid("c1"),
+        ct,
+        Some(payload),
+        public("ko", 2025),
+        Some(records[1].owner_version.expect("version") + 1_000),
+    )
+    .expect("record");
+    let meta = client
+        .meta(&cid)
+        .await
+        .expect("meta")
+        .expect_current_revision()
+        .build()
+        .expect("meta");
+    client
+        .write_records(&write_request(meta, vec![v2]))
+        .await
+        .expect("write v2");
+    let got = client
+        .get_records(&cid, &get(vec!["c1"]))
+        .await
+        .expect("v2");
+    assert_eq!(
+        got.records[0].owner_version,
+        Some(records[1].owner_version.expect("v") + 1_000)
+    );
+    db.execute(
+        "DELETE FROM records WHERE collection_id = $1 AND logical_id = 'c1' \
+         AND data_generation = (SELECT max(data_generation) FROM records \
+         WHERE collection_id = $1 AND logical_id = 'c1')",
+        &[&uuid],
+    )
+    .await
+    .expect("roll back c1");
+    let e = client
+        .get_records(&cid, &get(vec!["c1"]))
+        .await
+        .expect_err("rolled back record");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{e:?}");
+    // A reader without the anchor still sees a validly signed record: the anchor is what
+    // detects the rollback.
+    let got = plain
+        .get_records(&cid, &get(vec!["c1"]))
+        .await
+        .expect("old c1");
+    assert_eq!(got.records[0].owner_version, records[1].owner_version);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -354,7 +654,7 @@ async fn trusted_ckks_openfhe_client_encrypted_query() {
         .ckks_public(&info.context_digest)
         .await
         .expect("public");
-    let enc = LocalCkksEncryptor::from_public_material(
+    let mut enc = LocalCkksEncryptor::from_public_material(
         &w.program,
         w.sha,
         &dir.path().join("ckks-public"),
@@ -370,8 +670,16 @@ async fn trusted_ckks_openfhe_client_encrypted_query() {
         .await
         .expect("encrypt")
         .remove(0);
-    let rec = signed_ckks_record(&owner, &m, lid("client-ct"), ct, None, public("en", 2024))
-        .expect("record");
+    let rec = signed_ckks_record(
+        &owner,
+        &m,
+        lid("client-ct"),
+        ct,
+        None,
+        public("en", 2024),
+        None,
+    )
+    .expect("record");
     let meta = client
         .meta(&cid)
         .await
@@ -439,6 +747,35 @@ async fn trusted_ckks_openfhe_client_encrypted_query() {
         .expect_err("widened query");
     assert_eq!(e.code, ErrorCode::SignatureInvalid);
     assert_eq!(e.code, ErrorCode::SignatureInvalid);
+
+    // The service's context is never client-side storage: the service holds its secret key.
+    // The SDK refuses to encrypt client_ckks_storage records under it unless explicitly
+    // allowed, and the service refuses such a collection.
+    assert_eq!(enc.origin(), ContextOrigin::ServiceContext);
+    let svc_ctx = ClientCkksContext::from_view(&info.profile_name, &material, info.context_digest)
+        .expect("service context as a client context");
+    let storage = builder("sdk-client-on-service-ctx")
+        .client_ckks_storage(&owner, &svc_ctx)
+        .expect("manifest");
+    let e = enc
+        .encrypt_for(&storage.manifest, std::slice::from_ref(&special))
+        .await
+        .expect_err("service context for client storage");
+    assert_eq!(e.code, ErrorCode::ContextMismatch, "{e:?}");
+    let e = client
+        .create_collection(&CreateCollectionRequest {
+            request_id: new_request_id("create").expect("rid"),
+            manifest: storage.manifest.clone(),
+            owner_signature: Some(storage.signature.clone()),
+        })
+        .await
+        .expect_err("service refuses a service context");
+    assert_eq!(e.code, ErrorCode::ContextMismatch, "{e:?}");
+    // Only an explicit opt-in lets the SDK encrypt for it.
+    enc.allow_service_context_for_storage();
+    enc.encrypt_for(&storage.manifest, std::slice::from_ref(&special))
+        .await
+        .expect("explicitly allowed");
 
     // Public material for a different digest is refused before anything is written.
     let mut wrong = material.clone();

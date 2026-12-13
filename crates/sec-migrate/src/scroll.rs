@@ -205,13 +205,94 @@ fn valid_collection_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// `true` for `localhost` and loopback IP literals.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Transport settings of [`HttpScrollSource`].
+#[derive(Debug, Clone, Default)]
+pub struct ScrollTransport {
+    /// PEM CA certificates trusted in addition to the web PKI roots.
+    pub ca_pem: Option<Vec<u8>>,
+    /// Allow `http://` to a non-loopback host (the API key and every legacy point would
+    /// cross the network in clear).
+    pub allow_insecure_http: bool,
+}
+
+impl ScrollTransport {
+    /// From `SEC_LEGACY_CA_FILE` (PEM, at most 1 MiB) and `SEC_LEGACY_ALLOW_INSECURE_HTTP=1`.
+    pub fn from_env() -> Result<Self> {
+        use std::io::Read;
+        let ca_pem = match std::env::var("SEC_LEGACY_CA_FILE") {
+            Ok(p) => {
+                let f = std::fs::File::open(&p)
+                    .map_err(|_| invalid("cannot open SEC_LEGACY_CA_FILE"))?;
+                let mut pem = Vec::new();
+                f.take((1 << 20) + 1)
+                    .read_to_end(&mut pem)
+                    .map_err(|_| invalid("cannot read SEC_LEGACY_CA_FILE"))?;
+                if pem.len() > 1 << 20 {
+                    return Err(invalid("SEC_LEGACY_CA_FILE is too large"));
+                }
+                Some(pem)
+            }
+            Err(_) => None,
+        };
+        Ok(ScrollTransport {
+            ca_pem,
+            allow_insecure_http: std::env::var("SEC_LEGACY_ALLOW_INSECURE_HTTP")
+                .is_ok_and(|v| v == "1"),
+        })
+    }
+}
+
 impl HttpScrollSource {
+    /// A source with the default transport (web PKI roots; `http` only to loopback).
     pub fn new(
         base_url: impl Into<String>,
         collection: impl Into<String>,
         api_key: Option<String>,
         page_size: u32,
     ) -> Result<Self> {
+        Self::with_transport(
+            base_url,
+            collection,
+            api_key,
+            page_size,
+            &ScrollTransport::default(),
+        )
+    }
+
+    /// A source over `transport`. Plaintext `http` to a non-loopback host is refused unless
+    /// `transport.allow_insecure_http`; `HTTP(S)_PROXY` and redirects are not followed (the
+    /// API key must reach only the legacy server).
+    pub fn with_transport(
+        base_url: impl Into<String>,
+        collection: impl Into<String>,
+        api_key: Option<String>,
+        page_size: u32,
+        transport: &ScrollTransport,
+    ) -> Result<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let url = reqwest::Url::parse(&base_url).map_err(|_| invalid("invalid legacy url"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| invalid("legacy url has no host"))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if transport.allow_insecure_http || is_loopback_host(host) => {}
+            "http" => {
+                return Err(invalid(
+                    "plaintext http to a non-loopback legacy server is refused (use https, or \
+                     SEC_LEGACY_ALLOW_INSECURE_HTTP=1)",
+                ));
+            }
+            _ => return Err(invalid("legacy url must be http(s)")),
+        }
         let collection = collection.into();
         if !valid_collection_name(&collection) {
             return Err(invalid("legacy collection name has unsupported characters"));
@@ -219,13 +300,27 @@ impl HttpScrollSource {
         if page_size == 0 || page_size > 10_000 {
             return Err(invalid("page size must be within 1..=10000"));
         }
-        let http = reqwest::Client::builder()
+        let mut b = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(120))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(pem) = &transport.ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_| invalid("invalid PEM CA bundle"))?;
+            if certs.is_empty() {
+                return Err(invalid("the CA bundle holds no certificate"));
+            }
+            for c in certs {
+                b = b.add_root_certificate(c);
+            }
+        }
+        let http = b
             .build()
             .map_err(|_| err(ErrorCode::Internal, "cannot build HTTP client"))?;
         Ok(HttpScrollSource {
             http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url,
             collection,
             api_key,
             page_size,
@@ -272,10 +367,19 @@ impl ScrollSource for HttpScrollSource {
         {
             return fail(ErrorCode::LimitExceeded, "scroll page too large");
         }
-        let bytes = resp
-            .bytes()
+        // Stream with the cap: a missing or lying Content-Length cannot make the page larger.
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|_| err(ErrorCode::Unavailable, "legacy scroll response truncated"))?;
+            .map_err(|_| err(ErrorCode::Unavailable, "legacy scroll response truncated"))?
+        {
+            if bytes.len() + chunk.len() > MAX_PAGE_BYTES {
+                return fail(ErrorCode::LimitExceeded, "scroll page too large");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         ScrollResponse::parse(&bytes)
     }
 }
@@ -452,6 +556,63 @@ fn parse_one(v: &Value) -> Result<LegacyVector> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_scroll_refuses_plaintext_to_remote_hosts() {
+        let t = ScrollTransport::default();
+        for ok in [
+            "http://127.0.0.1:6333",
+            "http://localhost:6333",
+            "https://legacy.internal",
+        ] {
+            HttpScrollSource::with_transport(ok, "c", None, 10, &t).unwrap();
+        }
+        let e = HttpScrollSource::with_transport("http://legacy.internal:6333", "c", None, 10, &t)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        let allow = ScrollTransport {
+            allow_insecure_http: true,
+            ..ScrollTransport::default()
+        };
+        HttpScrollSource::with_transport("http://legacy.internal:6333", "c", None, 10, &allow)
+            .unwrap();
+        let bad_ca = ScrollTransport {
+            ca_pem: Some(b"not pem".to_vec()),
+            ..ScrollTransport::default()
+        };
+        assert!(HttpScrollSource::with_transport("https://x", "c", None, 10, &bad_ca).is_err());
+    }
+
+    /// A page without Content-Length larger than the cap is refused while streaming.
+    #[tokio::test]
+    async fn http_scroll_caps_pages_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+            let chunk = vec![b' '; 1 << 20];
+            for _ in 0..(MAX_PAGE_BYTES / chunk.len() + 2) {
+                let head = format!("{:x}\r\n", chunk.len());
+                if sock.write_all(head.as_bytes()).await.is_err()
+                    || sock.write_all(&chunk).await.is_err()
+                    || sock.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let mut src = HttpScrollSource::new(format!("http://{addr}"), "c", None, 10).unwrap();
+        let e = src.page(None).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::LimitExceeded, "{e:?}");
+        server.abort();
+    }
 
     #[test]
     fn parse_page_and_ids() {

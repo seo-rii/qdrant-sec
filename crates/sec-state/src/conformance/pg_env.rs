@@ -106,6 +106,11 @@ impl PgBackend {
         PgStore::connect_config(self.db.clone(), cfg, 16).await
     }
 
+    /// Driver configuration of this database (stores with other options or pool sizes).
+    pub fn config(&self) -> Config {
+        self.db.clone()
+    }
+
     /// A direct client to this database (for row-level assertions).
     pub async fn client(&self) -> Result<Client, String> {
         connect(&self.db).await

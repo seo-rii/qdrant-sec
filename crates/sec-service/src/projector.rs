@@ -137,10 +137,10 @@ async fn project(
     }
     let q = s.qdrant()?;
     let meta = s.store.get_collection_meta(tenant, coll).await?;
-    let gens = s.store.list_projection_generations(tenant, coll).await?;
-    let active = meta
-        .active_projection_generation
-        .and_then(|a| gens.iter().find(|g| g.generation == a).cloned());
+    let active = match meta.active_projection_generation {
+        Some(a) => s.store.get_projection_generation(tenant, coll, a).await?,
+        None => None,
+    };
     if active.as_ref().is_some_and(|a| a.source_revision >= target) {
         return retire(s, tenant, coll).await;
     }
@@ -295,7 +295,11 @@ async fn retire(s: &AppState, tenant: &TenantId, coll: &CollectionId) -> Result<
         {
             Ok(()) => {
                 claimed.push(g.generation);
-                held = held.saturating_sub(1);
+                // Losing builds (building/ready below the active generation) are dropped too
+                // but never held the rebuild back.
+                if g.status == ProjectionStatus::Retired {
+                    held = held.saturating_sub(1);
+                }
             }
             // Leased again since the listing: try on a later pass.
             Err(e) if e.code == ErrorCode::Unavailable => {}

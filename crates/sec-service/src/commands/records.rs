@@ -69,6 +69,7 @@ pub(crate) async fn managed_mutations(
                 ckks: None,
                 client_payload: None,
                 signature: None,
+                owner_version: None,
             },
         })
         .collect())
@@ -150,6 +151,7 @@ pub(crate) async fn trusted_mutations(
                 }),
                 client_payload: None,
                 signature,
+                owner_version: None,
             },
         });
     }
@@ -177,6 +179,7 @@ pub(crate) fn client_mutations(records: Vec<ClientCkksRecordPlan>) -> Vec<Record
                 ckks: Some(r.ciphertext),
                 client_payload: r.client_payload,
                 signature: Some(r.signature),
+                owner_version: Some(r.owner_version),
             },
         })
         .collect()
@@ -184,11 +187,63 @@ pub(crate) fn client_mutations(records: Vec<ClientCkksRecordPlan>) -> Vec<Record
 
 pub(super) async fn write_client(
     x: &mut Exec<'_>,
-    _ctx: &CollectionContext,
+    ctx: &CollectionContext,
     plan: WritePlan<ClientCkksRecordPlan>,
 ) -> Result<CommandOutput, SecError> {
+    check_owner_versions(x, ctx, &plan).await?;
     let mutations = client_mutations(plan.records);
     commit(x, &plan.meta, plan.request_digest, mutations, false).await
+}
+
+/// client_ckks_storage: every record's owner version must be above the stored record's, so
+/// an older owner-signed version cannot be written back by a write_data holder (replay).
+///
+/// The write is CAS-bound (`expected_revision` is required for this profile), so reading the
+/// records at the head the CAS names is atomic with the commit: if any write lands in between,
+/// the commit fails with `STALE_REVISION`. A record without a stored version (written before
+/// versions existed) accepts any version here. The state store additionally refuses, inside
+/// the commit, any version at or below the highest one ever written for the id
+/// (`record_owner_marks`), which survives deletes and record version GC: a deleted id is
+/// missing at the head, so this check alone would accept an old signed record after a delete.
+async fn check_owner_versions(
+    x: &Exec<'_>,
+    ctx: &CollectionContext,
+    plan: &WritePlan<ClientCkksRecordPlan>,
+) -> Result<(), SecError> {
+    let head = &ctx.head().head;
+    if plan.meta.expected_revision != Some(head.access_revision) {
+        return Err(SecError::new(
+            ErrorCode::StaleRevision,
+            "expected revision does not match the head",
+        ));
+    }
+    let ids: Vec<LogicalId> = plan.records.iter().map(|r| r.logical_id.clone()).collect();
+    let lookup = x
+        .state
+        .store
+        .get_records(
+            &x.principal.tenant_id,
+            &ctx.collection_id(),
+            &ids,
+            Some(head.data_generation),
+        )
+        .await?;
+    let stored: BTreeMap<&LogicalId, u64> = lookup
+        .found
+        .iter()
+        .filter_map(|r| r.content.owner_version.map(|v| (&r.logical_id, v)))
+        .collect();
+    for r in &plan.records {
+        if let Some(old) = stored.get(&r.logical_id)
+            && r.owner_version <= *old
+        {
+            return Err(SecError::new(
+                ErrorCode::StaleRevision,
+                "owner record version must be above the stored version",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn delete(
@@ -235,6 +290,7 @@ pub(crate) fn record_view(
         ckks: c.ckks,
         client_payload: c.client_payload,
         signature: c.signature,
+        owner_version: c.owner_version,
     }
 }
 

@@ -1,0 +1,63 @@
+# systemd unit example for qdrant-sec on a host (docs/OPERATIONS.md §4).
+#
+# Layout: /usr/local/bin/qdrant-sec, /opt/qdrant-sec/openfhe-ckks-worker (pinned by
+# ckks.worker_sha256), configuration and secrets in /etc/qdrant-sec (root:qdrant-sec 0750; secret
+# files owned by qdrant-sec, mode 0600), state in /var/lib/qdrant-sec, the nonce floor in
+# /var/lib/qdrant-sec-floor (a separate filesystem or volume, backed up apart from the database),
+# audit log in /var/log/qdrant-sec. Create the user with:
+#   useradd --system --home-dir /var/lib/qdrant-sec --shell /usr/sbin/nologin qdrant-sec
+# Apply database migrations with the schema-owner role before starting or upgrading:
+#   qdrant-sec db migrate --config /etc/qdrant-sec/migrate.toml
+
+[Unit]
+Description=qdrant-sec security service in front of Qdrant
+Documentation=file:///usr/share/doc/qdrant-sec/OPERATIONS.md
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=exec
+User=qdrant-sec
+Group=qdrant-sec
+ExecStart=/usr/local/bin/qdrant-sec serve --config /etc/qdrant-sec/qdrant-sec.toml
+Environment=QDRANT_SEC_LOG_FORMAT=json
+# SIGTERM drains in-flight requests for listen.shutdown_grace_ms (default 30 s).
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+UMask=0077
+
+StateDirectory=qdrant-sec qdrant-sec-floor
+StateDirectoryMode=0700
+LogsDirectory=qdrant-sec
+LogsDirectoryMode=0700
+ReadOnlyPaths=/etc/qdrant-sec /opt/qdrant-sec
+
+# Sandboxing. The CKKS worker is a child of the service and inherits all of this; it confines
+# itself further (Landlock + seccomp) after loading its keys (docs/SECURITY_MODEL.md §7).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

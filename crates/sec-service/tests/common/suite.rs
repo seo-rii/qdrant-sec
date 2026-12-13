@@ -695,7 +695,24 @@ async fn trusted(h: &Harness, fake: &FakeBackend) {
 async fn client(h: &Harness, fake: &FakeBackend) {
     let info = fake.info().clone();
     let owner = Owner::new();
-    let m = client_manifest(TENANT_A, 4, &info.profile_name, info.context_digest, &owner);
+    // A context whose secret key the service holds is never client-side storage.
+    let (cname, cdigest) = client_context();
+    for (name, digest) in [
+        (info.profile_name.as_str(), info.context_digest),
+        (cname, info.context_digest),
+    ] {
+        let svc = client_manifest(TENANT_A, 4, name, digest, &owner);
+        let (s, v) = h
+            .post(
+                "/sec/v1/collections",
+                TOK_ADMIN,
+                &json!({"request_id": "cc-svc", "manifest": svc, "owner_signature": owner.sign_manifest(&svc)}),
+            )
+            .await;
+        expect_err(s, &v, "CONTEXT_MISMATCH");
+    }
+    // The owner's own context: the service has no worker and no secret key for it.
+    let m = client_manifest(TENANT_A, 4, cname, cdigest, &owner);
     let (s, v) = h
         .post(
             "/sec/v1/collections",
@@ -741,6 +758,71 @@ async fn client(h: &Harness, fake: &FakeBackend) {
         )
         .await;
     expect_err(s, &v, "STALE_REVISION");
+    // A replayed (validly signed) older version, or the same version again, is refused at
+    // the current revision; a newer version is accepted.
+    let c1_old = signed_ckks_record_at(
+        &m,
+        &owner,
+        "c1",
+        ct(1.0),
+        "en",
+        2020,
+        recs[0].owner_version.map(|v| v - 1),
+    );
+    for (rid, rec) in [("cw3", c1_old), ("cw4", recs[0].clone())] {
+        let (s, v) = h
+            .post(
+                &w,
+                TOK_ADMIN,
+                &write_req(meta(h, &v0, rid, Some(1)), vec![rec]),
+            )
+            .await;
+        expect_err(s, &v, "STALE_REVISION");
+    }
+    let newer = signed_ckks_record(&m, &owner, "c1", ct(1.0), "en", 2020);
+    h.ok(
+        &w,
+        TOK_ADMIN,
+        &write_req(meta(h, &v0, "cw5", Some(1)), vec![newer.clone()]),
+    )
+    .await;
+    let unversioned = signed_ckks_record_at(&m, &owner, "c3", ct(3.0), "en", 2020, None);
+    let (s, v) = h
+        .post(
+            &w,
+            TOK_ADMIN,
+            &write_req(meta(h, &v0, "cw6", Some(2)), vec![unversioned]),
+        )
+        .await;
+    expect_err(s, &v, "INVALID_ARGUMENT");
+    // A deleted record cannot be written back with its old owner-signed version: the store
+    // keeps the highest version per id through the delete (before the fix the deleted id had
+    // no stored version, so any version was accepted).
+    let c3 = signed_ckks_record(&m, &owner, "c3", ct(3.0), "en", 2020);
+    h.ok(
+        &w,
+        TOK_ADMIN,
+        &write_req(meta(h, &v0, "cw7", Some(2)), vec![c3.clone()]),
+    )
+    .await;
+    h.ok(
+        &coll_path(&created, "/records:delete"),
+        TOK_ADMIN,
+        &sec_protocol::wire::DeleteRecordsRequest {
+            meta: meta(h, &v0, "cd1", Some(3)),
+            ids: vec![lid("c3")],
+        },
+    )
+    .await;
+    let (s, v) = h
+        .post(
+            &w,
+            TOK_ADMIN,
+            &write_req(meta(h, &v0, "cw8", Some(4)), vec![c3]),
+        )
+        .await;
+    expect_err(s, &v, "STALE_REVISION");
+    let recs = vec![newer, recs[1].clone()];
     let g = h
         .ok(
             &coll_path(&created, "/records:get"),
@@ -754,6 +836,11 @@ async fn client(h: &Harness, fake: &FakeBackend) {
         )
         .await;
     assert!(g["records"][0]["signature"].is_object(), "{g}");
+    assert_eq!(
+        g["records"][0]["owner_version"].as_u64(),
+        recs[0].owner_version,
+        "{g}"
+    );
     let (s, v) = h
         .post(
             &coll_path(&created, "/search"),

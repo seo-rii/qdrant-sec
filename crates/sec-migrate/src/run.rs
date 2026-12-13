@@ -4,19 +4,26 @@
 //! On a failure after the destination was created, the destination collection is deleted
 //! (a half-imported collection is never left looking like a migration result) and the error
 //! says so.
+//!
+//! The source freeze is the operator's assertion (`source_frozen` in the descriptor). With a
+//! [`SourceRecheck`], the source is read again after the validation and the certificate is
+//! only issued when its digest did not change (`source_rechecked`).
 
 use std::fmt;
 use std::sync::Arc;
 
-use sec_client::{OwnerKeys, SecClient};
-use sec_protocol::{ErrorCode, SecError};
+use async_trait::async_trait;
+use sec_client::{ClientCkksContext, OwnerKeys, SecClient};
+use sec_protocol::{Digest32, ErrorCode, SecError};
 
 use crate::certificate::{MigrationCertificate, certificate_body, sign_certificate};
 use crate::classify::classify;
 use crate::descriptor::LegacyCollectionDescriptor;
 use crate::error::{Result, fail};
 use crate::extract::{ExtractInputs, extract};
-use crate::import::{ImportContext, Imported, import};
+use crate::import::{
+    ImportContext, Imported, drop_validation_replica, import, import_validation_replica,
+};
 use crate::inventory::{CollectionInventory, Verdict, inventory};
 use crate::keys::LegacyTrust;
 use crate::owner::CkksEncrypt;
@@ -35,8 +42,19 @@ pub struct MigrationRequest<'a> {
     /// The owner's new v2 keys; they also sign the certificate.
     pub owner: Arc<OwnerKeys>,
     pub ckks_encryptor: Option<&'a dyn CkksEncrypt>,
+    /// client_ckks_storage: the owner's own CKKS context (public material).
+    pub client_ckks_context: Option<&'a ClientCkksContext>,
+    /// Reads the legacy source again after the validation (live sources).
+    pub source_recheck: Option<&'a dyn SourceRecheck>,
     /// Unix time of the certificate (milliseconds).
     pub now_unix_ms: u64,
+}
+
+/// Read the legacy source again and return its digest
+/// ([`LegacySnapshot::source_digest`]).
+#[async_trait]
+pub trait SourceRecheck: Send + Sync {
+    async fn source_digest(&self) -> Result<Digest32>;
 }
 
 pub struct MigrationOutcome {
@@ -142,21 +160,62 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
         client: req.client,
         owner: Some(req.owner.clone()),
         ckks_encryptor: req.ckks_encryptor,
+        client_ckks_context: req.client_ckks_context,
     };
     let mut imported = import(&ctx, req.plan, &ds).await?;
+    // Private rebuilds: validation searches run on a separate replica, never on the
+    // production checkpoint.
+    let mut replica = None;
+    if ds.target.is_private() && req.plan.validation.sample > 0 {
+        match import_validation_replica(&ctx, req.plan, &ds).await {
+            Ok(r) => replica = Some(r),
+            Err(e) => return Err(cleanup(req.client, &imported, e).await),
+        }
+    }
     let vctx = ValidationContext {
         client: req.client,
         owner: Some(&req.owner),
     };
-    let validation = match validate(vctx, &ds, &mut imported, &req.plan.validation).await {
+    let validation = validate(
+        vctx,
+        &ds,
+        &mut imported,
+        replica.as_mut(),
+        &req.plan.validation,
+    )
+    .await;
+    if let Some(r) = replica {
+        let dir = req.plan.private.as_ref().map(|p| p.state_dir.clone());
+        let dropped = match &dir {
+            Some(d) => drop_validation_replica(req.client, r, d).await,
+            None => Ok(()),
+        };
+        if let Err(e) = dropped {
+            return Err(cleanup(req.client, &imported, e).await);
+        }
+    }
+    let validation = match validation {
         Ok(v) => v,
         Err(e) => return Err(cleanup(req.client, &imported, e).await),
     };
     if let Err(e) = require_ok(&validation) {
         return Err(cleanup(req.client, &imported, e).await);
     }
-    // The certificate names the state after validation (private searches advance the
-    // access revision and roots).
+    let mut rechecked = false;
+    if let Some(r) = req.source_recheck {
+        match r.source_digest().await {
+            Ok(d) if d == req.snapshot.source_digest() => rechecked = true,
+            Ok(_) => {
+                let e = SecError::new(
+                    ErrorCode::StaleRevision,
+                    "the legacy source changed during the migration (it was not frozen)",
+                );
+                return Err(cleanup(req.client, &imported, e).await);
+            }
+            Err(e) => return Err(cleanup(req.client, &imported, e).await),
+        }
+    }
+    // The certificate names the state after validation.
     let view = match req
         .client
         .get_collection(&imported.manifest.manifest.collection_id)
@@ -180,6 +239,8 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
         req.owner.signing_key_ref(),
         req.now_unix_ms,
     );
+    let mut body = body;
+    body.source.source_rechecked = rechecked;
     let certificate = match sign_certificate(&req.owner, body) {
         Ok(c) => c,
         Err(e) => return Err(cleanup(req.client, &imported, e).await),

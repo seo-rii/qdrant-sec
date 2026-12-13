@@ -25,6 +25,9 @@
   "nonce.managed": "AQIDBAUGBwgJCgsM",
   "sign.receipt.message": "AAAAH3FkcmFudC1zZWMvdjIvcmVjZWlwdC1zaWduYXR1cmXjQVp6FGWWYviIAnsFwPti3kROA2iouvMSYvS6OOpTMQ",
   "sign.receipt.signature": "GgBlfvwSibLqfDQP9-0dN0ifI4dPrXFHiNmZvh1dHUKNH90W-LC-sbhbc1yj92bIrBx6v8gg37F3bMDF9sIBBQ",
+  "sign.record.message": "AAAAHnFkcmFudC1zZWMvdjIvcmVjb3JkLXNpZ25hdHVyZQAAAAh0ZW5hbnQtYTI0VniQq83vEjRWeJCrze8AAAAAAABAAIAAAAAAAAABAAAABWRvYy0xAQ8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8Pn2SnR-G5fxMfq7a0Rylsm28CAeefs8U1bmx36JtqgGoAAAAAAQAAAAhjYXRlZ29yeQQAAAABeA",
+  "sign.record.public_key": "SAdaWX5yGhVuLgeZ3lzAxTJNxufq8c3UYlCGjsUyFd0",
+  "sign.record.signature": "_BrG48qV4vMgfdAyDffKnZMJWVnl9Oii1m2iWTTdeBtLb-9WIbVZBsG-TejwWqOjmIeM_FoNwUG3R3aYUPoGCg",
   "sign.session_grant.message": "AAAAJXFkcmFudC1zZWMvdjIvc2Vzc2lvbi1ncmFudC1zaWduYXR1cmUm_fuhYuNIj_aap0KNjhMvNOFw3ap0qwioYfqYBaGccQ",
   "sign.session_grant.signature": "NJ62ny1aCr4mkiR5yEKoR4g-VF7_UGPbj7ESeYkO4hwBsxBviQ84ugzqaLlBF2ddd8EYymcYFeVScbUp8ZJICg",
   "sign.session_grant.signed_digest": "VXMvjvWeIBWX7PzHLCQzZAwzZNbBrTqm6wzCCqdVQDI"

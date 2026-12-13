@@ -53,6 +53,17 @@ pub struct StoreConfig {
     /// transaction deletes (PostgreSQL only): a pass runs page by page and releases the
     /// collection's head lock between pages.
     pub history_gc_page: u32,
+    /// Most new versions (record versions, bucket versions) one version-GC transaction
+    /// examines (PostgreSQL only). The horizon is fixed in a short transaction under the
+    /// collection lock; the deletes then run page by page without it.
+    pub version_gc_page: u32,
+    /// Bound on how far a caller's clock may run ahead of the database clock in expiry
+    /// decisions (PostgreSQL only; `None`: the caller's `now_ms` is used as is). Session,
+    /// read lease, export freeze and outbox claim expiry, and the GC horizons, use
+    /// `min(now_ms, database clock + bound)`: an instance whose clock is fast (or was stepped
+    /// forward) cannot expire state that the others still consider live by more than the
+    /// bound. The service sets it to `policy.max_clock_skew_ms`.
+    pub max_clock_ahead_ms: Option<u64>,
 }
 
 impl Default for StoreConfig {
@@ -65,6 +76,8 @@ impl Default for StoreConfig {
             max_scan_limit: 10_000,
             max_tx_retries: 16,
             history_gc_page: 1_000,
+            version_gc_page: 1_000,
+            max_clock_ahead_ms: None,
         }
     }
 }
@@ -101,6 +114,47 @@ pub struct CollectionMeta {
     pub acked_access_revision: u64,
     /// Import request that created the collection (`None` for a plain create).
     pub origin_request_id: Option<RequestId>,
+    /// When the collection was deleted (`None` while it is not).
+    pub deleted_at_ms: Option<u64>,
+    /// Request that deleted it: an exact retry of that request is answered again.
+    pub delete_request_id: Option<RequestId>,
+    /// When the deleted collection's rows were purged (only the tombstone is left).
+    pub purged_at_ms: Option<u64>,
+}
+
+/// Result of [`crate::StateStore::delete_collection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// Always `deleted`.
+    pub status: CollectionStatus,
+    /// The request was an exact retry of the delete that already happened.
+    pub replayed: bool,
+    /// Projection generations still to be removed from Qdrant (`dropping`): the caller drops
+    /// them and marks them dropped; the GC pass retries whatever it could not.
+    pub pending_generations: Vec<u64>,
+}
+
+/// Result of one [`crate::StateStore::purge_deleted_collection`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Rows deleted by this call.
+    pub rows: u64,
+    /// Every row except the tombstone is gone (`purged_at_ms` is set).
+    pub purged: bool,
+}
+
+/// What the state store knows about a Qdrant projection collection, looked up by collection id
+/// alone (the projection reconciler, which starts from Qdrant collection names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationOwner {
+    pub tenant_id: TenantId,
+    /// The collection is deleted (possibly purged).
+    pub deleted: bool,
+    /// Current active generation.
+    pub active: Option<u64>,
+    /// The state row of the generation, `None` if there is none (never registered here, or
+    /// collected after it was dropped).
+    pub generation: Option<ProjectionGeneration>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -125,6 +179,9 @@ pub struct RecordContent {
     pub client_payload: Option<SealedEnvelopeWire>,
     #[serde(default)]
     pub signature: Option<Signature>,
+    /// Owner record version bound by `signature` (client_ckks_storage).
+    #[serde(default)]
+    pub owner_version: Option<u64>,
 }
 
 /// Mutations travel in batches of mostly `Put`s; boxing the content would only add an
@@ -299,6 +356,9 @@ pub struct GcReport {
     pub deleted: u64,
     /// New floor: reads below it are refused from now on.
     pub floor: u64,
+    /// Delete transactions the pass ran (PostgreSQL: one per page of new versions, none when
+    /// nothing was written since the last completed pass; the in-memory store reports 0).
+    pub batches: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -395,8 +455,15 @@ pub struct SessionRecord {
     pub baseline_data_generation: u64,
     pub baseline_access_revision: u64,
     pub baseline_roots: Vec<RootEntry>,
+    /// Start of the current lease: the open, then every lease renewal (a read window or stage
+    /// chunk renews it by progress, `logic::progress_lease`). `expires_at_ms - opened_at_ms`
+    /// is the session's lease length.
     pub opened_at_ms: u64,
     pub expires_at_ms: u64,
+    /// Lease end signed into the session's grant: `expires_at_ms` at open. Lease renewal
+    /// leaves it unchanged, so an idempotent re-open re-signs the identical grant (the grant
+    /// digest is recorded once and bound by a recovery commit).
+    pub grant_expires_at_ms: u64,
     pub status: SessionStatus,
     /// Windows recorded under this session, ascending seq (recovery replays included).
     pub windows: Vec<StoredWindow>,
@@ -708,6 +775,8 @@ pub struct AbandonInput {
 pub struct AbandonOutcome {
     pub abandoned: u64,
     pub status: CollectionStatus,
+    /// Windows the abandoned sessions recorded (see `AbandonSessionResponse`).
+    pub revealed: Vec<RecordedWindow>,
 }
 
 /// Replace a service-authority manifest by one that differs only in `key_epoch` (managed key

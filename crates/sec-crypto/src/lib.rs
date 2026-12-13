@@ -5,9 +5,10 @@
 //! - [`kdf`]: HKDF-SHA256 with a typed, fully bound context.
 //! - [`envelope`]: `SealedEnvelope` v2 and fixed-size ORAM bucket sealing.
 //! - [`merkle`]: ORAM-tree Merkle hashing, window verification, server-side root update.
-//! - [`nonce`]: managed AEAD nonce leases, allocator contract, [`nonce::ManagedAead`].
-//! - [`legacy`]: byte-exact v1 encoders/verifiers. **Migration only** (`sec-migrate`); serving
-//!   paths must not use it, and nothing from it is re-exported here (spec §20, §21).
+//! - [`nonce`]: managed AEAD nonce leases and the allocator contract.
+//! - `legacy` (feature `legacy`, enabled only by `sec-migrate`): byte-exact v1 readers and
+//!   verifiers. **Migration only**: the serving crates are built without it, so they cannot
+//!   call it (spec §8, §20, §21).
 //!
 //! No networking, no Qdrant, no database (spec §8).
 #![forbid(unsafe_code)]
@@ -16,6 +17,7 @@ pub mod aead;
 pub mod envelope;
 pub mod error;
 pub mod kdf;
+#[cfg(feature = "legacy")]
 pub mod legacy;
 pub mod merkle;
 pub mod nonce;

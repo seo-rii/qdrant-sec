@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 pub use mem::{MemBackup, MemStore};
 pub use nonce_alloc::DurableNonceAllocator;
-pub use pg::PgStore;
+pub use pg::{PgConnectOptions, PgStore};
 pub use types::*;
 
 /// Persistence interface of qdrant-sec (design §5). All methods are short transactions; none
@@ -74,9 +74,11 @@ pub trait StateStore: Send + Sync {
         display_name: &str,
     ) -> StoreResult<Vec<CollectionId>>;
 
-    /// Administrative status change. Clearing `recovery_required` (or a freeze) while an
-    /// unresolved private session exists fails with `RecoveryRequired`; while an export holds
-    /// the freeze, with `Unavailable`.
+    /// Administrative status change. Unfreezing while an unresolved private session exists
+    /// moves the collection to `recovery_required` (the owner recovers or abandons); clearing
+    /// `recovery_required` itself then fails with `RecoveryRequired`; while an export holds the
+    /// freeze, `Unavailable`. `deleted` has the effects of [`Self::delete_collection`] without
+    /// a request id.
     async fn set_collection_status(
         &self,
         tenant: &TenantId,
@@ -84,6 +86,43 @@ pub trait StateStore: Send + Sync {
         status: CollectionStatus,
         now_ms: u64,
     ) -> StoreResult<CollectionView>;
+
+    /// Delete a collection, first phase (RECOVERY.md §11.3): `deleted` from now on (every API
+    /// call sees `NotFound`), live read leases are revoked and every projection generation not
+    /// yet dropped is claimed for deletion (`dropping`) in the same transaction. The caller
+    /// removes those generations from Qdrant and marks them dropped; whatever it cannot, the GC
+    /// pass retries ([`Self::list_deleted_collections`]). An exact retry (same `request_id`) of
+    /// the delete is answered again with the generations still pending; any other request on
+    /// a deleted collection is `NotFound`.
+    async fn delete_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        request_id: &RequestId,
+        now_ms: u64,
+    ) -> StoreResult<DeleteOutcome>;
+
+    /// Deleted collections whose rows are not purged yet, in `(tenant, collection)` order after
+    /// `after` (projection cleanup and purge sweep).
+    async fn list_deleted_collections(
+        &self,
+        after: Option<CollectionKey>,
+        limit: u32,
+    ) -> StoreResult<Vec<CollectionKey>>;
+
+    /// Delete a deleted collection's rows (records, buckets, sessions and windows, operations,
+    /// owner keys, leases, exports, outbox rows, projection generations) once every projection
+    /// generation is dropped and `retention.history_ms` has passed since the delete; the
+    /// collection and head rows stay as a tombstone (collection ids are never reused). The
+    /// PostgreSQL store deletes `StoreConfig::history_gc_page` rows per table and transaction
+    /// and returns after one pass over the tables: call again until `purged`.
+    async fn purge_deleted_collection(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        retention: Retention,
+        now_ms: u64,
+    ) -> StoreResult<PurgeReport>;
 
     // ----- records ---------------------------------------------------------------------------
 
@@ -148,7 +187,10 @@ pub trait StateStore: Send + Sync {
         now_ms: u64,
     ) -> StoreResult<ReadLease>;
 
-    /// Delete record versions superseded at or before `min(head, oldest live lease)`.
+    /// Delete record versions superseded at or before `min(head, oldest live lease)`. The
+    /// PostgreSQL store raises the floor in a short transaction under the collection lock and
+    /// then deletes without it, `StoreConfig::version_gc_page` new versions per transaction,
+    /// reading only versions written since its last completed pass.
     async fn gc_record_versions(
         &self,
         tenant: &TenantId,
@@ -157,7 +199,8 @@ pub trait StateStore: Send + Sync {
     ) -> StoreResult<GcReport>;
 
     /// Delete bucket versions superseded at or before `min(head, latest acked checkpoint,
-    /// oldest live lease, baseline of any open or unresolved session)`.
+    /// oldest live lease, baseline of any open or unresolved session)`, paged like
+    /// [`Self::gc_record_versions`].
     async fn gc_bucket_versions(
         &self,
         tenant: &TenantId,
@@ -199,7 +242,20 @@ pub trait StateStore: Send + Sync {
     // ----- managed nonces (design §14) -------------------------------------------------------
 
     /// Durably allocate the next writer epoch of `(key_id, key_epoch)`; strictly increasing.
-    async fn register_writer(&self, key_id: &KeyId, key_epoch: KeyEpoch) -> StoreResult<u32>;
+    async fn register_writer(&self, key_id: &KeyId, key_epoch: KeyEpoch) -> StoreResult<u32> {
+        self.register_writer_above(key_id, key_epoch, 0).await
+    }
+
+    /// Durably allocate a writer epoch of `(key_id, key_epoch)` strictly above both every epoch
+    /// this store handed out and `floor` (an epoch known to be used outside this database: the
+    /// service's nonce floor after a restore). Atomic: `max(stored, floor) + 1` becomes the
+    /// stored maximum.
+    async fn register_writer_above(
+        &self,
+        key_id: &KeyId,
+        key_epoch: KeyEpoch,
+        floor: u32,
+    ) -> StoreResult<u32>;
 
     /// Reserve `count` counters of a registered writer. Ranges never overlap and are never
     /// reissued; the total per key is bounded (`BudgetExceeded`).
@@ -226,7 +282,8 @@ pub trait StateStore: Send + Sync {
         session: &SessionId,
     ) -> StoreResult<SessionRecord>;
 
-    /// Extend an open session.
+    /// Extend an open session explicitly (the service renews private sessions by progress
+    /// instead: every recorded read window and stage chunk restarts the lease).
     async fn renew_session(
         &self,
         tenant: &TenantId,
@@ -382,13 +439,34 @@ pub trait StateStore: Send + Sync {
         now_ms: u64,
     ) -> StoreResult<ProjectionGeneration>;
 
+    /// Live generations (every status except `dropped`), ascending. Also answers for a
+    /// deleted collection (its generations still to be dropped). Dropped generations are
+    /// history: no hot path reads them.
     async fn list_projection_generations(
         &self,
         tenant: &TenantId,
         collection: &CollectionId,
     ) -> StoreResult<Vec<ProjectionGeneration>>;
 
-    /// Retired generations with no live projection lease (safe to delete from Qdrant).
+    /// One generation by number (any status), read by key.
+    async fn get_projection_generation(
+        &self,
+        tenant: &TenantId,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<ProjectionGeneration>>;
+
+    /// Reconciler lookup by collection id alone (any tenant, deleted and purged collections
+    /// included): the owner and the state of one generation. `None` if the collection id is
+    /// unknown to this store.
+    async fn projection_generation_owner(
+        &self,
+        collection: &CollectionId,
+        generation: u64,
+    ) -> StoreResult<Option<GenerationOwner>>;
+
+    /// Generations safe to delete from Qdrant: retired ones and losers (`building`/`ready`
+    /// below the active generation), with no live projection lease.
     async fn droppable_projection_generations(
         &self,
         tenant: &TenantId,
@@ -396,8 +474,8 @@ pub trait StateStore: Send + Sync {
         now_ms: u64,
     ) -> StoreResult<Vec<ProjectionGeneration>>;
 
-    /// Claim a retired generation with no live lease for deletion (`dropping`): projection
-    /// leases on it are refused from then on. Idempotent.
+    /// Claim a droppable generation (retired or loser) with no live lease for deletion
+    /// (`dropping`): projection leases on it are refused from then on. Idempotent.
     async fn begin_drop_projection(
         &self,
         tenant: &TenantId,

@@ -516,6 +516,8 @@ async fn read_retries_are_identical_and_tampered_commits_are_refused() {
         t.check_read_retries = true;
         t
     });
+    // One client per state directory: the first must be gone before the second opens it.
+    drop(c);
     let mut c2 = PrivateIndexClient::open(
         ClientConfig {
             tenant_id: tenant(TENANT_A),
@@ -534,7 +536,6 @@ async fn read_retries_are_identical_and_tampered_commits_are_refused() {
         checking.clone(),
     )
     .expect("client");
-    drop(c);
     for i in 0..3 {
         c2.search(&fx.data[i], 3).await.expect("search");
     }
@@ -905,43 +906,13 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// `pg_dump --data-only` of the test database on the server of `SEC_TEST_DATABASE_URL`.
 fn pg_dump(db: &str) -> Vec<u8> {
-    let out = std::process::Command::new("/usr/lib/postgresql/18/bin/pg_dump")
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-p",
-            "55432",
-            "-U",
-            "postgres",
-            "--data-only",
-            db,
-        ])
-        .output()
-        .expect("pg_dump 18 must be installed for the PostgreSQL tests");
-    assert!(out.status.success(), "pg_dump failed");
-    out.stdout
+    sec_testkit::pg::pg_dump(db).expect("pg_dump 18 must be installed for the PostgreSQL tests")
 }
 
 async fn qdrant_collections(q: &QdrantEnv) -> Vec<String> {
-    let http = reqwest::Client::builder().no_proxy().build().expect("http");
-    let mut req = http.get(format!("{}/collections", q.url));
-    if let Some(k) = &q.api_key {
-        req = req.header("api-key", k);
-    }
-    let v: serde_json::Value = req
-        .send()
-        .await
-        .expect("qdrant")
-        .json()
-        .await
-        .expect("json");
-    v["result"]["collections"]
-        .as_array()
-        .expect("collections")
-        .iter()
-        .map(|c| c["name"].as_str().expect("name").to_owned())
-        .collect()
+    q.collections().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

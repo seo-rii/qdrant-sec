@@ -16,7 +16,7 @@
 
 ## 결과
 
-- 중간 접근은 세션 끝에서 한 번 eviction한다(batched eviction). stash 상한 초과 확률은 통계적이며 실험값과 분리해 `docs/RECOVERY.md` §7.2에 기록한다.
+- 중간 접근은 세션 끝에서 한 번 eviction한다(batched eviction). stash 상한 초과 확률은 통계적이며 실험값과 분리해 `docs/RECOVERY.md` §7.3에 기록한다.
 - 검색 중 초과를 오류로 하면 read가 이미 서버에 공개된 뒤라 결정적 재실행이 같은 overflow를 만나 컬렉션이 `recovery_required`에 갇힌다. soft bound의 대가로 로컬 checkpoint 크기가 stash 크기를 드러낸다(`docs/SECURITY_MODEL.md` §6.5, §9).
 - 재전송·오류·복구가 만드는 추가 transcript는 별도 누출 범위로 문서화한다(`docs/SECURITY_MODEL.md` §6).
 - recall은 고정 예산이 평가하는 node 수로 정해지므로 예산은 N·d로 정한다(ADR-0011).

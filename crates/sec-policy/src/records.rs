@@ -119,6 +119,10 @@ fn managed_record(
         r.signature.is_some(),
         "managed_payload records carry no owner signature",
     )?;
+    forbidden(
+        r.owner_version.is_some(),
+        "owner record versions belong to client_ckks_storage records",
+    )?;
     let Some(vector) = &r.vector else {
         return fail(
             ErrorCode::InvalidArgument,
@@ -175,6 +179,12 @@ fn trusted_record(
     forbidden(
         r.client_payload.is_some(),
         "trusted_ckks records carry no client payload",
+    )?;
+    // The stored trusted record keeps no owner version, so a signature over one could not be
+    // verified by readers.
+    forbidden(
+        r.owner_version.is_some(),
+        "owner record versions belong to client_ckks_storage records",
     )?;
     let ingest = match (&r.vector, &r.ckks) {
         (Some(_), Some(_)) | (None, None) => {
@@ -244,6 +254,14 @@ fn client_record(
     if let Some(env) = &r.client_payload {
         check_client_envelope(env, manifest)?;
     }
+    // The owner record version is what lets the service refuse, and readers detect, an older
+    // signed version of the record (replay / rollback).
+    let Some(owner_version) = r.owner_version else {
+        return fail(
+            ErrorCode::InvalidArgument,
+            "client_ckks_storage records need an owner record version",
+        );
+    };
     verify_owner_record(manifest, &r)?;
     let public = check_public_fields(r.public, manifest, known_protected.iter())?;
     let (Some(ciphertext), Some(signature)) = (r.ckks, r.signature) else {
@@ -255,6 +273,7 @@ fn client_record(
         client_payload: r.client_payload,
         public,
         signature,
+        owner_version,
     })
 }
 

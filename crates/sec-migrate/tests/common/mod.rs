@@ -167,6 +167,20 @@ pub fn trusted_ckks_marker(coll: &str, point: &str, vector_name: &str, slots: u6
 /// here: legacy never specified the client key derivation, so the owner's plaintext export
 /// stands in for the legacy client SDK.
 pub fn client_payload_marker(coll: &str, point: &str, field: &str, signer: &SigningKey) -> Value {
+    client_payload_marker_for(coll, point, field, signer, 24)
+}
+
+/// [`client_payload_marker`] whose AES-GCM ciphertext fits a plaintext of `plaintext_len`
+/// bytes (ciphertext = plaintext + 16-byte tag).
+pub fn client_payload_marker_for(
+    coll: &str,
+    point: &str,
+    field: &str,
+    signer: &SigningKey,
+    plaintext_len: usize,
+) -> Value {
+    let mut ct = vec![0u8; plaintext_len + 16];
+    sec_crypto::random_bytes(&mut ct).expect("rand");
     let mut env = LegacyClientPayloadEnvelope {
         version: 1,
         kind: "payload_text".into(),
@@ -182,7 +196,7 @@ pub fn client_payload_marker(coll: &str, point: &str, field: &str, signer: &Sign
             schema_version: 1,
         },
         nonce: b64_encode(&random::<12>()),
-        ciphertext: b64_encode(&random::<40>()),
+        ciphertext: b64_encode(&ct),
         blind_indexes: Vec::new(),
         signature: Some(LegacySignatureRef {
             alg: "ed25519".into(),
@@ -426,19 +440,12 @@ pub fn vectors(n: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// Write a secret file with mode 0600.
-pub fn write_secret(path: &Path, content: &[u8]) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .expect("create secret");
-    f.write_all(content).expect("write secret");
-}
+// Environment gating, Qdrant inspection, secret files and TOML quoting are shared with the
+// sec-service and sec-client harnesses (crates/sec-testkit).
+#[allow(unused_imports)]
+pub use sec_testkit::env::{QdrantEnv, qdrant_env};
+#[allow(unused_imports)]
+pub use sec_testkit::fs::{toml_str, write_secret};
 
 /// New owner keys, saved `0600` and loaded back (the nonce budget lives next to them).
 pub fn owner_keys(dir: &Path) -> Arc<OwnerKeys> {
@@ -456,7 +463,20 @@ pub fn owner_keys(dir: &Path) -> Arc<OwnerKeys> {
 // Destination CKKS encryption with the fake backend
 // ---------------------------------------------------------------------------------------------
 
-pub struct FakeEncryptor(pub Arc<FakeBackend>);
+/// Fake encryption under a client-owned context: the backend's arithmetic, tagged with the
+/// given context digest (the owner's context, [`fake_client_context`]).
+pub struct FakeEncryptor(pub Arc<FakeBackend>, pub sec_protocol::Digest32);
+
+/// A client-owned CKKS context with dummy public material (the service never holds a key
+/// for it; the fake encryptor stands in for local OpenFHE encryption).
+pub fn fake_client_context(seed: &[u8]) -> sec_client::ClientCkksContext {
+    sec_client::ClientCkksContext::from_public(
+        "ckks-v2-n8192-d2-s50",
+        [b"fake owner crypto context/".as_slice(), seed].concat(),
+        [b"fake owner public key/".as_slice(), seed].concat(),
+    )
+    .expect("client context")
+}
 
 #[async_trait]
 impl CkksEncrypt for FakeEncryptor {
@@ -465,7 +485,7 @@ impl CkksEncrypt for FakeEncryptor {
         manifest: &SecurityManifest,
         vectors: &[Vec<f32>],
     ) -> Result<Vec<CkksCiphertextWire>, sec_protocol::SecError> {
-        let digest = self.0.info().context_digest;
+        let digest = self.1;
         let prepared: Vec<Vec<f64>> = vectors
             .iter()
             .map(|v| {
@@ -495,82 +515,12 @@ impl CkksEncrypt for FakeEncryptor {
 // Service harness
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct QdrantEnv {
-    pub url: String,
-    pub api_key: Option<String>,
-}
-
-/// `SEC_TEST_QDRANT_URL` (+ `SEC_TEST_QDRANT_API_KEY`); `None` prints `skipped` unless
-/// `SEC_REQUIRE_QDRANT=1`.
-pub fn qdrant_env() -> Option<QdrantEnv> {
-    let url = std::env::var("SEC_TEST_QDRANT_URL")
-        .ok()
-        .filter(|u| !u.is_empty());
-    match url {
-        Some(url) => Some(QdrantEnv {
-            url,
-            api_key: std::env::var("SEC_TEST_QDRANT_API_KEY").ok(),
-        }),
-        None => {
-            assert!(
-                std::env::var("SEC_REQUIRE_QDRANT").map_or(true, |v| v != "1"),
-                "SEC_REQUIRE_QDRANT=1 but SEC_TEST_QDRANT_URL is not set"
-            );
-            println!("skipped: managed search check (SEC_TEST_QDRANT_URL is not set)");
-            None
-        }
-    }
-}
-
-impl QdrantEnv {
-    /// Qdrant collections whose name mentions the destination collection id.
-    pub async fn projections_of(&self, id: &str) -> Vec<String> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client");
-        let mut req = http.get(format!("{}/collections", self.url.trim_end_matches('/')));
-        if let Some(k) = &self.api_key {
-            req = req.header("api-key", k);
-        }
-        let v: Value = req.send().await.expect("list").json().await.expect("json");
-        let needle = id.replace('-', "");
-        v["result"]["collections"]
-            .as_array()
-            .expect("collections")
-            .iter()
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .filter(|n| n.contains(id) || n.replace('-', "").contains(&needle))
-            .collect()
-    }
-
-    pub async fn wait_dropped(&self, id: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let left = self.projections_of(id).await;
-            if left.is_empty() {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "projections were not dropped: {left:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
-
 pub struct Harness {
     pub state: Arc<AppState>,
     pub base: String,
     pub dir: tempfile::TempDir,
     authority_seed: [u8; 32],
     server: tokio::task::JoinHandle<()>,
-}
-
-fn toml_str(p: &Path) -> String {
-    format!("{:?}", p.display().to_string())
 }
 
 impl Harness {

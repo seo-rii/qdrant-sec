@@ -7,11 +7,14 @@
 //! `path_oram=1`; result privacy `ids_visible=1, private_payload_oram_required=2`; point
 //! operation `visible_point_record=1, no_server_point_record=2`.
 
+#[cfg(feature = "legacy-vectors")]
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::encoding::{LegacyWriter, b64_decode_exact, sha256_b64};
+#[cfg(feature = "legacy-vectors")]
+use super::encoding::b64_decode_exact;
+use super::encoding::{LegacyWriter, sha256_b64};
 use crate::{CryptoError, Result};
 
 pub const MANIFEST_V2_DOMAIN: &str = "qdrant-sec/private-oram-v2-manifest-signature/v1";
@@ -72,6 +75,7 @@ fn result_privacy_tag(v: &str) -> Result<u8> {
     )
 }
 
+#[cfg(feature = "legacy-vectors")]
 fn point_operation_tag(v: &str) -> Result<u8> {
     tag(
         &[("visible_point_record", 1), ("no_server_point_record", 2)],
@@ -291,6 +295,7 @@ impl LegacyImmutableManifestV2 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyStateIndexV2 {
     pub kind: String,
     pub index_name: String,
@@ -303,6 +308,7 @@ pub struct LegacyStateIndexV2 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacySignedStateV2 {
     pub version: u16,
     pub collection_id: String,
@@ -318,6 +324,7 @@ pub struct LegacySignedStateV2 {
     pub signed_at_unix: u64,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacySignedStateV2 {
     pub fn signature_message(&self) -> Result<Vec<u8>> {
         let tags = self
@@ -358,6 +365,7 @@ impl LegacySignedStateV2 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyStateSignature {
     pub alg: String,
     pub key_id: String,
@@ -366,11 +374,13 @@ pub struct LegacyStateSignature {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacySignedStateEnvelopeV2 {
     pub state: LegacySignedStateV2,
     pub signature: LegacyStateSignature,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacySignedStateEnvelopeV2 {
     /// Verify the owner signature over the state message.
     pub fn verify(&self, public_key: &[u8]) -> Result<()> {
@@ -387,12 +397,14 @@ impl LegacySignedStateEnvelopeV2 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyBucketRef {
     pub bucket_id: u64,
     pub ciphertext_sha256: String,
     pub bucket_commitment: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 fn write_bucket_refs(w: &mut LegacyWriter, refs: &[LegacyBucketRef]) -> Result<()> {
     if refs.len() > MAX_BUCKET_REFS {
         return Err(CryptoError::LimitExceeded("too many legacy bucket refs"));
@@ -409,6 +421,7 @@ fn write_bucket_refs(w: &mut LegacyWriter, refs: &[LegacyBucketRef]) -> Result<(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyIndexWritebackV1 {
     pub kind: String,
     pub index_name: String,
@@ -419,6 +432,7 @@ pub struct LegacyIndexWritebackV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyAppendMutationV1 {
     pub version: u16,
     pub mutation_id: String,
@@ -437,6 +451,7 @@ pub struct LegacyAppendMutationV1 {
     pub owner_signing_key_id: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyAppendMutationV1 {
     /// The embedded state signatures are not part of the message; only the state digests.
     pub fn signature_message(&self) -> Result<Vec<u8>> {
@@ -495,6 +510,7 @@ impl LegacyAppendMutationV1 {
 }
 
 /// `append_writeback_v1` (digest = new state `last_writeback_digest`).
+#[cfg(feature = "legacy-vectors")]
 pub fn append_writeback_message(
     collection_id: &str,
     manifest_digest: &str,
@@ -527,6 +543,7 @@ pub fn append_writeback_message(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyReadWindowV1 {
     pub sequence: u32,
     /// Path ids: 11-char b64url of the u64be leaf.
@@ -535,6 +552,7 @@ pub struct LegacyReadWindowV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyAppendReadTranscriptV1 {
     pub collection_id: String,
     pub manifest_digest: String,
@@ -549,6 +567,7 @@ pub struct LegacyAppendReadTranscriptV1 {
     pub windows: Vec<LegacyReadWindowV1>,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyAppendReadTranscriptV1 {
     pub fn digest_message(&self) -> Result<Vec<u8>> {
         if self.writer_fence == 0 || !(1..=62).contains(&self.tree_height) {
@@ -590,6 +609,7 @@ impl LegacyAppendReadTranscriptV1 {
 }
 
 /// `no_server_point_record_v1` (digest = mutation `point_operation_digest`).
+#[cfg(feature = "legacy-vectors")]
 pub fn no_server_point_record_message(
     collection_id: &str,
     manifest_digest: &str,
@@ -602,6 +622,7 @@ pub fn no_server_point_record_message(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "legacy-vectors")]
 pub struct LegacyVisiblePointRecordV1 {
     pub collection_id: String,
     pub manifest_digest: String,
@@ -610,6 +631,7 @@ pub struct LegacyVisiblePointRecordV1 {
     pub staged_insert_sha256: String,
 }
 
+#[cfg(feature = "legacy-vectors")]
 impl LegacyVisiblePointRecordV1 {
     pub fn digest_message(&self) -> Vec<u8> {
         let mut w = LegacyWriter::family_b(VISIBLE_POINT_RECORD_V1_DOMAIN);

@@ -29,7 +29,7 @@ use sec_protocol::manifest::SecurityManifest;
 use sec_protocol::{Digest32, domains};
 
 use crate::codec::EMPTY;
-use crate::error::{Result, integrity, internal, io};
+use crate::error::{Result, code, integrity, internal, io_at};
 use crate::oram::{OramGeometry, OramState, StashEntry};
 
 const MAGIC: &[u8; 4] = b"QCP2";
@@ -359,32 +359,52 @@ impl CheckpointCodec {
     }
 }
 
-/// Atomically replace `dir/name`: write a temp file, fsync it, rename, fsync the directory.
+/// Atomically replace `dir/name`: write a uniquely named temp file, fsync it, rename,
+/// fsync the directory. The temp name carries the process id and a random suffix, so two
+/// writers can never interleave in one temp file (the state directory lock,
+/// [`StateDirLock`], already keeps a second client away).
 pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let tmp = dir.join(format!("{name}.tmp"));
+    let mut r = [0u8; 8];
+    sec_crypto::random_bytes(&mut r)?;
+    let suffix: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = dir.join(format!(
+        "{name}.{}.{suffix}{TMP_SUFFIX}",
+        std::process::id()
+    ));
     let dst = dir.join(name);
-    {
-        let mut f = fs_err::File::create(&tmp).map_err(io)?;
-        f.write_all(bytes).map_err(io)?;
-        f.sync_all().map_err(io)?;
+    let res = (|| {
+        let mut f = fs_err::File::create(&tmp).map_err(io_at("temp file create"))?;
+        f.write_all(bytes).map_err(io_at("temp file write"))?;
+        f.sync_all().map_err(io_at("temp file sync"))?;
+        drop(f);
+        fs_err::rename(&tmp, &dst).map_err(io_at("rename"))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    fs_err::rename(&tmp, &dst).map_err(io)?;
+    res?;
     sync_dir(dir)
 }
+
+/// Suffix of [`write_atomic`]'s temp files.
+pub const TMP_SUFFIX: &str = ".tmp";
 
 /// Remove `dir/name` (if present) and fsync the directory.
 pub fn remove_durable(dir: &Path, name: &str) -> Result<()> {
     match fs_err::remove_file(dir.join(name)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(e)),
+        Err(e) => return Err(io_at("remove")(e)),
     }
     sync_dir(dir)
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
-    fs_err::File::open(dir).map_err(io)?.sync_all().map_err(io)
+    fs_err::File::open(dir)
+        .map_err(io_at("directory open"))?
+        .sync_all()
+        .map_err(io_at("directory sync"))
 }
 
 /// Read `dir/name` if it exists.
@@ -392,6 +412,105 @@ pub fn read_optional(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     match fs_err::read(dir.join(name)) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io(e)),
+        Err(e) => Err(io_at("read")(e)),
+    }
+}
+
+/// File name of the state directory lock.
+pub const LOCK_FILE: &str = "state.lock";
+
+/// State directories locked by this process (canonical paths). The OS lock below already
+/// conflicts between two opens in one process on Linux (`flock` is per open file
+/// description), but not on every platform; this set makes the in-process rule explicit.
+static LOCKED_DIRS: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Exclusive ownership of one state directory for the lifetime of a client: an OS advisory
+/// lock (`flock`) on `state.lock` against other processes, plus a process-wide registry
+/// against a second client object in the same process. Exactly one client may own the
+/// checkpoint and the journal at a time (PRIVATE_INDEX §10, RECOVERY §2): a second one could
+/// overwrite a journal that holds reads.
+#[derive(Debug)]
+pub struct StateDirLock {
+    _file: std::fs::File,
+    dir: std::path::PathBuf,
+}
+
+fn in_use() -> sec_protocol::SecError {
+    code(
+        sec_protocol::ErrorCode::Unavailable,
+        "the private index state directory is in use by another client",
+    )
+}
+
+impl StateDirLock {
+    /// Take the lock without waiting (`UNAVAILABLE` when another client holds it), then
+    /// delete temp files left by an interrupted [`write_atomic`].
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        let canonical = fs_err::canonicalize(dir).map_err(io_at("state directory"))?;
+        {
+            let mut set = LOCKED_DIRS.lock().unwrap_or_else(|p| p.into_inner());
+            if !set.insert(canonical.clone()) {
+                return Err(in_use());
+            }
+        }
+        let release = |c: &Path| {
+            LOCKED_DIRS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(c);
+        };
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(canonical.join(LOCK_FILE))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                release(&canonical);
+                return Err(io_at("lock file open")(e));
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                release(&canonical);
+                return Err(in_use());
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                release(&canonical);
+                return Err(io_at("lock")(e));
+            }
+        }
+        let lock = StateDirLock {
+            _file: file,
+            dir: canonical,
+        };
+        lock.remove_stale_temp_files()?;
+        Ok(lock)
+    }
+
+    fn remove_stale_temp_files(&self) -> Result<()> {
+        let entries = fs_err::read_dir(&self.dir).map_err(io_at("state directory list"))?;
+        for e in entries {
+            let e = e.map_err(io_at("state directory list"))?;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(TMP_SUFFIX) && e.file_type().is_ok_and(|t| t.is_file()) {
+                fs_err::remove_file(e.path()).map_err(io_at("stale temp file remove"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        // The OS lock goes with the file handle.
+        LOCKED_DIRS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.dir);
     }
 }

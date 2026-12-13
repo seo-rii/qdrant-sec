@@ -22,6 +22,7 @@ mod errors;
 pub mod filter;
 pub mod payload;
 pub mod projection;
+pub mod transport;
 
 pub use client::{
     Distance, PayloadIndexKind, QdrantClient, QdrantConfig, QdrantPoint, QdrantRecord,
@@ -33,3 +34,4 @@ pub use projection::{
     ProjectionBuilder, ProjectionQuery, ProjectionTarget, TENANT_TAG_LEN, projection_point_id,
     tenant_tag,
 };
+pub use transport::{check_transport, is_loopback_host};

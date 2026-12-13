@@ -270,7 +270,7 @@ pub fn authenticate(
     authorization: Option<&str>,
     started: std::time::Instant,
 ) -> Result<sec_policy::Principal, SecError> {
-    state.tokens.authenticate(authorization).inspect_err(|e| {
+    let principal = state.tokens.authenticate(authorization).inspect_err(|e| {
         state.audit.record(&AuditEvent {
             at_unix_ms: state.clock.now_ms(),
             operation: "authenticate",
@@ -279,8 +279,12 @@ pub fn authenticate(
             result: e.code.as_str(),
             duration: duration_bucket(started.elapsed()),
             detail: None,
+            target: None,
         });
-    })
+    })?;
+    // `audit.on_failure = "fail_closed"`: nothing is served once audit records are lost.
+    state.audit.check()?;
+    Ok(principal)
 }
 
 /// The transport-neutral part of every request after authentication: route body limit,

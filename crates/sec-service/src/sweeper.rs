@@ -12,7 +12,9 @@
 //! acknowledged checkpoints), then the history past `sessions.history_retention_ms`
 //! (`StateStore::gc_history`: expired leases, spent owner request keys, finished sessions and
 //! windows, operations no retry can need, finished exports, dropped projection generations),
-//! and finally completed outbox rows past `sessions.outbox_retention_ms`.
+//! then finishes deleted collections (drops projection generations a delete could not drop,
+//! purges the rows past the retention; `gc_deleted`), and finally completed outbox rows past
+//! `sessions.outbox_retention_ms`.
 
 use std::sync::Weak;
 use std::time::Duration;
@@ -37,6 +39,8 @@ pub struct GcSummary {
     pub exports_deleted: u64,
     pub projection_generations_deleted: u64,
     pub outbox_rows_deleted: u64,
+    /// Deleted collections whose rows were purged (the tombstone stays).
+    pub deleted_collections_purged: u64,
 }
 
 impl GcSummary {
@@ -50,6 +54,7 @@ impl GcSummary {
         self.exports_deleted += o.exports_deleted;
         self.projection_generations_deleted += o.projection_generations_deleted;
         self.outbox_rows_deleted += o.outbox_rows_deleted;
+        self.deleted_collections_purged += o.deleted_collections_purged;
     }
 }
 
@@ -92,6 +97,7 @@ pub async fn gc_collection(
         exports_deleted: h.exports,
         projection_generations_deleted: h.projection_generations,
         outbox_rows_deleted: 0,
+        deleted_collections_purged: 0,
     })
 }
 
@@ -112,7 +118,62 @@ pub async fn gc_outbox(state: &AppState) -> Result<u64, SecError> {
     }
 }
 
-/// One GC pass over every live collection; returns the totals.
+/// Finish deleted collections: drop the projection generations a delete claimed but could
+/// not drop (Qdrant was unavailable), then purge the collection's rows once every generation
+/// is gone and `sessions.history_retention_ms` has passed since the delete (the collection and
+/// head rows stay as a tombstone: ids are never reused). Returns the purged collections.
+pub async fn gc_deleted(state: &AppState) -> Result<u64, SecError> {
+    const PAGE: u32 = 256;
+    let retention = sec_state::Retention {
+        history_ms: state.config.sessions.history_retention_ms,
+    };
+    let mut purged = 0;
+    let mut after: Option<CollectionKey> = None;
+    loop {
+        let page = state
+            .store
+            .list_deleted_collections(after.clone(), PAGE)
+            .await?;
+        let Some(last) = page.last().cloned() else {
+            return Ok(purged);
+        };
+        for k in &page {
+            let (t, c) = (&k.tenant_id, &k.collection_id);
+            let pending: Vec<u64> = state
+                .store
+                .list_projection_generations(t, c)
+                .await?
+                .iter()
+                .map(|g| g.generation)
+                .collect();
+            if !pending.is_empty() {
+                crate::commands::collections::drop_pending(
+                    state,
+                    t,
+                    c,
+                    &pending,
+                    state.clock.now_ms(),
+                )
+                .await;
+            }
+            loop {
+                let r = state
+                    .store
+                    .purge_deleted_collection(t, c, retention, state.clock.now_ms())
+                    .await?;
+                if r.purged {
+                    purged += 1;
+                }
+                if r.purged || r.rows == 0 {
+                    break;
+                }
+            }
+        }
+        after = Some(last);
+    }
+}
+
+/// One GC pass over every live collection, then the deleted ones; returns the totals.
 pub async fn gc_all(state: &AppState) -> Result<GcSummary, SecError> {
     const PAGE: u32 = 256;
     let mut total = GcSummary::default();
@@ -123,6 +184,7 @@ pub async fn gc_all(state: &AppState) -> Result<GcSummary, SecError> {
             .list_collections_for_gc(after.clone(), PAGE)
             .await?;
         let Some(last) = page.last().cloned() else {
+            total.deleted_collections_purged = gc_deleted(state).await?;
             total.outbox_rows_deleted = gc_outbox(state).await?;
             return Ok(total);
         };
@@ -155,6 +217,7 @@ pub fn spawn_gc(state: Weak<AppState>) -> JoinHandle<()> {
                     exports = t.exports_deleted,
                     projection_generations = t.projection_generations_deleted,
                     outbox = t.outbox_rows_deleted,
+                    purged_collections = t.deleted_collections_purged,
                     "gc"
                 ),
                 Err(e) => tracing::warn!(code = e.code.as_str(), "version gc failed"),

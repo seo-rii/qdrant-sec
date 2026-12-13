@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sec_crypto::merkle;
 use sec_protocol::canonical::CanonicalWriter;
 use sec_protocol::head::{RootEntry, SignedStateHead, StateHead};
-use sec_protocol::ids::{IndexName, RequestId, SessionId};
+use sec_protocol::ids::{IndexName, LogicalId, RequestId, SessionId};
 use sec_protocol::manifest::{AuthorityRef, SignedManifest};
 use sec_protocol::profile::{Operation, Profile};
 use sec_protocol::request::{OperationStatus, Receipt, SignedReceipt};
@@ -153,6 +153,9 @@ pub(crate) fn plan_create(input: &CreateCollectionInput) -> StoreResult<CollStat
             bucket_gc_floor: 0,
             acked_access_revision: 0,
             origin_request_id: input.origin_request_id.clone(),
+            deleted_at_ms: None,
+            delete_request_id: None,
+            purged_at_ms: None,
         },
     })
 }
@@ -172,7 +175,11 @@ fn verify_head_authority(manifest: &SignedManifest, head: &SignedStateHead) -> S
     }
 }
 
-/// Administrative status change.
+/// Administrative status change. Unfreezing a collection that holds an unresolved private
+/// session (a session expired after recording reads while the freeze was on) moves it to
+/// `recovery_required` instead of `active`: the owner can then recover or abandon, which a
+/// freeze refuses (RECOVERY.md §3). Clearing `recovery_required` itself while the session is
+/// unresolved is refused.
 pub(crate) fn plan_set_status(
     c: &CollState,
     target: CollectionStatus,
@@ -185,6 +192,9 @@ pub(crate) fn plan_set_status(
                 return Err(err::unavailable("an export holds the collection frozen"));
             }
             if has_unresolved {
+                if c.status == CollectionStatus::Frozen {
+                    return Ok(CollectionStatus::RecoveryRequired);
+                }
                 return Err(err::recovery(
                     "an interrupted private session needs recovery",
                 ));
@@ -195,6 +205,45 @@ pub(crate) fn plan_set_status(
         | CollectionStatus::Deleted => {}
     }
     Ok(target)
+}
+
+/// Delete a collection (`request_id`: the delete request, `None` for an administrative status
+/// change). Returns `true` for an exact retry of the delete that already happened (same
+/// request id): it is answered again, the collection stays deleted. Any other request on a
+/// deleted collection is `NotFound`.
+pub(crate) fn plan_delete(c: &CollState, request_id: Option<&RequestId>) -> StoreResult<bool> {
+    if c.status == CollectionStatus::Deleted {
+        if request_id.is_some() && c.meta.delete_request_id.as_ref() == request_id {
+            return Ok(true);
+        }
+        return Err(err::not_found("collection not found"));
+    }
+    Ok(false)
+}
+
+/// Apply a delete to the collection state: `deleted` from `now_ms`, no active projection
+/// (every live generation is claimed for dropping by the caller).
+pub(crate) fn apply_delete(c: &mut CollState, request_id: Option<&RequestId>, now_ms: u64) {
+    c.status = CollectionStatus::Deleted;
+    c.meta.deleted_at_ms = Some(now_ms);
+    c.meta.delete_request_id = request_id.cloned();
+    c.meta.active_projection_generation = None;
+}
+
+/// A deleted collection may be purged once every projection generation is dropped and the
+/// history retention has passed since the delete.
+pub(crate) fn purge_due(
+    c: &CollState,
+    live_generations: usize,
+    retention: &Retention,
+    now_ms: u64,
+) -> bool {
+    c.status == CollectionStatus::Deleted
+        && c.meta.purged_at_ms.is_none()
+        && live_generations == 0
+        && c.meta
+            .deleted_at_ms
+            .is_some_and(|d| d.saturating_add(retention.history_ms) <= now_ms)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -235,6 +284,20 @@ pub(crate) fn check_existing(
     }
 }
 
+/// An operation row may only be overwritten by the same request (same digest): both stores
+/// refuse anything else with `ReplayConflict` instead of dropping or clobbering the change.
+pub(crate) fn check_op_overwrite(
+    existing: Option<&OperationRecord>,
+    op: &OperationRecord,
+) -> StoreResult<()> {
+    match existing {
+        Some(e) if e.request_digest != op.request_digest => {
+            Err(err::replay("request id reused with a different request"))
+        }
+        _ => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------------------------
@@ -245,6 +308,43 @@ pub(crate) struct WritePlan {
     pub receipt: SignedReceipt,
     pub outbox: Option<OutboxKind>,
     pub op: OperationRecord,
+}
+
+/// Owner version marks of client_ckks_storage records (SECURITY_MODEL §2.3): every `Put` that
+/// carries an owner record version must be above the highest version ever written for its
+/// logical id, `marks`. The marks outlive deletes and record version GC, so an old
+/// owner-signed record cannot be written back after its id was deleted (a head lookup reports a
+/// deleted id as missing). Returns the marks to store, `STALE_REVISION` otherwise.
+pub(crate) fn plan_owner_marks(
+    marks: &BTreeMap<LogicalId, u64>,
+    mutations: &[RecordMutation],
+) -> StoreResult<Vec<(LogicalId, u64)>> {
+    let mut out = Vec::new();
+    for m in mutations {
+        if let RecordMutation::Put {
+            logical_id,
+            content,
+        } = m
+            && let Some(v) = content.owner_version
+        {
+            if marks.get(logical_id).is_some_and(|old| v <= *old) {
+                return Err(err::stale(
+                    "owner record version must be above every version written for this id",
+                ));
+            }
+            out.push((logical_id.clone(), v));
+        }
+    }
+    Ok(out)
+}
+
+/// Order-preserving `bigint` form of an owner record version (top bit flipped).
+pub(crate) fn owner_mark_to_i64(v: u64) -> i64 {
+    (v ^ (1 << 63)) as i64
+}
+
+pub(crate) fn owner_mark_from_i64(v: i64) -> u64 {
+    (v as u64) ^ (1 << 63)
 }
 
 pub(crate) fn plan_write(
@@ -730,6 +830,7 @@ pub(crate) fn plan_open(
         baseline_roots: h.root_set.clone(),
         opened_at_ms: input.now_ms,
         expires_at_ms,
+        grant_expires_at_ms: expires_at_ms,
         status: SessionStatus::Open,
         windows: Vec::new(),
         prepared_request_id: None,
@@ -761,15 +862,18 @@ fn grant_for(
         fence: s.fence,
         baseline_revision: s.baseline_access_revision,
         baseline_roots: s.baseline_roots.clone(),
-        expires_at_unix_ms: s.expires_at_ms,
+        // Not the current lease end: renewal must not change the grant (its digest is
+        // recorded once, and an idempotent re-open must re-sign the same grant).
+        expires_at_unix_ms: s.grant_expires_at_ms,
         recorded_windows,
         original_commit_digest,
     }
 }
 
 /// The grant digest of a session is set once, right after the service signs its grant; an
-/// idempotent re-open re-signs the same grant (Ed25519 is deterministic), so the same digest is
-/// accepted again.
+/// idempotent re-open re-signs the same grant (Ed25519 is deterministic, and the grant carries
+/// the session's `grant_expires_at_ms`, which lease renewal leaves alone), so the same digest
+/// is accepted again.
 pub(crate) fn check_grant_digest_update(s: &SessionRecord, d: &Digest32) -> StoreResult<()> {
     if s.status != SessionStatus::Open {
         return Err(err::fenced("session is not active"));
@@ -785,8 +889,8 @@ pub(crate) fn check_grant_digest_update(s: &SessionRecord, d: &Digest32) -> Stor
 // ---------------------------------------------------------------------------------------------
 
 /// Abandon every unresolved group at `baseline_revision` (owner-authorized by the caller):
-/// returns the sessions to mark aborted (roots and their non-open recovery sessions) and the
-/// collection's new status.
+/// returns the sessions to mark aborted (roots and their recovery sessions, including one that
+/// is still open) and the collection's new status. Any other open session fences the abandon.
 pub(crate) fn plan_abandon(
     c: &CollState,
     all: &[SessionRecord],
@@ -794,20 +898,30 @@ pub(crate) fn plan_abandon(
 ) -> StoreResult<(Vec<SessionId>, CollectionStatus)> {
     c.not_deleted()?;
     c.require_private()?;
-    if all.iter().any(|s| s.status == SessionStatus::Open) {
+    let roots = unresolved_roots(all);
+    let recovers_a_root = |s: &SessionRecord| {
+        matches!(&s.kind, SessionKind::Recovery { original_session_id }
+            if roots.iter().any(|r| r.session_id == *original_session_id))
+    };
+    // An open session blocks the abandon, except a recovery of an operation being abandoned:
+    // the owner gives that operation up, including the recovery still replaying it (a replay
+    // that can never complete would otherwise fence every abandon until its lease ran out).
+    if all
+        .iter()
+        .any(|s| s.status == SessionStatus::Open && !recovers_a_root(s))
+    {
         return Err(err::fenced("another session is active"));
     }
     let h = c.head();
     if input.baseline_revision != h.access_revision {
         return Err(err::stale("baseline revision does not match the head"));
     }
-    let roots = unresolved_roots(all);
     let mut ids = Vec::new();
     for r in &roots {
         ids.push(r.session_id);
         for m in all {
             if matches!(&m.kind, SessionKind::Recovery { original_session_id } if *original_session_id == r.session_id)
-                && m.status == SessionStatus::Expired
+                && matches!(m.status, SessionStatus::Expired | SessionStatus::Open)
             {
                 ids.push(m.session_id);
             }
@@ -824,6 +938,20 @@ pub(crate) fn plan_abandon(
 // ---------------------------------------------------------------------------------------------
 // Owner request replay keys (private open / abandon)
 // ---------------------------------------------------------------------------------------------
+
+/// Windows recorded by the abandoned sessions `ids` (ascending session, then seq; recovery
+/// replays included, since the owner only needs the set of revealed leaves).
+pub(crate) fn abandoned_windows(all: &[SessionRecord], ids: &[SessionId]) -> Vec<RecordedWindow> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(s) = all.iter().find(|s| s.session_id == *id) {
+            let mut w: Vec<RecordedWindow> = s.windows.iter().map(|w| w.window.clone()).collect();
+            w.sort_by_key(|w| w.seq);
+            out.extend(w);
+        }
+    }
+    out
+}
 
 /// What a consumed owner replay key authorized.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,6 +1098,19 @@ pub(crate) fn check_live(
         return Err(err::fenced("stale fence"));
     }
     Ok(())
+}
+
+/// Lease renewal by progress (spec §15; RECOVERY §3): every read window and stage chunk a
+/// live session sends (exact retries included) restarts the session's lease for its own TTL,
+/// the one the owner signed into the open (at most `max_session_ttl_ms`). A large search or a
+/// long recovery replay therefore never outlives its lease while it makes progress, and a
+/// session still dies one TTL after its last request. `opened_at_ms` is the start of the
+/// current lease. Returns the new `(opened_at_ms, expires_at_ms)` when the lease moves.
+pub(crate) fn progress_lease(s: &SessionRecord, now_ms: u64) -> Option<(u64, u64)> {
+    let ttl = s.expires_at_ms.saturating_sub(s.opened_at_ms);
+    let expires = now_ms.saturating_add(ttl);
+    (s.status == SessionStatus::Open && now_ms < s.expires_at_ms && expires > s.expires_at_ms)
+        .then_some((now_ms, expires))
 }
 
 pub(crate) enum WindowDecision {
@@ -1426,11 +1567,18 @@ pub(crate) fn plan_commit(
             ));
         }
         (SessionKind::Recovery { .. }, Some(g)) => {
-            // The commit must reference the grant this service signed for the session.
-            if let Some(expected) = s.grant_digest
-                && expected != g
-            {
-                return Err(err::integrity("recovery commit references another grant"));
+            // The commit must reference the grant this service signed for the session. The
+            // service records the digest before it hands the grant out, so a session without
+            // one never gave a grant to anybody (a crash between the two steps): refuse until
+            // the owner's idempotent re-open records it.
+            match s.grant_digest {
+                Some(expected) if expected == g => {}
+                Some(_) => {
+                    return Err(err::integrity("recovery commit references another grant"));
+                }
+                None => {
+                    return Err(err::fenced("recovery session grant was never issued"));
+                }
             }
             if let Some(p) = ctx.original_prepared
                 && (p.writeback_digest != b.writeback_digest
@@ -1653,7 +1801,7 @@ pub(crate) fn plan_ack(
 
 pub(crate) fn plan_register_projection(
     c: &CollState,
-    existing: &[ProjectionGeneration],
+    max_generation: Option<u64>,
     source_revision: u64,
     now_ms: u64,
 ) -> StoreResult<ProjectionGeneration> {
@@ -1666,7 +1814,7 @@ pub(crate) fn plan_register_projection(
     if source_revision > c.head().data_generation {
         return Err(SecError::invalid("source revision is newer than the head"));
     }
-    let generation = existing.iter().map(|g| g.generation).max().unwrap_or(0) + 1;
+    let generation = max_generation.unwrap_or(0) + 1;
     to_i64(generation)?;
     Ok(ProjectionGeneration {
         generation,
@@ -1731,13 +1879,23 @@ pub(crate) fn plan_activate(
     Ok(Some(current))
 }
 
+/// Generations that may be claimed for deletion from Qdrant: retired ones, and losers (a
+/// `building`/`ready` generation older than the active one can never be activated: its build
+/// lost, or its builder died before activation), unless a live projection lease holds them.
 pub(crate) fn droppable(
     gens: &[ProjectionGeneration],
+    active: Option<u64>,
     leases: &[ReadLease],
     now_ms: u64,
 ) -> Vec<ProjectionGeneration> {
     gens.iter()
-        .filter(|g| g.status == ProjectionStatus::Retired)
+        .filter(|g| match g.status {
+            ProjectionStatus::Retired => true,
+            ProjectionStatus::Building | ProjectionStatus::Ready => {
+                active.is_some_and(|a| g.generation < a)
+            }
+            _ => false,
+        })
         .filter(|g| {
             !leases.iter().any(|l| {
                 l.is_live(now_ms)

@@ -293,6 +293,40 @@ fn check_filter_node(
     }
 }
 
+/// client_ckks_storage: the CKKS context belongs to the owner. The profile name must be a known
+/// CKKS profile whose slot count fits the dimension, and the digest must not be a context
+/// that a configured worker serves: every configured worker holds its secret key, so the
+/// service could decrypt every stored vector (SECURITY_MODEL §2.3).
+pub(crate) fn check_client_ckks_context(
+    manifest: &SecurityManifest,
+    cfg: &PolicyConfig,
+) -> Result<(), SecError> {
+    let Some(ckks) = &manifest.ckks else {
+        return fail(ErrorCode::PolicyMismatch, "collection has no CKKS profile");
+    };
+    let Some(slots) = sec_protocol::manifest::ckks_profile_slots(&ckks.profile_name) else {
+        return fail(ErrorCode::ContextMismatch, "unknown CKKS profile");
+    };
+    if manifest.dimension > slots {
+        return fail(
+            ErrorCode::InvalidArgument,
+            "dimension not supported by the CKKS profile",
+        );
+    }
+    if cfg
+        .ckks_profiles
+        .iter()
+        .any(|p| p.context_digest == ckks.context_digest)
+    {
+        return fail(
+            ErrorCode::ContextMismatch,
+            "client_ckks_storage needs a client-owned CKKS context; the service holds the \
+             secret key of this one",
+        );
+    }
+    Ok(())
+}
+
 /// The configured worker that serves `manifest.ckks` (name and context digest must match).
 pub(crate) fn check_ckks_worker<'c>(
     manifest: &SecurityManifest,

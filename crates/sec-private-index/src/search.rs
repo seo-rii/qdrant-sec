@@ -10,7 +10,8 @@
 //! - Upper layers: greedy descent. While the current node has unfetched neighbours on the
 //!   current layer, fetch up to `P` of them; once all are fetched, move to the best neighbour
 //!   if it is better, otherwise descend. Reaching layer 0 switches to the base phase (remaining
-//!   upper rounds use base logic); when the upper rounds run out the base phase starts anyway.
+//!   upper rounds use base logic); when the upper rounds run out the descent is finished over
+//!   the nodes already fetched (no new fetch) and the base phase starts at the best of them.
 //! - Base layer: `ef = max(ef_search, k)` beam search. Expanding a candidate queues its
 //!   unvisited layer-0 neighbours with priority = parent score (already evaluated nodes are
 //!   inserted directly); every round fetches the `P` best queued nodes. Expansion stops with
@@ -229,6 +230,28 @@ impl SearchPlanner {
         Ok(())
     }
 
+    /// Greedy upper-layer descent from `cur` at `level` using only fetched nodes.
+    fn descend_fetched(&self, mut cur: u32, mut level: usize) -> Result<u32> {
+        let mut best = self
+            .scored(cur)
+            .ok_or(internal("current node was not evaluated"))?;
+        while level > 0 {
+            let mut next = best;
+            for l in self.links(cur, level) {
+                if let Some(s) = self.scored(l) {
+                    next = next.max(s);
+                }
+            }
+            if next.id != cur {
+                best = next;
+                cur = next.id;
+            } else {
+                level -= 1;
+            }
+        }
+        Ok(cur)
+    }
+
     /// Plan the next round: up to `paths_per_round` real node ids, never more.
     pub fn next_round(&mut self) -> Result<Vec<u32>> {
         if self.round >= self.cfg.total_rounds() {
@@ -239,11 +262,15 @@ impl SearchPlanner {
         let fetch: Vec<u32> = if self.round == 0 {
             vec![self.entry]
         } else {
-            if matches!(self.phase, Phase::Upper { .. }) && self.round >= self.cfg.upper_rounds {
-                let Phase::Upper { cur, .. } = self.phase else {
-                    unreachable!("checked above")
-                };
-                self.enter_base(cur)?;
+            if let Phase::Upper { cur, level } = self.phase
+                && self.round >= self.cfg.upper_rounds
+            {
+                // Upper budget spent: finish the greedy descent over the nodes already
+                // fetched (move to the best fetched neighbour while it improves, otherwise go
+                // down a layer), so the base phase starts at the best known node rather than
+                // the stale current one.
+                let best = self.descend_fetched(cur, level)?;
+                self.enter_base(best)?;
             }
             let mut upper_fetch = None;
             while let Phase::Upper { cur, level } = self.phase {
@@ -437,6 +464,42 @@ mod tests {
         assert_eq!(out.rounds[1], vec![1]);
         assert!(out.rounds[2..].iter().all(Vec::is_empty));
         assert_eq!(out.top[0].id, 1);
+    }
+
+    /// When the upper rounds run out (here after the entry's level-1 neighbour was fetched),
+    /// the base phase starts at the best fetched node, not at the stale entry: node 1 (better
+    /// than the entry) leads to node 3, the best node, which the entry's base neighbourhood
+    /// never reaches within the budget.
+    #[test]
+    fn exhausted_upper_budget_enters_the_base_at_the_best_fetched_node() {
+        let node = |id: u32, score: f32, top: u8, levels: Vec<Vec<u32>>| NodeBlock {
+            node_id: id,
+            top_level: top,
+            vector: vec![score],
+            neighbors: levels,
+        };
+        let blocks = [
+            node(0, 0.0, 1, vec![vec![2], vec![1]]),
+            node(1, 5.0, 1, vec![vec![3], vec![0]]),
+            node(2, 1.0, 0, vec![vec![0]]),
+            node(3, 10.0, 0, vec![vec![1]]),
+        ];
+        let cfg = SearchConfig {
+            paths_per_round: 1,
+            upper_rounds: 2,
+            base_rounds: 2,
+            ef: 1,
+            k: 1,
+        };
+        let out = run_with(cfg, vec![1.0], 0, 1, |id| Ok(blocks[id as usize].clone())).unwrap();
+        assert_eq!(out.rounds[0], vec![0]);
+        assert_eq!(out.rounds[1], vec![1]);
+        assert_eq!(
+            out.rounds[2],
+            vec![3],
+            "base phase did not start at the best node"
+        );
+        assert_eq!(out.top[0].id, 3);
     }
 
     #[test]

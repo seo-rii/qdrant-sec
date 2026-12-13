@@ -1,7 +1,7 @@
 """Smoke test of the qdrant_sec Python binding (spec §8).
 
 Offline part: owner keys (generate, save, load), private parameters and advice, an
-owner-signed private manifest, error mapping. Live part (when SEC_PY_SERVICE_URL is set, as
+owner-signed private manifest, error mapping (no input values in messages). Live part (when SEC_PY_SERVICE_URL is set, as
 tools/dev/python-smoke.sh does): a private collection is created, bulk built, searched,
 reopened from its checkpoint and searched again through a running qdrant-sec service.
 
@@ -49,6 +49,13 @@ def offline(tmp):
     check(signed["signature"]["key_id"] == "owner-sign-1", "owner signature")
     # Re-signing the same manifest gives the same (deterministic Ed25519) signature.
     check(owner.sign_manifest(signed["manifest"]) == signed, "deterministic signature")
+    # Conversion errors never echo input values (serde would quote this one).
+    try:
+        owner.sign_manifest(dict(signed["manifest"], schema_version="TOPSECRET-VALUE"))
+        raise AssertionError("a malformed manifest must raise")
+    except qs.SecError as e:
+        check(e.args[0] == "INVALID_ARGUMENT", f"conversion error code {e.args}")
+        check("TOPSECRET" not in str(e), f"error message leaks the input: {e.args}")
     rid = qs.new_request_id("py")
     check(rid.startswith("py"), "request id prefix")
     try:
@@ -83,6 +90,11 @@ def live(tmp, owner, params):
              for i, v in enumerate(data)]
     receipt = pc.bulk_build(items)
     check("signature" in receipt, "bulk build receipt")
+    op = client.get_operation(receipt["receipt"]["request_id"], pc.collection_id)
+    check(op["request_id"] == receipt["receipt"]["request_id"], f"operation view {op}")
+    meta = client.meta(pc.collection_id, expect_current_revision=True)
+    check(meta["collection_id"] == pc.collection_id and meta["expected_revision"] is not None,
+          f"request meta {meta}")
 
     def cos(a, b):
         return sum(x * y for x, y in zip(a, b)) / math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
@@ -99,6 +111,10 @@ def live(tmp, owner, params):
     pc.close()
     pc = qs.PrivateCollection.open(client, owner, cid, state)
     check(pc.access_revision == rev and not pc.recovery_pending, "reopened from the checkpoint")
+    taken = pc.take_recovered()
+    check(taken is None or taken["outcome"] == "clean", f"recovery on open: {taken}")
+    rec = pc.recover()
+    check(rec["outcome"] == "clean" and rec["hits"] == [], f"recover() is a dict: {rec}")
     best = max(range(len(data)), key=lambda i: cos(data[i], data[9]))
     check(pc.search(data[9], 1)[0]["logical_id"] == f"doc-{best}", "search after reopen")
     view = client.get_collection(cid)

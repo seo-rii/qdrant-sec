@@ -347,8 +347,9 @@ impl SealedEnvelope {
         Self::from_wire_for(wire, scope, None, max_plaintext_len)
     }
 
-    /// Version 3 bound to `tenant`, or a version 2 envelope written before tenant binding
-    /// (open-only legacy; new seals always use version 3).
+    /// Version 3 bound to `tenant` only: a tenant-less version 2 envelope is refused (no
+    /// tenant-bound data was ever sealed as version 2, so accepting it would only be a
+    /// downgrade path).
     pub fn from_wire_tenant(
         wire: &SealedEnvelopeWire,
         scope: EnvelopeScope,
@@ -365,7 +366,7 @@ impl SealedEnvelope {
         max_plaintext_len: u32,
     ) -> Result<Self> {
         let tenant_id = match (wire.version, tenant) {
-            (ENVELOPE_VERSION, _) => None,
+            (ENVELOPE_VERSION, None) => None,
             (ENVELOPE_VERSION_TENANT, Some(t)) => Some(t.clone()),
             _ => return Err(CryptoError::InvalidInput("unsupported envelope version")),
         };
@@ -655,12 +656,11 @@ mod tests {
         let bytes = env.to_bytes();
         assert_eq!(SealedEnvelope::from_bytes(&bytes, 1024).unwrap(), env);
 
-        // Legacy v2 envelopes stay open-only through the tenant decoder.
+        // A tenant-less v2 envelope is refused by the tenant decoder (no downgrade).
         let old = SealedEnvelope::seal(&key, binding(), Nonce([8; 12]), b"old", 64).unwrap();
-        let back =
-            SealedEnvelope::from_wire_tenant(&old.to_wire(), scope(&binding()), &ta, 64).unwrap();
-        assert_eq!(back.tenant_id, None);
-        assert_eq!(back.open(&key, 64).unwrap().expose(), b"old");
+        assert!(
+            SealedEnvelope::from_wire_tenant(&old.to_wire(), scope(&binding()), &ta, 64).is_err()
+        );
     }
 
     #[test]

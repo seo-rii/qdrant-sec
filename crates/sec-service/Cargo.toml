@@ -27,8 +27,11 @@ deadpool-postgres = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+http-body-util = { workspace = true }
+libc = { workspace = true }
 prost = { workspace = true }
 reqwest = { workspace = true }
+rustix = { workspace = true }
 sec-ckks = { workspace = true }
 sec-crypto = { workspace = true }
 sec-policy = { workspace = true }
@@ -54,11 +57,14 @@ tonic-build = { workspace = true }
 async-trait = { workspace = true }
 data-encoding = { workspace = true }
 futures = { workspace = true }
+h2 = { workspace = true }
 # Fast substring search for the leakage scans (GBs of Qdrant storage and WAL in debug builds).
 memchr = "2"
 reqwest = { workspace = true }
 sec-ckks = { workspace = true, features = ["testing"] }
 sec-private-index = { workspace = true, features = ["testing"] }
 sec-service = { path = ".", features = ["testing"] }
+sec-state = { workspace = true, features = ["conformance"] }
+sec-testkit = { workspace = true }
 tempfile = { workspace = true }
 tokio-postgres = { workspace = true }

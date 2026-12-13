@@ -513,3 +513,152 @@ fn stage_chunks_respect_the_request_byte_limit() {
     let hits = rt.block_on(c.search(&data[0], 3)).unwrap();
     assert!(!hits.is_empty());
 }
+
+/// The per-key usage budget of the bucket keys is checked against the worst-case writeback
+/// before the search opens a session: an exhausted budget refuses the search with
+/// `BUDGET_EXCEEDED` without any read reaching the server and without a journal, so the
+/// collection never becomes `recovery_required` because of it.
+#[test]
+fn exhausted_seal_budget_is_refused_before_any_read() {
+    let p = Params::small();
+    let data = clustered(p.n, p.dim as usize, 4, 0.2, 71);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut c) = loaded(&p, &data, dir.path());
+    let rt = rt();
+    let before = c.searches_remaining().unwrap();
+    assert!(before > 1_000_000);
+    rt.block_on(c.search(&data[0], 3)).unwrap();
+    assert!(c.searches_remaining().unwrap() < before);
+    // Leave fewer seals than one worst-case hnsw writeback (2^(h+1) - 1 = 63 buckets here,
+    // and the read paths of a search cover far fewer, so the old check after the reads
+    // would have let some searches through and failed others after their reads).
+    c.consume_nonce_budget_for_tests(10).unwrap();
+    assert_eq!(c.searches_remaining(), Some(0));
+    s.clear_transcript();
+    let e = rt.block_on(c.search(&data[1], 3)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BudgetExceeded);
+    assert!(
+        s.transcript().is_empty(),
+        "the refused search reached the server"
+    );
+    assert!(!c.needs_recovery());
+    assert!(!s.has_active_session());
+}
+
+/// One client per state directory: a second client (same process here; another process is
+/// refused by the OS lock) is refused with `UNAVAILABLE` instead of overwriting the first
+/// client's journal, the OS lock is held while the client lives, and temp files of an
+/// interrupted atomic write are cleaned up by the next owner.
+#[test]
+fn state_dir_is_owned_by_one_client() {
+    let p = Params::small();
+    let data = clustered(p.n, p.dim as usize, 4, 0.2, 72);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, c) = loaded(&p, &data, dir.path());
+    let e = PrivateIndexClient::open(config(&p, dir.path()), secrets(), s.clone()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    // What another process would see: the advisory lock is taken.
+    let f = std::fs::File::open(dir.path().join("state.lock")).unwrap();
+    assert!(matches!(
+        f.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(f);
+    drop(c);
+    std::fs::write(dir.path().join("journal.qj.123.abcd.tmp"), b"partial").unwrap();
+    let mut c = client(&p, dir.path(), &s);
+    assert!(!dir.path().join("journal.qj.123.abcd.tmp").exists());
+    rt().block_on(c.search(&data[0], 3)).unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+/// Local I/O failures name the file role and the error kind (never the OS text or a path).
+#[test]
+fn local_io_errors_keep_their_kind() {
+    let p = Params::small();
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("file");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+    let s = server(&p);
+    let e = PrivateIndexClient::open(config(&p, &not_a_dir), secrets(), s).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal);
+    assert!(
+        e.message.contains("state directory create") && e.message.contains("already exists"),
+        "{}",
+        e.message
+    );
+    assert!(!e.message.contains(dir.path().to_str().unwrap()));
+}
+
+/// A search (and a recovery replay) whose reads together take far longer than the session
+/// lease still completes: every read window restarts the lease (renewal by progress). Here
+/// each window takes 25 s of a 60 s lease, so the 14 windows take 350 s.
+#[test]
+fn slow_reads_renew_the_lease() {
+    let p = Params::small();
+    let data = clustered(p.n, p.dim as usize, 4, 0.2, 73);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut c) = loaded(&p, &data, dir.path());
+    let rt = rt();
+    s.set_read_clock_step(25_000);
+    let hits = rt.block_on(c.search(&data[2], 3)).unwrap();
+    assert_eq!(hits.len(), 3);
+    // Recovery replays every window under a new session: same rule.
+    s.inject(FaultPoint::Commit, FaultAction::FailBefore);
+    c.set_next_op_seed(OP_SEED);
+    assert!(rt.block_on(c.search(&data[3], 3)).is_err());
+    s.advance_clock(TTL_EXPIRED);
+    drop(c);
+    let (outcome, _c) = recover_with_restarts(&p, dir.path(), &s, 256);
+    assert!(matches!(outcome, RecoveryOutcome::Completed { .. }));
+    assert!(!s.has_active_session());
+}
+
+/// Once the receipt is journaled the writeback is applied, so the journal drops the commit's
+/// ciphertexts: the journal writes after the receipt (checkpoint promotion, then the ACK) stay
+/// small instead of rewriting the whole writeback, and recovery still finishes from it.
+#[test]
+fn journal_drops_the_writeback_after_the_receipt() {
+    let p = Params::small();
+    let data = clustered(p.n, p.dim as usize, 4, 0.2, 74);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut c) = loaded(&p, &data, dir.path());
+    let rt = rt();
+    s.clear_transcript();
+    s.inject(FaultPoint::Ack, FaultAction::FailBefore);
+    assert!(rt.block_on(c.search(&data[4], 3)).is_err());
+    let writeback: usize = s
+        .transcript()
+        .into_iter()
+        .filter_map(|e| match e {
+            TranscriptEvent::Commit {
+                writeback,
+                ciphertext_lens,
+                ..
+            } => Some(
+                writeback.iter().map(|(_, n)| n).sum::<usize>()
+                    * ciphertext_lens.iter().min().copied().unwrap_or(0),
+            ),
+            _ => None,
+        })
+        .sum();
+    let journal = std::fs::metadata(dir.path().join(sec_private_index::client::JOURNAL_FILE))
+        .unwrap()
+        .len() as usize;
+    assert!(writeback > 20_000, "{writeback}");
+    // With the ciphertexts kept, their base64 alone was 4/3 of the writeback (plus the
+    // sealed checkpoint, which the journal still needs to promote).
+    assert!(
+        journal < writeback,
+        "journal {journal} bytes for a {writeback}-byte writeback"
+    );
+    drop(c);
+    let (outcome, c) = recover_with_restarts(&p, dir.path(), &s, 256);
+    assert!(matches!(outcome, RecoveryOutcome::Completed { .. }));
+    audit(&p, &c, &s);
+}

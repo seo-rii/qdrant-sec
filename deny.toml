@@ -1,0 +1,61 @@
+# cargo-deny policy (CI job `supply-chain`): RustSec advisories, licenses, duplicate and banned
+# crates, and crate sources. Run locally with `cargo deny check`.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+# Every RustSec advisory (vulnerability, unmaintained, unsound, notice) and yanked crates fail.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
+
+[bans]
+# A second major of a crate fails unless it is listed below with the reason it cannot be
+# unified yet. Remove an entry once the upstream crates converge.
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+skip = [
+  # RustCrypto 0.10 (sha2/hmac/hkdf used by the workspace) vs 0.11 (postgres-protocol 0.6.13).
+  { crate = "sha2@0.10.9", reason = "postgres-protocol uses sha2 0.11" },
+  { crate = "digest@0.10.7", reason = "RustCrypto 0.10/0.11 split (sha2)" },
+  { crate = "block-buffer@0.10.4", reason = "RustCrypto 0.10/0.11 split (sha2)" },
+  { crate = "crypto-common@0.1.7", reason = "RustCrypto 0.10/0.11 split (sha2)" },
+  { crate = "cpufeatures@0.2.17", reason = "RustCrypto 0.10/0.11 split (sha2)" },
+  # rand 0.9 (workspace) vs rand 0.10 / getrandom 0.3-0.4 (postgres-protocol, tempfile, uuid).
+  { crate = "rand_core@0.9.5", reason = "rand 0.9/0.10 split" },
+  { crate = "getrandom@0.2.17", reason = "ring and rand 0.9 use getrandom 0.2" },
+  { crate = "getrandom@0.3.4", reason = "rand 0.9/0.10 split" },
+  { crate = "r-efi@5.3.0", reason = "follows getrandom (UEFI target only)" },
+  { crate = "wasi@0.11.1+wasi-snapshot-preview1", reason = "follows getrandom (wasm target only)" },
+  # Proc-macro and runtime ecosystem splits.
+  { crate = "syn@2.0.119", reason = "proc-macro crates on syn 2 and syn 3" },
+  { crate = "base64@0.22.1", reason = "reqwest/tonic on base64 0.22, postgres-protocol on 0.23" },
+  { crate = "socket2@0.5.10", reason = "tonic 0.13 on socket2 0.5, tokio/hyper-util on 0.6" },
+  { crate = "winnow@0.7.15", reason = "toml 0.9 parser and toml_edit on different winnow majors" },
+  { crate = "windows-sys@0.52.0", reason = "Windows target only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

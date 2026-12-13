@@ -267,6 +267,30 @@ pub fn classify(point: &LegacyPoint) -> Result<ClassifiedPoint> {
             }
         }
     }
+    // A dotted key (`{"a.b": 1}`) and a nested one (`{"a": {"b": 2}}`) flatten to the same
+    // or overlapping paths: refuse instead of letting one overwrite or shadow the other.
+    let paths: std::collections::BTreeSet<&str> = fields.iter().map(LegacyField::path).collect();
+    if paths.len() != fields.len() {
+        return fail(
+            ErrorCode::InvalidArgument,
+            format!(
+                "point {id}: a payload path occurs twice (a dotted key collides with a nested one)"
+            ),
+        );
+    }
+    for p in &paths {
+        for (i, _) in p.match_indices('.') {
+            if paths.contains(&p[..i]) {
+                return fail(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "point {id}: payload path {p:?} overlaps {:?} (a dotted key collides with a nested one)",
+                        &p[..i]
+                    ),
+                );
+            }
+        }
+    }
     Ok(ClassifiedPoint {
         id,
         fields,
@@ -288,6 +312,21 @@ mod tests {
             shard_key: None,
             order_value: None,
         }
+    }
+
+    #[test]
+    fn dotted_key_colliding_with_a_nested_key_is_refused() {
+        // Flattened to the same path (the nested object is walked because of its marker).
+        let e = classify(&point(json!({"a.c": "x", "a": {"b": managed(), "c": "y"}}))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(e.message.contains("occurs twice"), "{}", e.message);
+        // Overlapping paths: a plain object at `a` and a dotted key below it.
+        let e = classify(&point(json!({"a.b": "x", "a": {"b": "y"}}))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(e.message.contains("overlaps"), "{}", e.message);
+        // Without a collision a dotted key stays one plain field.
+        let c = classify(&point(json!({"a.b": "x", "x": {"c": "y"}}))).unwrap();
+        assert_eq!(c.fields.len(), 2);
     }
 
     fn managed() -> Value {

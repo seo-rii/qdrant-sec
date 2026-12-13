@@ -254,6 +254,9 @@ pub struct ClientCkksRecordPlan {
     pub client_payload: Option<SealedEnvelopeWire>,
     pub public: PublicFields,
     pub signature: Signature,
+    /// Owner record version bound by `signature` (required). The executor refuses a version
+    /// that is not above the stored record's.
+    pub owner_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]

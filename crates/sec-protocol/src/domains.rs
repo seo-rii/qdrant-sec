@@ -10,6 +10,11 @@ pub const REQUEST: &str = "qdrant-sec/v2/request";
 pub const REQUEST_SIGNATURE: &str = "qdrant-sec/v2/request-signature";
 pub const RECORD_WRITE: &str = "qdrant-sec/v2/record-write";
 pub const RECORD_SIGNATURE: &str = "qdrant-sec/v2/record-signature";
+/// Version 2 of the owner record signature: also binds the owner record version
+/// (`RecordWrite::owner_version`), so an older signed version cannot be replayed undetected.
+pub const RECORD_SIGNATURE_V2: &str = "qdrant-sec/v2/record-signature/2";
+/// Write body digest of a batch in which any record carries an owner record version.
+pub const RECORD_WRITE_V2: &str = "qdrant-sec/v2/record-write/2";
 pub const ENVELOPE_AAD: &str = "qdrant-sec/v2/envelope-aad";
 pub const ENVELOPE: &str = "qdrant-sec/v2/envelope";
 pub const KDF: &str = "qdrant-sec/v2/kdf";
@@ -58,6 +63,8 @@ pub const ALL: &[&str] = &[
     REQUEST_SIGNATURE,
     RECORD_WRITE,
     RECORD_SIGNATURE,
+    RECORD_SIGNATURE_V2,
+    RECORD_WRITE_V2,
     ENVELOPE_AAD,
     ENVELOPE,
     KDF,

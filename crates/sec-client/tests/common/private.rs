@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sec_client::private::{PrivateCollection, PrivateCollectionConfig, PrivateRecord};
-use sec_client::{ManifestBuilder, OwnerKeys, PrivateParamsBuilder, RetryPolicy, SecClient};
+use sec_client::{
+    ManifestBuilder, OwnerKeys, PrivateParamsBuilder, RetryPolicy, SecClient, fit_private_limits,
+};
 use sec_protocol::ids::{CollectionId, DisplayName, KeyEpoch, KeyId};
-use sec_protocol::manifest::SignedManifest;
+use sec_protocol::manifest::{Limits, SignedManifest};
 use sec_protocol::profile::Distance;
 
 use super::{Harness, lid, tenant, vectors};
@@ -26,6 +28,16 @@ pub struct PrivateFixture {
 impl PrivateFixture {
     /// Owner keys (saved `0600`) and an owner-signed private manifest with client payloads.
     pub fn new(ids_hidden: bool) -> PrivateFixture {
+        Self::build(ids_hidden, None)
+    }
+
+    /// Like [`Self::new`], with `private_writeback_bytes` set to `(hnsw, result)` buckets,
+    /// below a search's writeback (searches fail with `LIMIT_EXCEEDED` after their reads).
+    pub fn with_writeback_buckets(hnsw: usize, result: usize) -> PrivateFixture {
+        Self::build(false, Some((hnsw, result)))
+    }
+
+    fn build(ids_hidden: bool, writeback: Option<(usize, usize)>) -> PrivateFixture {
         let key_dir = tempfile::tempdir().expect("key dir");
         let mut k = OwnerKeys::generate(
             KeyId::new("owner-1").expect("kid"),
@@ -43,14 +55,26 @@ impl PrivateFixture {
             .fixed_result_k(5)
             .build()
             .expect("params");
-        let manifest = ManifestBuilder::new(
+        let mut builder = ManifestBuilder::new(
             tenant(),
             DisplayName::new("sdk-private").expect("name"),
             DIM,
             Distance::Cosine,
-        )
-        .private_ann(&keys, ids_hidden, params, true)
-        .expect("manifest");
+        );
+        if let Some((h, r)) = writeback {
+            let len = |o: &sec_protocol::manifest::OramParams| {
+                sec_crypto::envelope::bucket_ciphertext_len(o.bucket_size, o.block_size_bytes)
+                    .expect("bucket length")
+            };
+            let mut limits = fit_private_limits(Limits::default(), &params).expect("limits");
+            limits.private_writeback_bytes =
+                u32::try_from(h * len(&params.hnsw_oram) + r * len(&params.result_oram))
+                    .expect("limit");
+            builder = builder.limits(limits);
+        }
+        let manifest = builder
+            .private_ann(&keys, ids_hidden, params, true)
+            .expect("manifest");
         let data = vectors(N, DIM as usize, 99)
             .into_iter()
             .enumerate()

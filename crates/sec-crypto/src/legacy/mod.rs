@@ -1,8 +1,13 @@
 //! Byte-exact legacy (v1) encoders and verifiers (spec §20, §21; porting notes 01).
 //!
 //! **Migration only.** These functions exist so `sec-migrate` can verify and decrypt data
-//! produced by the legacy fork and so the legacy test vectors stay regression baselines.
-//! Serving paths must never call them; nothing here is re-exported from the crate root.
+//! produced by the legacy fork. The module is compiled only with the `legacy` feature, which
+//! only `sec-migrate` enables: the serving crates (`sec-service`, `sec-client`, …) cannot
+//! reach it (`cargo tree -p sec-service -e features` shows no `legacy` feature; CI checks it).
+//! Builders that migration does not need (activation bundles, ORAM commit/read/append
+//! messages, resource-key wrapping) exist only with `legacy-vectors`, which only this crate's
+//! byte-exact regression test (`tests/legacy_vectors.rs`) enables. Nothing here is
+//! re-exported from the crate root.
 //!
 //! The legacy fork used three incompatible length-prefix families (notes 01 §0):
 //! - **A** (client/server envelopes): u32 domain, u32-prefixed strings.
@@ -11,6 +16,7 @@
 //!
 //! Every builder here reproduces one legacy function exactly; see each module for the layout.
 
+#[cfg(feature = "legacy-vectors")]
 pub mod activation;
 pub mod ckks;
 pub mod encoding;

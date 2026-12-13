@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use sec_ckks::CkksBackend;
 use sec_client::{RetryPolicy, SecClient};
 use sec_crypto::sign::SigningKey;
 use sec_protocol::Digest32;
-use sec_protocol::ids::{CollectionId, FieldPath, LogicalId, RequestId, TenantId};
+use sec_protocol::ids::{FieldPath, LogicalId, RequestId, TenantId};
 use sec_protocol::manifest::SigningKeyRef;
 use sec_protocol::profile::Permission;
 use sec_protocol::wire::{PublicFields, PublicValue};
@@ -24,7 +24,6 @@ use sec_service::clock::Clock;
 use sec_service::{AppState, Config, ServiceBuilder};
 use sec_state::conformance::pg_env::PgBackend;
 use sec_state::{MemStore, StateStore, StoreConfig};
-use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod private;
@@ -57,90 +56,12 @@ pub fn public(lang: &str, year: i64) -> PublicFields {
 // Optional infrastructure
 // ---------------------------------------------------------------------------------------------
 
-fn required(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v == "1")
-}
-
-/// `None` (printing why) when an optional dependency is not configured; panics if the
-/// matching `SEC_REQUIRE_*` is set.
-pub fn optional<T>(require_var: &str, value: Option<T>, reason: &str) -> Option<T> {
-    match value {
-        Some(v) => Some(v),
-        None => {
-            assert!(!required(require_var), "{require_var}=1 but {reason}");
-            println!("skipped: {reason}");
-            None
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct QdrantEnv {
-    pub url: String,
-    pub api_key: Option<String>,
-}
-
-pub fn qdrant_env() -> Option<QdrantEnv> {
-    let url = std::env::var("SEC_TEST_QDRANT_URL")
-        .ok()
-        .filter(|u| !u.is_empty());
-    optional(
-        "SEC_REQUIRE_QDRANT",
-        url.map(|url| QdrantEnv {
-            url,
-            api_key: std::env::var("SEC_TEST_QDRANT_API_KEY").ok(),
-        }),
-        "SEC_TEST_QDRANT_URL is not set",
-    )
-}
-
-impl QdrantEnv {
-    /// Names of all Qdrant collections.
-    pub async fn collections(&self) -> Vec<String> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client");
-        let mut req = http.get(format!("{}/collections", self.url.trim_end_matches('/')));
-        if let Some(k) = &self.api_key {
-            req = req.header("api-key", k);
-        }
-        let v: Value = req.send().await.expect("list").json().await.expect("json");
-        v["result"]["collections"]
-            .as_array()
-            .expect("collections")
-            .iter()
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .collect()
-    }
-
-    /// Qdrant collections whose name mentions `collection_id` (projection generations).
-    pub async fn projections_of(&self, id: &CollectionId) -> Vec<String> {
-        let needle = id.to_string().replace('-', "");
-        let plain = id.to_string();
-        self.collections()
-            .await
-            .into_iter()
-            .filter(|n| n.contains(&plain) || n.replace('-', "").contains(&needle))
-            .collect()
-    }
-
-    /// Wait until no projection of `id` is left.
-    pub async fn wait_dropped(&self, id: &CollectionId) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let left = self.projections_of(id).await;
-            if left.is_empty() {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "projections were not dropped: {left:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
+// Environment gating, Qdrant inspection, secret files and TOML quoting are shared with the
+// sec-service and sec-migrate harnesses (crates/sec-testkit).
+#[allow(unused_imports)]
+pub use sec_testkit::env::{QdrantEnv, openfhe_worker, optional, qdrant_env};
+#[allow(unused_imports)]
+pub use sec_testkit::fs::{toml_str, write_secret};
 
 pub struct OpenFhe {
     pub program: PathBuf,
@@ -149,18 +70,6 @@ pub struct OpenFhe {
 }
 
 pub const OPENFHE_PROFILE: &str = "ckks-v2-n8192-d2-s50";
-
-pub fn openfhe_worker() -> Option<PathBuf> {
-    let p = std::env::var("SEC_OPENFHE_WORKER")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-    optional(
-        "SEC_REQUIRE_OPENFHE",
-        p,
-        "SEC_OPENFHE_WORKER is not set to an executable",
-    )
-}
 
 /// Generate a fresh OpenFHE key directory with the worker.
 pub fn openfhe_keygen() -> Option<OpenFhe> {
@@ -187,19 +96,6 @@ pub fn openfhe_keygen() -> Option<OpenFhe> {
 // ---------------------------------------------------------------------------------------------
 // Service harness
 // ---------------------------------------------------------------------------------------------
-
-pub fn write_secret(path: &Path, content: &[u8]) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .expect("create secret");
-    f.write_all(content).expect("write secret");
-}
 
 /// Persistent service material (authority key, managed keys, audit log).
 pub struct Material {
@@ -261,10 +157,6 @@ impl Default for Options {
             clock: Clock::new(),
         }
     }
-}
-
-fn toml_str(p: &Path) -> String {
-    format!("{:?}", p.display().to_string())
 }
 
 fn config_text(m: &Material, o: &Options) -> String {

@@ -39,12 +39,18 @@ crates/
   sec-client/                 # Rust SDK (기준 구현)
   sec-migrate/                # 레거시 envelope 검증·재암호화·import, bin `qdrant-sec-migrate`
   sec-client-py/              # Python 바인딩(pyo3 + maturin, 모듈 `qdrant_sec`): sec-client를 감싸기만 함
+  sec-testkit/                # 시험 전용(publish = false): 환경 변수·Qdrant·PostgreSQL 접속(pg_dump 포함) 공용 도우미
 workers/openfhe-ckks/         # C++ OpenFHE worker (CMake), 버전형 framed 프로토콜
 proto/qdrant_sec/v1/sec.proto # gRPC
 testdata/legacy/              # 레거시 test vector 원본 복사본(바이트 회귀 기준)
 docs/                         # SPEC, SECURITY_MODEL, CRYPTO_PROFILES, RECOVERY, PRIVATE_INDEX, MIGRATION, TEST_TRACKING, adr/
-deploy/lock.toml              # supply-chain lock: OpenFHE commit·빌드 옵션·digest, Qdrant checksum, PostgreSQL image digest
-tools/                        # dev 스크립트: PG/Qdrant/OpenFHE 준비, lock.py, gen-frame-fixtures.py
+deploy/lock.toml              # supply-chain lock: OpenFHE commit·빌드 옵션·재현 digest, Qdrant checksum·image digest,
+                              #   PostgreSQL image digest, 컨테이너 base image·Rust toolchain
+deploy/docker/, compose/, systemd/  # 배포 예시: Dockerfile(multi-stage, non-root), compose(PG18 + Qdrant + 서비스), systemd unit
+deny.toml                     # cargo-deny 정책(advisory·license·중복 버전·출처)
+tools/                        # build-openfhe-worker.sh, lock.py(lock 검사), check-layering.py(의존 방향 검사),
+                              #   check-v2-vectors.py, gen-frame-fixtures.py, tests/(도구 시험)
+tools/dev/                    # 개발용 PG/Qdrant 시작·중지(postgres.sh, qdrant.sh), selftest.sh, python-smoke.sh
 ```
 
 의존 방향(위반 금지, §8):
@@ -52,15 +58,20 @@ tools/                        # dev 스크립트: PG/Qdrant/OpenFHE 준비, lock
 ```
 sec-protocol  ← sec-crypto ← sec-policy
                            ← sec-state
-                           ← sec-ckks
                            ← sec-private-index
+sec-protocol  ← sec-ckks             (worker 프로토콜만. sec-crypto에 의존하지 않는다)
 sec-protocol  ← sec-qdrant-adapter   (Qdrant 내부 crate 의존 금지, reqwest + serde로 공개 API만)
-sec-service   → 위 전부
-sec-client    → protocol, crypto, private-index (서버 crate 의존 금지)
+sec-service   → protocol, crypto, policy, state, ckks, qdrant-adapter (private-index 의존 없음)
+sec-client    → protocol, crypto, ckks, private-index (서버 crate 의존 금지)
+sec-client-py → protocol, client
 sec-migrate   → protocol, crypto, client
+sec-testkit   → (워크스페이스 crate 의존 없음) — 다른 crate의 dev-dependency로만 쓴다
 ```
 
 `sec-state`는 Qdrant 타입을, `sec-ckks`는 Qdrant DTO를, `sec-protocol`/`sec-crypto`는 네트워크·DB를 알지 못한다.
+이 방향은 `tools/check-layering.py`가 `cargo metadata`로 검사한다(CI `core` 잡). 허용 목록 밖의 워크스페이스 의존,
+`sec-testkit`의 일반(비-dev) 의존, 순수 crate(`sec-protocol`, `sec-crypto` 등)의 네트워크·DB client 의존은 실패한다.
+`--print`는 현재 그래프를 출력한다.
 
 ## 2. sec-protocol
 
@@ -491,5 +502,5 @@ operations, staged_uploads, nonce_writers, nonce_usage, outbox, projection_gener
 
 - 재시작: writer_epoch는 DB에 durable하게 단조 할당되고, nonce 범위는 예약 후에만 사용한다(프로세스 메모리 카운터만으로 한도를 주장하지 않음).
 - DB 백업 복원은 writer 표와 사용량을 과거로 되돌린다. 따라서 (a) KDF info에 `incarnation_id`가 결합되어 있고, (b) 복원은 항상 **새 incarnation**을 만든 뒤에만 관리형 암호화를 재개한다.
-  (c) 서비스는 DB 밖의 append-only 로컬 파일(`nonce_floor_path`, 예: KMS/별도 볼륨)에 (key_id, key_epoch, writer_epoch)를 기록한다. 새로 등록한 writer epoch가 floor 최대값 이하이면(복원), floor 최대값+1보다 크면(floor를 공유하지 않는 다른 인스턴스), 또는 실행 중 예약된 nonce 범위가 이미 쓴 counter(high water)보다 아래이면(실행 중 복원·failover) 그 키의 관리형 쓰기를 거부한다(`RECOVERY_REQUIRED`). 운영자는 `qdrant-sec admin reincarnate`로 새 incarnation을 만들어 해제한다(결정적·재개 가능, `docs/RECOVERY.md` §9). 다중 인스턴스 관리형 쓰기는 공유 floor가 필요하며 구현되지 않았다.
+  (c) 서비스는 DB 밖의 append-only 로컬 파일(`nonce_floor_path`, 예: 별도 볼륨)에 (key_id, key_epoch, writer_epoch)와 등록 의도·정지·해제를 기록하고, 새 writer epoch를 DB 최대값과 floor 최대값 둘 다의 위에서 할당한다. 복원(DB < floor), floor를 공유하지 않는 다른 writer(`foreign`), floor 분실(`unanchored`), 실행 중 rollback을 감지하면 그 키의 관리형 쓰기를 거부하고(`RECOVERY_REQUIRED`) 정지를 floor에 기록한다(fail closed, 재시작으로 풀리지 않음). 운영자는 `qdrant-sec admin reincarnate`(무작위 새 incarnation) 또는 `qdrant-sec admin nonce-anchor --acknowledge-suspension`으로 해제한다(`docs/RECOVERY.md` §8, §9). (d) 등록마다 64비트 무작위 counter base를 더해 floor가 볼 수 없는 복원에서도 nonce 충돌을 확률적으로 막는다. 호스트 간 공유 floor는 구현되지 않았다.
 - 클라이언트 AEAD 사용량은 checkpoint에 결합된다. 오래된 checkpoint로 되돌린 클라이언트는 같은 incarnation으로 쓰지 못한다(서버 head의 checkpoint commitment가 다름).

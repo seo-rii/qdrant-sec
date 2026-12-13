@@ -20,7 +20,7 @@ clap = { workspace = true }
 fs-err = { workspace = true }
 reqwest = { workspace = true }
 sec-client = { workspace = true }
-sec-crypto = { workspace = true }
+sec-crypto = { workspace = true, features = ["legacy"] }
 sec-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,9 +31,10 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+sec-testkit = { workspace = true }
 hex = { workspace = true }
 sec-ckks = { workspace = true, features = ["testing"] }
 # In-process service for the end-to-end tests only (never a runtime dependency).
 sec-service = { path = "../sec-service", features = ["testing"] }
-sec-state = { workspace = true }
+sec-state = { workspace = true, features = ["conformance"] }
 tempfile = { workspace = true }

@@ -3,12 +3,17 @@
 //   openfhe-ckks-worker keygen --profile <name> --key-dir <dir>
 //   openfhe-ckks-worker serve  --key-dir <dir> [--public-only] [--max-frame-bytes N]
 //   openfhe-ckks-worker digest --key-dir <dir>
+//   openfhe-ckks-worker confinement-selftest
 //
 // `serve` speaks the framed protocol of design doc §13 on stdin/stdout and writes nothing else
 // to stdout (the original stdout is moved to a private descriptor and fd 1 is redirected to
 // stderr so that stray library output can never corrupt a frame). Diagnostics on stderr are
 // short static strings: never key material, plaintext, ciphertext or raw OpenFHE errors.
+//
+// After the key directory is loaded, `serve` confines itself (confine.hpp): no filesystem,
+// network, exec or cross-process access for the rest of its life.
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -20,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "confine.hpp"
 #include "engine.hpp"
 #include "protocol.hpp"
 
@@ -43,6 +49,7 @@ void usage() {
         "  openfhe-ckks-worker keygen --profile <name> --key-dir <dir>\n"
         "  openfhe-ckks-worker serve --key-dir <dir> [--public-only] [--max-frame-bytes N]\n"
         "  openfhe-ckks-worker digest --key-dir <dir>\n"
+        "  openfhe-ckks-worker confinement-selftest\n"
         "profiles: ckks-v2-n16384-d2-s50, ckks-v2-n8192-d2-s50\n",
         stderr);
 }
@@ -168,6 +175,8 @@ int serve(const std::string& key_dir, bool public_only, uint32_t max_frame) {
         fatal("cannot load key directory");
         return kExitFatal;
     }
+    // Everything the worker needs from the filesystem is in memory now.
+    fatal(describe(confine_after_load()).c_str());
 
     std::string payload;
     for (;;) {
@@ -225,12 +234,48 @@ bool parse_u32(const char* s, uint32_t& out) {
 
 }  // namespace
 
+// Apply the serving confinement, then try what it must prevent. Prints one line per probe
+// (`<probe>=denied|allowed`) and the layers; exit status 0 only when every probe was denied.
+int confinement_selftest() {
+    ConfinementStatus cs = confine_after_load();
+    std::printf("%s\n", describe(cs).c_str());
+    bool all_denied = true;
+    auto report     = [&](const char* probe, bool denied) {
+        std::printf("%s=%s\n", probe, denied ? "denied" : "allowed");
+        all_denied = all_denied && denied;
+    };
+    int fd = ::open("/etc/hostname", O_RDONLY | O_CLOEXEC);
+    report("open", fd < 0);
+    if (fd >= 0)
+        ::close(fd);
+    int dirfd = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    report("opendir", dirfd < 0);
+    if (dirfd >= 0)
+        ::close(dirfd);
+    int sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    report("socket", sock < 0);
+    if (sock >= 0)
+        ::close(sock);
+    int unix_sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    report("unix_socket", unix_sock < 0);
+    if (unix_sock >= 0)
+        ::close(unix_sock);
+    char* const args[] = {const_cast<char*>("/bin/true"), nullptr};
+    char* const env[]  = {nullptr};
+    ::execve("/bin/true", args, env);  // returns only on failure
+    report("exec", true);
+    std::fflush(stdout);
+    return all_denied ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         usage();
         return kExitUsage;
     }
     const std::string cmd = argv[1];
+    if (cmd == "confinement-selftest" && argc == 2)
+        return confinement_selftest();
     std::string key_dir, profile;
     bool public_only   = false;
     uint32_t max_frame = kDefaultMaxFrame;

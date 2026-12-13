@@ -18,7 +18,8 @@ const MAX_FIELD: usize = 64 << 20;
 /// signature. Public fields and the public vector are stored in their own columns.
 pub(crate) fn encode_sealed(c: &RecordContent) -> Vec<u8> {
     let mut w = CanonicalWriter::nested();
-    w.u8(1); // format version
+    // Format 1: no owner record version. Format 2: a trailing `u64 owner_version`.
+    w.u8(if c.owner_version.is_some() { 2 } else { 1 });
     w.list(c.sealed.iter(), |w, (path, env)| {
         w.str(path.as_str());
         encode_envelope(w, env);
@@ -30,6 +31,9 @@ pub(crate) fn encode_sealed(c: &RecordContent) -> Vec<u8> {
     w.opt(c.signature.as_ref(), |w, s| {
         w.str(s.key_id.as_str()).u8(s.alg.tag()).bytes(&s.bytes);
     });
+    if let Some(v) = c.owner_version {
+        w.u64(v);
+    }
     w.finish()
 }
 
@@ -66,7 +70,8 @@ fn decode_envelope(r: &mut CanonicalReader<'_>) -> Result<SealedEnvelopeWire, Se
 /// Inverse of [`encode_sealed`]; fills the ciphertext fields of `out`.
 pub(crate) fn decode_sealed(bytes: &[u8], out: &mut RecordContent) -> Result<(), SecError> {
     let mut r = CanonicalReader::nested(bytes);
-    if r.u8().map_err(|_| corrupt())? != 1 {
+    let format = r.u8().map_err(|_| corrupt())?;
+    if format != 1 && format != 2 {
         return Err(corrupt());
     }
     let n = r.u32().map_err(|_| corrupt())?;
@@ -98,7 +103,13 @@ pub(crate) fn decode_sealed(bytes: &[u8], out: &mut RecordContent) -> Result<(),
         }),
         _ => return Err(corrupt()),
     };
+    let owner_version = if format == 2 {
+        Some(r.u64().map_err(|_| corrupt())?)
+    } else {
+        None
+    };
     r.finish().map_err(|_| corrupt())?;
+    out.owner_version = owner_version;
     out.sealed = sealed;
     out.ckks = ckks;
     out.client_payload = client_payload;
@@ -191,6 +202,30 @@ mod tests {
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(decode_sealed(&extra, &mut back).is_err());
+    }
+
+    #[test]
+    fn owner_version_roundtrip_keeps_format_1_unchanged() {
+        let mut c = RecordContent {
+            ckks: Some(CkksCiphertextWire {
+                context_digest: Digest32([4; 32]),
+                ciphertext: vec![5; 10],
+            }),
+            ..Default::default()
+        };
+        let v1 = encode_sealed(&c);
+        assert_eq!(v1[0], 1);
+        c.owner_version = Some(42);
+        let v2 = encode_sealed(&c);
+        assert_eq!(v2[0], 2);
+        let mut back = RecordContent::default();
+        decode_sealed(&v2, &mut back).unwrap();
+        assert_eq!(back.owner_version, Some(42));
+        // A stored format-1 record decodes without a version.
+        decode_sealed(&v1, &mut back).unwrap();
+        assert_eq!(back.owner_version, None);
+        // A truncated version is corrupt.
+        assert!(decode_sealed(&v2[..v2.len() - 1], &mut back).is_err());
     }
 
     #[test]

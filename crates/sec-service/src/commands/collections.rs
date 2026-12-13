@@ -1,14 +1,15 @@
 //! Create, read and delete collections.
 
-use sec_policy::{CollectionContext, CreateCollectionPlan, ManifestToStore};
+use sec_policy::{CreateCollectionPlan, ManifestToStore};
+use sec_protocol::capability;
 use sec_protocol::head::{SignedStateHead, StateHead};
-use sec_protocol::ids::CollectionId;
+use sec_protocol::ids::{CollectionId, RequestId, TenantId};
 use sec_protocol::manifest::SignedManifest;
-use sec_protocol::profile::Profile;
-use sec_protocol::wire::{CollectionStatus, CollectionView};
+use sec_protocol::profile::{Operation, Profile};
+use sec_protocol::wire::CollectionView;
 use sec_protocol::{ErrorCode, SecError};
 use sec_qdrant_adapter::GenerationName;
-use sec_state::{CreateCollectionInput, ProjectionStatus};
+use sec_state::CreateCollectionInput;
 
 use super::{CommandOutput, DeletedView, Exec};
 use crate::app::AppState;
@@ -87,61 +88,89 @@ pub(super) async fn get_manifest(
     Ok(CommandOutput::Collection(view))
 }
 
+/// Delete a collection: the store marks it deleted and claims every projection generation for
+/// dropping in one transaction, then the generations are dropped from Qdrant. A generation
+/// that cannot be dropped now (Qdrant unavailable) stays claimed; the GC pass retries it and
+/// purges the collection's rows only once every generation is gone (RECOVERY.md §11.3).
 pub(super) async fn delete(
     x: &mut Exec<'_>,
-    ctx: &CollectionContext,
     collection_id: CollectionId,
+    request_id: &RequestId,
 ) -> Result<CommandOutput, SecError> {
     let tenant = &x.principal.tenant_id;
-    let view = x
+    let out = x
         .state
         .store
-        .set_collection_status(tenant, &collection_id, CollectionStatus::Deleted, x.now_ms)
+        .delete_collection(tenant, &collection_id, request_id, x.now_ms)
         .await?;
-    let dropped = if ctx.profile() == Profile::ManagedPayload {
-        drop_projections(x.state, tenant, &collection_id, x.now_ms).await?
-    } else {
-        0
-    };
+    let dropped = drop_pending(
+        x.state,
+        tenant,
+        &collection_id,
+        &out.pending_generations,
+        x.now_ms,
+    )
+    .await;
     Ok(CommandOutput::Deleted(DeletedView {
         collection_id,
-        status: view.status,
+        status: out.status,
         dropped_projections: dropped,
     }))
 }
 
-/// Remove every Qdrant generation of a deleted collection. Generations the store still lists
-/// as active are removed from Qdrant too (the collection no longer serves searches).
-pub(crate) async fn drop_projections(
+/// An exact retry (same request id) of a delete that already happened: answered again, and
+/// generations still pending are retried. Any other request on a deleted collection is
+/// `NOT_FOUND`.
+pub(super) async fn delete_retry(
+    x: &mut Exec<'_>,
+    collection_id: CollectionId,
+    request_id: &RequestId,
+) -> Result<CommandOutput, SecError> {
+    if let Some(p) = capability::permission(Operation::DeleteCollection)
+        && !x.principal.has(p)
+    {
+        return Err(SecError::new(
+            ErrorCode::PermissionDenied,
+            "missing permission",
+        ));
+    }
+    delete(x, collection_id, request_id).await
+}
+
+/// Drop claimed (`dropping`) generations from Qdrant and record them as dropped. Failures are
+/// logged and left to the GC pass (`sweeper::gc_deleted`). Returns how many existed in Qdrant.
+pub(crate) async fn drop_pending(
     state: &AppState,
-    tenant: &sec_protocol::ids::TenantId,
+    tenant: &TenantId,
     collection_id: &CollectionId,
+    generations: &[u64],
     now_ms: u64,
-) -> Result<u64, SecError> {
-    let gens = state
-        .store
-        .list_projection_generations(tenant, collection_id)
-        .await?;
-    let Some(q) = &state.qdrant else {
-        return Ok(0);
-    };
+) -> u64 {
     let mut dropped = 0;
-    for g in gens {
-        if g.status == ProjectionStatus::Dropped {
-            continue;
+    for g in generations {
+        if let Some(q) = &state.qdrant {
+            match q
+                .drop_generation(&GenerationName::new(tenant, *collection_id, *g))
+                .await
+            {
+                Ok(true) => dropped += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.code.as_str(),
+                        "projection drop failed; the gc pass retries it"
+                    );
+                    continue;
+                }
+            }
         }
-        if q.drop_generation(&GenerationName::new(tenant, *collection_id, g.generation))
-            .await?
+        if let Err(e) = state
+            .store
+            .mark_projection_dropped(tenant, collection_id, *g, now_ms)
+            .await
         {
-            dropped += 1;
-        }
-        if g.status == ProjectionStatus::Retired {
-            // Best effort: a live lease keeps the bookkeeping row; the points are gone.
-            let _ = state
-                .store
-                .mark_projection_dropped(tenant, collection_id, g.generation, now_ms)
-                .await;
+            tracing::warn!(code = e.code.as_str(), "projection drop not recorded");
         }
     }
-    Ok(dropped)
+    dropped
 }

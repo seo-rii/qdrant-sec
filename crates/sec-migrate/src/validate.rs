@@ -13,8 +13,8 @@ use sec_protocol::ids::LogicalId;
 use sec_protocol::manifest::SecurityManifest;
 use sec_protocol::profile::{Distance, Profile};
 use sec_protocol::wire::{
-    CollectionStatus, CollectionView, GetRecordsRequest, RecordView, RecordWrite, SearchQuery,
-    SearchRequest, record_signing_message,
+    CollectionStatus, CollectionView, GetRecordsRequest, RecordView, SearchQuery, SearchRequest,
+    record_signing_message_parts,
 };
 use sec_protocol::{Digest32, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -246,10 +246,16 @@ fn check_header(view: &CollectionView, manifest: &SecurityManifest, rep: &mut Va
 }
 
 /// Validate the destination against the plaintext source.
+///
+/// Private destinations: the production collection gets header, head and checkpoint checks
+/// only; the sampled searches run on `replica` (a validation replica with its own identity,
+/// keys and checkpoint, [`crate::import::import_validation_replica`]) and are reported as not
+/// run without one.
 pub async fn validate(
     ctx: ValidationContext<'_>,
     ds: &SourceDataset,
     imported: &mut Imported,
+    replica: Option<&mut Imported>,
     plan: &ValidationPlan,
 ) -> Result<ValidationReport> {
     let manifest = imported.manifest.manifest.clone();
@@ -283,7 +289,7 @@ pub async fn validate(
         ));
     }
     if manifest.profile.is_private() {
-        validate_private(ds, imported, plan, &view, &mut rep).await?;
+        validate_private(ds, imported, replica, plan, &view, &mut rep).await?;
     } else {
         validate_records(ctx, ds, &manifest, plan, &mut rep).await?;
         rep.search = search_check(ctx.client, ds, &manifest, plan, last_gen).await;
@@ -485,17 +491,18 @@ fn check_client_record(
     sealer: Option<&PayloadSealer<'_>>,
     rep: &mut ValidationReport,
 ) {
-    // Owner signature over the record in the new collection identity.
-    let rw = RecordWrite {
-        logical_id: v.logical_id.clone(),
-        vector: None,
-        protected: None,
-        public: v.public.clone(),
-        ckks: v.ckks.clone(),
-        client_payload: v.client_payload.clone(),
-        signature: None,
-    };
-    let msg = record_signing_message(&m.tenant_id, &m.collection_id, &m.incarnation_id, &rw);
+    // Owner signature (v2: with the owner record version) over the record in the new
+    // collection identity.
+    if v.owner_version.is_none() {
+        rep.failures
+            .push(format!("record {}: no owner record version", v.logical_id));
+    }
+    let msg = record_signing_message_parts(
+        &m.tenant_id,
+        &m.collection_id,
+        &m.incarnation_id,
+        &v.signed_parts(),
+    );
     let sig_ok = match (owner_key, &v.signature) {
         (Some(k), Some(s)) => verify_message(k, &msg, s).is_ok(),
         _ => false,
@@ -618,13 +625,14 @@ async fn search_check(
 async fn validate_private(
     ds: &SourceDataset,
     imported: &mut Imported,
+    replica: Option<&mut Imported>,
     plan: &ValidationPlan,
     view: &CollectionView,
     rep: &mut ValidationReport,
 ) -> Result<()> {
     let pc = imported
         .private
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| err(ErrorCode::Internal, "private handle missing"))?;
     pc.check_head(Some(view.clone())).await?;
     let head = &view.head.head;
@@ -664,6 +672,26 @@ async fn validate_private(
         };
         return Ok(());
     }
+    // Searches run on the validation replica only: they would advance the production
+    // collection's access revision, roots and checkpoint.
+    let Some(replica) = replica else {
+        rep.search = SearchCheck::NotRun {
+            reason: "no validation replica".into(),
+        };
+        return Ok(());
+    };
+    if replica.manifest.manifest.collection_id == view.manifest.manifest.collection_id
+        || replica.manifest.manifest.incarnation_id == view.manifest.manifest.incarnation_id
+    {
+        return fail(
+            ErrorCode::Internal,
+            "the validation replica must be a separate collection",
+        );
+    }
+    let pc = replica
+        .private
+        .as_mut()
+        .ok_or_else(|| err(ErrorCode::Internal, "replica handle missing"))?;
     let mut total = 0.0;
     // Sampled records without a vector are not queries: the mean is over the queries run.
     let mut ran = 0u32;

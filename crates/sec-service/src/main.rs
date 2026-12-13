@@ -77,6 +77,16 @@ enum AdminCmd {
         #[arg(long)]
         collection: String,
     },
+    /// Show the managed nonce floor state of every configured key; with
+    /// `--acknowledge-suspension`, lift a suspension (restore, foreign writer, lost floor) for
+    /// all incarnations of the key (RECOVERY.md §8). Uses the service's `nonce_floor_path`.
+    NonceAnchor {
+        #[arg(long)]
+        config: PathBuf,
+        /// Accept the suspended state and resume managed writes under every incarnation.
+        #[arg(long)]
+        acknowledge_suspension: bool,
+    },
     /// Abort a producing export whose producer died or hangs, lifting the freeze it holds
     /// (RECOVERY.md). Idempotent.
     ExportAbort {
@@ -90,7 +100,9 @@ enum AdminCmd {
         export: String,
     },
     /// Administrative status change: `active` (unfreeze) or `frozen`. Unfreezing while an
-    /// unresolved private session exists is refused with RECOVERY_REQUIRED.
+    /// unresolved private session exists leaves the collection `recovery_required` (the
+    /// owner then recovers or abandons the session, RECOVERY.md §3); the output shows the
+    /// resulting status.
     SetStatus {
         #[arg(long)]
         config: PathBuf,
@@ -128,8 +140,10 @@ async fn admin_state(
         return Err(fail("invalid collection id"));
     };
     let cfg = Config::load(config).map_err(fail)?;
+    // These commands never seal: no nonce floor, no writer epoch.
     let state = ServiceBuilder::new(cfg)
         .without_projector()
+        .without_managed_writes()
         .build()
         .await
         .map_err(fail)?;
@@ -146,6 +160,27 @@ fn print_json<T: serde::Serialize>(r: Result<T, sec_protocol::error::SecError>) 
             Err(_) => fail("cannot encode the report"),
         },
         Err(e) => fail(format!("{}: {}", e.code, e.message)),
+    }
+}
+
+/// Wait for SIGINT or SIGTERM (what systemd, Docker and Kubernetes send on stop).
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return "SIGINT";
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = term.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }
 
@@ -182,17 +217,36 @@ async fn main() -> ExitCode {
             if cfg.database.backend != DatabaseBackend::Postgres {
                 return fail("db migrate needs database.backend = \"postgres\"");
             }
+            // Migrations may run long statements on large tables: no session statement or
+            // lock deadline for this one-off command (the TLS settings still apply).
+            let mut cfg = cfg;
+            cfg.database.statement_timeout_ms = 0;
+            cfg.database.lock_timeout_ms = 0;
             let pg = match cfg.database_config() {
                 Ok(p) => p,
                 Err(e) => return fail(e),
             };
-            match sec_state::PgStore::connect_config(pg, sec_state::StoreConfig::default(), 1).await
+            let mut options = match cfg.database_connect_options(&pg) {
+                Ok(o) => o,
+                Err(e) => return fail(e),
+            };
+            options.pool_size = 1;
+            match sec_state::PgStore::connect_with_options(
+                pg,
+                sec_state::StoreConfig::default(),
+                options,
+            )
+            .await
             {
                 Ok(_) => {
                     println!("migrations applied");
                     ExitCode::SUCCESS
                 }
-                Err(e) => fail(format!("migration failed: {}", e.code)),
+                Err(e) => fail(format!(
+                    "migration failed ({}): {}",
+                    e.code.as_str(),
+                    e.message
+                )),
             }
         }
         Cmd::Serve { config } => {
@@ -203,6 +257,7 @@ async fn main() -> ExitCode {
             };
             let addr = cfg.listen.rest;
             let grpc_addr = cfg.listen.grpc;
+            let grace = std::time::Duration::from_millis(cfg.listen.shutdown_grace_ms);
             let state = match ServiceBuilder::new(cfg).build().await {
                 Ok(s) => s,
                 Err(e) => return fail(e),
@@ -212,7 +267,11 @@ async fn main() -> ExitCode {
             let stop_tx = Arc::new(stop_tx);
             let on_signal = stop_tx.clone();
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                let name = shutdown_signal().await;
+                tracing::info!(
+                    signal = name,
+                    "shutdown requested; draining in-flight requests"
+                );
                 let _ = on_signal.send(true);
             });
             let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -221,6 +280,7 @@ async fn main() -> ExitCode {
             let rest_stop = stop_tx.clone();
             let rest_state = state.clone();
             let rest_rx = stop_rx.clone();
+            let stop_rx_for_drain = stop_rx.clone();
             let rest = async move {
                 let r = sec_service::rest::serve(rest_state, addr, wait(rest_rx)).await;
                 let _ = rest_stop.send(true);
@@ -235,9 +295,24 @@ async fn main() -> ExitCode {
                 let _ = stop_tx.send(true);
                 r.map_err(|_| "cannot serve the gRPC listener")
             };
-            let (a, b) = tokio::join!(rest, grpc);
+            // After a stop request the listeners drain in-flight requests for at most
+            // `listen.shutdown_grace_ms`; whatever is still running then is abandoned.
+            let mut drain_rx = stop_rx_for_drain;
+            let both = async { tokio::join!(rest, grpc) };
+            let deadline = async move {
+                let _ = drain_rx.wait_for(|v| *v).await;
+                tokio::time::sleep(grace).await;
+            };
+            let result = tokio::select! {
+                (a, b) = both => a.and(b),
+                () = deadline => {
+                    tracing::warn!("drain deadline passed; abandoning in-flight requests");
+                    Ok(())
+                }
+            };
             state.shutdown();
-            match a.and(b) {
+            tracing::info!("stopped");
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(m) => fail(m),
             }
@@ -309,6 +384,23 @@ async fn admin_cmd(command: AdminCmd) -> ExitCode {
                 },
                 Err(e) => fail(format!("{}: {}", e.code, e.message)),
             }
+        }
+        AdminCmd::NonceAnchor {
+            config,
+            acknowledge_suspension,
+        } => {
+            telemetry::init_stderr();
+            let cfg = match Config::load(&config) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let state = match ServiceBuilder::new(cfg).without_projector().build().await {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            };
+            let r = admin::nonce_anchor(&state, acknowledge_suspension).await;
+            state.shutdown();
+            print_json(r)
         }
         AdminCmd::ExportAbort {
             config,

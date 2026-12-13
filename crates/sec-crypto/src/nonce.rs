@@ -14,16 +14,30 @@
 //! provides the durable implementation.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use sec_protocol::ids::{CollectionId, IncarnationId, KeyEpoch, KeyId};
-use sec_protocol::profile::Profile;
-use sec_protocol::{Digest32, ErrorCode, SecError};
+use sec_protocol::ids::{KeyEpoch, KeyId};
+use sec_protocol::{ErrorCode, SecError};
 
-use crate::aead::{AeadKey, Nonce};
+use crate::aead::Nonce;
+
+// Test-only reference model (`ManagedAead`).
+#[cfg(test)]
+use crate::aead::AeadKey;
+#[cfg(test)]
 use crate::envelope::{EnvelopeBinding, ObjectRef, SealedEnvelope};
+#[cfg(test)]
 use crate::kdf::{KdfContext, KdfPurpose, derive_aead_key};
+#[cfg(test)]
 use crate::{CryptoError, Result, SecretBytes, SecretKey32};
+#[cfg(test)]
+use sec_protocol::Digest32;
+#[cfg(test)]
+use sec_protocol::ids::{CollectionId, IncarnationId};
+#[cfg(test)]
+use sec_protocol::profile::Profile;
+#[cfg(test)]
+use std::sync::Arc;
 
 /// Default total managed-AEAD invocation limit per `(key_id, key_epoch)`.
 pub const DEFAULT_MANAGED_KEY_LIMIT: u64 = 1u64 << 32;
@@ -201,6 +215,7 @@ impl NonceAllocator for MemNonceAllocator {
 }
 
 /// Identity of one managed data key.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedKeyScope {
     pub profile: Profile,
@@ -210,17 +225,22 @@ pub struct ManagedKeyScope {
     pub key_epoch: KeyEpoch,
 }
 
+#[cfg(test)]
 struct ActiveLease {
     lease: NonceLease,
     key: AeadKey,
 }
 
-/// Gateway-side managed AEAD: per-writer sub-keys + leased counter nonces.
+/// Reference model of managed AEAD (tenant-less envelope v2): per-writer sub-keys + leased
+/// counter nonces. **Test-only**: it exercises the allocator contract; the service seals with
+/// `sec-service`'s `ManagedSealer` (tenant-bound envelope v3), and no shipped code can seal a
+/// tenant-less managed envelope.
 ///
 /// `seal` never wraps a counter: when the current lease is exhausted it requests a new one
 /// from the allocator (and fails with the allocator's error, e.g. `BUDGET_EXCEEDED`, if none
 /// is granted). A new lease must belong to the same key and must not go backwards within a
 /// writer epoch.
+#[cfg(test)]
 pub struct ManagedAead {
     master: SecretKey32,
     scope: ManagedKeyScope,
@@ -229,6 +249,7 @@ pub struct ManagedAead {
     active: Mutex<Option<ActiveLease>>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for ManagedAead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagedAead")
@@ -239,6 +260,7 @@ impl std::fmt::Debug for ManagedAead {
     }
 }
 
+#[cfg(test)]
 impl ManagedAead {
     pub fn new(
         master: SecretKey32,

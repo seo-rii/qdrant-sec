@@ -403,6 +403,59 @@ async fn rotate_key_reseals_under_the_new_epoch() {
         .ok(&coll_path(&created, "/records:get"), TOK_ADMIN, &old)
         .await;
     assert_eq!(d["records"][3]["protected"]["body"], "body 3");
+    // Writes planned under the pre-rotation manifest land after the rotation: every record is
+    // back under epoch 1 (the same id set as the rotation's batch). A retry of the same
+    // rotation request must re-seal them; before the fix the batch got the same sub-request id
+    // and digest as the committed one, was answered from its stored receipt without writing,
+    // and the rotation never ended (or reported success with the records still stale).
+    use sec_state::StateStore as _;
+    let cid = created.manifest.manifest.collection_id;
+    let old_versions = store
+        .get_records(&tenant(TENANT_A), &cid, &ids, Some(2))
+        .await
+        .expect("old versions");
+    assert_eq!(old_versions.found.len(), 16);
+    store
+        .write_records(
+            sec_state::WriteOp {
+                tenant_id: tenant(TENANT_A),
+                collection_id: cid,
+                request_id: rid("late-old-epoch-write"),
+                request_digest: sec_protocol::sha256(b"late-old-epoch-write"),
+                operation: sec_protocol::profile::Operation::WriteRecords,
+                expected_revision: None,
+                expires_at_ms: h.state.clock.now_ms() + 60_000,
+                mutations: old_versions
+                    .found
+                    .into_iter()
+                    .map(|r| sec_state::RecordMutation::Put {
+                        logical_id: r.logical_id,
+                        content: r.content,
+                    })
+                    .collect(),
+                now_ms: h.state.clock.now_ms(),
+            },
+            &*h.state.authority,
+        )
+        .await
+        .expect("late write");
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        h.ok(
+            &coll_path(&created, "/keys:rotate"),
+            TOK_ADMIN,
+            &json!({"request_id": "rot1"}),
+        ),
+    )
+    .await
+    .expect("the retried rotation ends");
+    assert_eq!(r["rotated_records"], 16, "{r}");
+    let g = h
+        .ok(&coll_path(&created, "/records:get"), TOK_ADMIN, &get(false))
+        .await;
+    for rec in g["records"].as_array().expect("records") {
+        assert_eq!(rec["sealed"]["body"]["key_epoch"], 2, "{rec}");
+    }
     // New writes use the latest epoch.
     let (_, v) = h.get(&coll_path(&created, "/manifest"), TOK_ADMIN).await;
     let view: CollectionView = serde_json::from_value(v).expect("view");
@@ -470,9 +523,9 @@ async fn nonce_floor_detects_restore_and_reincarnate_recovers() {
         },
     )
     .await;
-    let info = fake.info().clone();
     let owner = Owner::new();
-    let cm = client_manifest(TENANT_A, 4, &info.profile_name, info.context_digest, &owner);
+    let (cname, cdigest) = client_context();
+    let cm = client_manifest(TENANT_A, 4, cname, cdigest, &owner);
     let client = h
         .create(TOK_ADMIN, &cm, Some(owner.sign_manifest(&cm)))
         .await;
@@ -544,17 +597,34 @@ async fn nonce_floor_detects_restore_and_reincarnate_recovers() {
     .await
     .expect_err("client-keyed");
     assert!(err.message.contains("re-import"), "{}", err.message);
+    assert_eq!(h.state.readiness().await.managed_writes, Some(false));
+    // `qdrant-sec admin reincarnate` runs in its own process: its own state and nonce floor
+    // instance over the same floor file and database.
+    let cli_opts = Options {
+        store: StoreChoice::Mem(store.clone()),
+        ckks_backends: vec![fake.clone() as Arc<dyn CkksBackend>],
+        ..Options::default()
+    };
+    let mut cli = sec_service::ServiceBuilder::new(
+        sec_service::config::Config::from_toml_str(&config_text(&material, &cli_opts))
+            .expect("config"),
+    )
+    .with_store(Arc::new(store.reopen()) as Arc<dyn sec_state::StateStore>)
+    .without_projector();
+    cli = cli.with_ckks_backend(fake.clone() as Arc<dyn CkksBackend>);
+    let cli = cli.build().await.expect("admin process");
     let report = sec_service::admin::reincarnate(
-        &h.state,
+        &cli,
         &tenant(TENANT_A),
         &created.manifest.manifest.collection_id,
     )
     .await
     .expect("reincarnate");
     assert_eq!(report.copied_records, 2);
-    // Re-running is a resume of the same reincarnation (deterministic ids), not a second copy.
+    // Re-running is a resume of the same reincarnation (ids recorded in the floor), not a
+    // second copy.
     let again = sec_service::admin::reincarnate(
-        &h.state,
+        &cli,
         &tenant(TENANT_A),
         &created.manifest.manifest.collection_id,
     )
@@ -562,6 +632,7 @@ async fn nonce_floor_detects_restore_and_reincarnate_recovers() {
     .expect("resume");
     assert_eq!(again.new_collection_id, report.new_collection_id);
     assert_eq!(again.new_incarnation_id, report.new_incarnation_id);
+    cli.shutdown();
     let (s, v) = h
         .get(
             &format!("/sec/v1/collections/{}/manifest", report.new_collection_id),
@@ -606,7 +677,8 @@ async fn nonce_floor_detects_restore_and_reincarnate_recovers() {
     // The old incarnation is frozen.
     let (_, v) = h.get(&coll_path(&created, "/manifest"), TOK_ADMIN).await;
     assert_eq!(v["status"], "frozen");
-    // A restart keeps the blessing (recorded in the floor file).
+    // The running service saw the blessing without a restart (above); a restart keeps it
+    // (recorded in the floor file).
     let (material, _) = h.stop();
     let h = Harness::start_with(
         material,
@@ -801,5 +873,64 @@ async fn response_limit_and_admin_operations() {
     .await
     .expect_err("unknown export");
     assert_eq!(e.code, sec_protocol::ErrorCode::NotFound);
+    h.finish().await;
+}
+
+/// A request cut off by `limits.request_timeout_ms` drops the command future; it must still
+/// leave an audit record (`OUTCOME_PENDING`, `detail = "cut_off"`). Before the fix the audit
+/// event was written only after the command returned, so nothing was recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_cut_off_by_the_deadline_is_audited() {
+    let fake = fake_backend();
+    let hooked = Arc::new(HookedBackend {
+        inner: fake.clone(),
+        hook: tokio::sync::Mutex::new(None),
+    });
+    let h = Harness::start(Options {
+        ckks_backends: vec![hooked.clone() as Arc<dyn CkksBackend>],
+        limits_extra: "request_timeout_ms = 1000".into(),
+        ..Options::default()
+    })
+    .await
+    .expect("harness");
+    let info = fake.info().clone();
+    let created = trusted_collection(&h, info.context_digest, &info.profile_name).await;
+    // Scoring stalls far past the request deadline.
+    *hooked.hook.lock().await = Some(Box::pin(tokio::time::sleep(
+        std::time::Duration::from_secs(30),
+    )));
+    let req = SearchRequest {
+        tenant_id: tenant(TENANT_A),
+        request_id: rid("cut-off"),
+        query: SearchQuery::Vector(vec![1.0, 0.0, 0.0, 0.0]),
+        filter: None,
+        limit: 3,
+        with_public: false,
+        revision: None,
+    };
+    let (_, v) = h
+        .post(&coll_path(&created, "/search"), TOK_READER, &req)
+        .await;
+    assert_eq!(code(&v), "OUTCOME_PENDING", "{v}");
+    let audit_path = h.material.path("audit.log");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let hit = text.lines().any(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
+            v["operation"] == "search"
+                && v["subject"] == "reader-a"
+                && v["result"] == "OUTCOME_PENDING"
+                && v["detail"] == "cut_off"
+        });
+        if hit {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no audit record of the cut-off search: {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     h.finish().await;
 }

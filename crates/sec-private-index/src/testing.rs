@@ -21,7 +21,8 @@ use sec_crypto::merkle::{
 };
 use sec_crypto::sign::{
     SigningKey, sign_receipt, sign_session_grant, signed_session_grant_digest,
-    verify_private_commit, verify_private_open, verify_signed_head, verify_signed_manifest,
+    verify_private_abandon, verify_private_commit, verify_private_open, verify_signed_head,
+    verify_signed_manifest,
 };
 use sec_protocol::canonical::CanonicalEncode;
 use sec_protocol::head::{RootEntry, StateHead};
@@ -30,10 +31,11 @@ use sec_protocol::manifest::{PrivateIndexParams, SecurityManifest, SignedManifes
 use sec_protocol::profile::Operation;
 use sec_protocol::request::{OperationStatus, OperationView, Receipt, SignedReceipt};
 use sec_protocol::wire::{
-    AbortSessionRequest, AckRequest, BucketWire, FrontierHash, OpenSessionRequest,
-    PrivateCommitRequest, ReadWindowRequest, ReadWindowResponse, RecordedWindow, SessionGrant,
-    SessionKind, SignedSessionGrant, StageBucketsRequest, StageBucketsResponse,
-    private_open_request_digest, read_transcript_digest, window_digest, writeback_digest,
+    AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest, BucketWire,
+    FrontierHash, OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest, ReadWindowResponse,
+    RecordedWindow, SessionGrant, SessionKind, SignedSessionGrant, StageBucketsRequest,
+    StageBucketsResponse, private_open_request_digest, read_transcript_digest, window_digest,
+    writeback_digest,
 };
 use sec_protocol::{Digest32, ErrorCode, SecError, sha256};
 
@@ -50,6 +52,7 @@ pub enum FaultPoint {
     Abort,
     GetOperation,
     Ack,
+    Abandon,
 }
 
 /// What a fault does.
@@ -100,7 +103,11 @@ pub enum TranscriptEvent {
         seq: u32,
         index: String,
         leaves: Vec<u64>,
+        /// Bucket ciphertexts sent.
         buckets: usize,
+        /// Buckets of the union of the requested paths not sent because an earlier window of
+        /// the same transcript already served them (`buckets + elided` = union size).
+        elided: usize,
         frontier: usize,
         /// Distinct ciphertext lengths in the response.
         ciphertext_lens: BTreeSet<usize>,
@@ -146,6 +153,8 @@ struct Session {
     kind: SessionKind,
     fence: FenceToken,
     expires_at: u64,
+    /// Lease length; every accepted read or stage restarts the lease (like the service).
+    ttl_ms: u64,
     status: Status,
     /// The session that started the operation (itself unless recovery).
     origin: SessionId,
@@ -185,6 +194,10 @@ struct Inner {
     max_request_bytes: Option<usize>,
     /// Consumed owner open authorizations (digest of the signed message → session opened).
     consumed_opens: BTreeMap<Digest32, SessionId>,
+    /// Executed owner abandons (digest of the signed message).
+    consumed_abandons: BTreeSet<Digest32>,
+    /// Simulated transfer time: the clock advances by this much before every read.
+    read_clock_step_ms: u64,
 }
 
 /// In-memory server for one private collection.
@@ -250,6 +263,8 @@ impl FakeServer {
                 transcript: Vec::new(),
                 max_request_bytes: None,
                 consumed_opens: BTreeMap::new(),
+                consumed_abandons: BTreeSet::new(),
+                read_clock_step_ms: 0,
             }),
         })
     }
@@ -292,6 +307,11 @@ impl FakeServer {
 
     pub fn advance_clock(&self, ms: u64) {
         self.lock().now_ms += ms;
+    }
+
+    /// Advance the clock by `ms` before every read window (a slow link or a large window).
+    pub fn set_read_clock_step(&self, ms: u64) {
+        self.lock().read_clock_step_ms = ms;
     }
 
     pub fn head(&self) -> StateHead {
@@ -454,6 +474,18 @@ impl Inner {
             return Err(err(ErrorCode::LeaseFenced, "session is not active"));
         }
         Ok(s)
+    }
+
+    /// Lease renewal by progress (like the service's state store): an accepted read or
+    /// stage of a live session restarts its lease.
+    fn renew_lease(&mut self, id: &SessionId) {
+        let now = self.now_ms;
+        if let Some(s) = self.sessions.get_mut(id)
+            && s.status == Status::Active
+            && now < s.expires_at
+        {
+            s.expires_at = s.expires_at.max(now + s.ttl_ms);
+        }
     }
 
     /// Drop what no request can reach any more, like the service's GC:
@@ -647,6 +679,7 @@ impl Inner {
                 kind: req.kind.clone(),
                 fence,
                 expires_at: now + req.ttl_ms.min(3_600_000),
+                ttl_ms: req.ttl_ms.min(3_600_000),
                 status: Status::Active,
                 origin: origin.unwrap_or(session_id),
                 windows: Vec::new(),
@@ -659,6 +692,67 @@ impl Inner {
             kind: kind_name(&req.kind),
         });
         Ok(signed)
+    }
+
+    /// Owner abandon (like the service): resolves every unresolved operation at the head
+    /// without a commit and reports the windows they recorded; an exact retry answers 0.
+    fn abandon(&mut self, req: &AbandonSessionRequest) -> Result<AbandonSessionResponse, SecError> {
+        if req.tenant_id != self.tenant {
+            return Err(err(ErrorCode::NotFound, "unknown collection"));
+        }
+        verify_private_abandon(
+            &self.manifest.owner_signing_keys,
+            &self.manifest.collection_id,
+            &self.manifest.incarnation_id,
+            req,
+        )
+        .map_err(|_| err(ErrorCode::SignatureInvalid, "abandon signature is invalid"))?;
+        let digest = sec_protocol::wire::private_abandon_request_digest(
+            &self.manifest.collection_id,
+            &self.manifest.incarnation_id,
+            req,
+        );
+        let done = |abandoned, revealed_windows| AbandonSessionResponse {
+            abandoned,
+            status: sec_protocol::wire::CollectionStatus::Active,
+            revealed_windows,
+        };
+        if self.consumed_abandons.contains(&digest) {
+            return Ok(done(0, Vec::new()));
+        }
+        let now = self.now_ms;
+        // Like the service: a live session fences the abandon, except a recovery of an
+        // operation whose own session is gone (it is abandoned with that operation).
+        let blocking = self.sessions.iter().any(|(id, s)| {
+            let recovery_of_dead_origin = s.origin != *id
+                && self
+                    .sessions
+                    .get(&s.origin)
+                    .is_some_and(|o| o.status == Status::Fenced || now >= o.expires_at);
+            s.status == Status::Active && now < s.expires_at && !recovery_of_dead_origin
+        });
+        if blocking {
+            return Err(err(ErrorCode::LeaseFenced, "another session is active"));
+        }
+        if req.baseline_revision != self.head.access_revision {
+            return Err(err(
+                ErrorCode::StaleRevision,
+                "baseline revision does not match the head",
+            ));
+        }
+        let mut abandoned = 0;
+        let mut revealed = Vec::new();
+        while let Some(origin) = self.unresolved_origin() {
+            abandoned += 1;
+            revealed.extend(self.sessions[&origin].windows.iter().cloned());
+            for s in self.sessions.values_mut() {
+                if s.origin == origin && matches!(s.status, Status::Active | Status::Fenced) {
+                    s.status = Status::Aborted;
+                }
+            }
+        }
+        self.consumed_abandons.insert(digest);
+        Ok(done(abandoned, revealed))
     }
 
     fn read(&mut self, req: &ReadWindowRequest) -> Result<ReadWindowResponse, SecError> {
@@ -681,6 +775,7 @@ impl Inner {
             return Err(err(ErrorCode::InvalidArgument, "leaf out of range"));
         }
         let collection = self.manifest.collection_id;
+        self.now_ms += self.read_clock_step_ms;
         let s = self.active_session(&req.session_id, req.fence)?;
         if s.kind == SessionKind::Genesis {
             return Err(err(
@@ -713,6 +808,7 @@ impl Inner {
             }
             None => return Err(err(ErrorCode::InvalidArgument, "window out of order")),
         }
+        self.renew_lease(&req.session_id);
         let stale =
             matches!(self.tamper, Some((Tamper::StaleRoot, s)) if s.is_none_or(|x| x == req.seq));
         let rev = if stale {
@@ -722,8 +818,24 @@ impl Inner {
         };
         let union = union_of_paths(&req.leaves, height)
             .map_err(|_| err(ErrorCode::InvalidArgument, "leaf out of range"))?;
+        // Buckets already served by an earlier window of this transcript (same index) are
+        // not sent again: the client holds their verified ciphertext hashes. The set is a
+        // function of the recorded leaves only, which the server already knows.
+        let mut served = BTreeSet::new();
+        if let Some(o) = self.sessions.get(&origin_id) {
+            for w in o
+                .windows
+                .iter()
+                .filter(|w| w.seq < req.seq && w.index == req.index)
+            {
+                served.extend(
+                    union_of_paths(&w.leaves, height)
+                        .map_err(|_| err(ErrorCode::Internal, "recorded leaf out of range"))?,
+                );
+            }
+        }
         let mut buckets = Vec::with_capacity(union.len());
-        for b in &union {
+        for b in union.iter().filter(|b| !served.contains(*b)) {
             let v = self
                 .version_at(&index, *b, rev)
                 .ok_or(err(ErrorCode::Internal, "bucket missing"))?;
@@ -759,6 +871,7 @@ impl Inner {
             index: req.index.as_str().to_owned(),
             leaves: req.leaves.clone(),
             buckets: resp.buckets.len(),
+            elided: union.len() - resp.buckets.len(),
             frontier: resp.frontier.len(),
             ciphertext_lens: resp.buckets.iter().map(|b| b.ciphertext.len()).collect(),
         });
@@ -832,6 +945,7 @@ impl Inner {
                 s.staged_chunks.insert(req.chunk_seq, chunk_digest);
             }
         }
+        self.renew_lease(&req.session_id);
         self.transcript.push(TranscriptEvent::Stage {
             index: req.index.as_str().to_owned(),
             buckets: req.buckets.len(),
@@ -1330,6 +1444,22 @@ impl PrivateTransport for FakeServer {
             return Err(unavailable());
         }
         Ok(())
+    }
+
+    async fn abandon(
+        &self,
+        req: &AbandonSessionRequest,
+    ) -> Result<AbandonSessionResponse, SecError> {
+        let mut g = self.lock();
+        let fault = FakeServer::take_fault(&mut g, FaultPoint::Abandon);
+        if fault == Some(FaultAction::FailBefore) {
+            return Err(unavailable());
+        }
+        let resp = g.abandon(req)?;
+        if fault == Some(FaultAction::DropResponse) {
+            return Err(unavailable());
+        }
+        Ok(resp)
     }
 
     async fn get_operation(&self, request_id: &RequestId) -> Result<OperationView, SecError> {

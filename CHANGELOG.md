@@ -14,7 +14,7 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   PostgreSQL 18 상태 저장소 + 클라이언트 측 private index로 구성한다([ADR-0001], [ADR-0002]).
 - 보안 컬렉션의 원본은 PostgreSQL이다. Qdrant에는 `managed_payload`의 공개 projection만 immutable generation으로
   보내고 활성 포인터는 DB에 둔다. 쓰기는 outbox로 projector에 전달된다(`crates/sec-service/src/projector.rs`).
-- `StateStore` trait에 `PgStore`(SERIALIZABLE 트랜잭션, checksum이 붙은 migration 0001–0003)와 `MemStore`(dev 전용)를
+- `StateStore` trait에 `PgStore`(SERIALIZABLE 트랜잭션, checksum이 붙은 migration 0001–0005)와 `MemStore`(dev 전용)를
   두고 같은 conformance 시험을 돌린다(`crates/sec-state`).
 - CKKS는 OpenFHE v1.6.1(`b59e1f2`)로 빌드한 C++ worker(`workers/openfhe-ckks`)가 맡는다. 서비스는 실행 파일 SHA-256을
   spawn마다 검사하고, rlimit·no_new_privs·fd 정리를 적용한 worker pool로 frame 프로토콜 v1을 쓴다. worker에는 임의
@@ -92,6 +92,149 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - **시험 보강**: leakage 시험이 DB row·`pg_dump`·WAL(양성 대조 포함)·Qdrant storage·snapshot·로그·감사·worker stderr를 검사하고
   `SEC_REQUIRE_*`에서는 건너뛰지 않는다. projector 동시성 시험(`projector_concurrency.rs`)이 버그 3건을 찾아 고쳤다. 평가 grid와
   frame fixture 독립 생성기(`tools/gen-frame-fixtures.py`)를 CI에 넣었다.
+
+### 전체 리뷰 반영
+
+독립 전체 리뷰가 확인한 83건(중복 1건 제외)을 반영했다. 남은 한계는 `docs/SECURITY_MODEL.md` §9, `docs/RECOVERY.md` §14에 있다.
+
+#### 관리형 nonce·암호 위생
+
+- nonce floor를 fail closed로 다시 설계했다([ADR-0007], RECOVERY §8). floor가 없거나 비었거나 손상되었는데 DB에 writer가 있으면
+  관리형 봉인을 거부하고(`unanchored`), 감지한 이상(`restore`·`foreign`·`unanchored`·`rollback_under_process`)은 floor의 `suspend`
+  줄로 남아 재시작으로 풀리지 않는다. 해제는 `admin reincarnate` 또는 새 `admin nonce-anchor --acknowledge-suspension`뿐이다.
+- writer epoch는 DB 최대값과 floor 최대값 둘 다의 위에서 할당한다(`register_writer_above`). 같은 백업을 여러 번 복원해도 기록된
+  epoch가 다시 나오지 않는다. reincarnate한 incarnation의 면제는 다음 정지까지만 유효하다(영구 면제 제거).
+- 등록마다 64비트 무작위 counter base를 더한다(nonce 배치·envelope은 그대로). floor가 볼 수 없는 복원에서도 충돌 확률은 약 (n1+n2)/2^64다.
+- 실행 중인 서비스가 봉인 전에 floor를 이어 읽어 관리 명령이 재시작 없이 반영된다. writer는 처음 봉인할 때만 등록하므로 봉인하지 않는
+  관리 명령이 가짜 `foreign` 정지를 만들지 않는다. 검사 순서는 DB → floor → DB이고 `writer` 줄 하나가 `intent` 하나만 해소한다.
+  실패·취소된 등록은 `intent_failed`로 자기 intent를 해소한다. floor 기록 실패는 봉인을 거부한다(줄마다 fsync).
+- 관리형 열기 경로는 tenant를 묶은 envelope v3만 받는다(`ManagedAead`는 시험 전용).
+- 서비스·클라이언트·이전 도구·worker가 비밀 파일을 `O_NOFOLLOW`로 연 descriptor를 `fstat`으로 검사하고 그 descriptor에서 읽는다
+  (검사-사용 경쟁 제거, 64 KiB 상한, 남이 쓸 수 있는 부모 디렉터리 거부).
+- 비밀 비교를 상수 시간 비교로, wire `RecordWrite`/`RecordView`의 `Debug`를 가림 처리로 바꿨다. 클라이언트 `.nonce-budget`을 잃으면
+  `INTEGRITY_VIOLATION`이고 `NonceBudgetStore::acknowledge_lost_budget`으로만 계속한다.
+- OpenFHE worker: 입력 암호문 구조(context·key, 원소 수, level·scale, tower·ring dim·modulus, 계수 < q)를 계산 전에 검사하고, 키를
+  읽은 뒤 Landlock과 seccomp-bpf로 스스로를 가둔다(지원하지 않는 커널에서는 해당 층을 건너뛰고 stderr에 기록,
+  `confinement-selftest`). 승인된 principal의 chosen-ciphertext 채점에 따른 키 수준 위험은 남는다(SECURITY_MODEL §2.6).
+- 레거시 reader는 `sec-crypto`의 `legacy` 기능 뒤에 두고 `sec-migrate`만 켠다. vector 재현 전용 봉인·wrap 경로는 `legacy-vectors`
+  기능에만 있다. CI가 serving crate에 `legacy`가 들어가지 않았는지 확인한다.
+- 관리형 nonce budget은 key id 단위로 tenant가 공유한다(다중 tenant는 key id를 나누도록 문서화).
+
+#### private index
+
+- ORAM이 실제 block을 위치(bucket·stash·이번 세션에 읽은 경로)와 관계없이 항상 `pos[x]`로 읽고 remap한다. 예전 stash 대체 규칙은
+  real과 dummy 칸을 반복 비율로 구별할 수 있게 했다(분류기 정확도 0.71).
+- abandon 뒤 refresh: 포기한 window의 leaf를 읽어 그 leaf의 block에 새 leaf를 주는 결과 없는 세션을 commit한 뒤에야 검색을 허용한다.
+  abandon 응답에 `revealed_windows`가 추가되어 journal을 잃은 경우도 처리한다(RECOVERY §7.2). refresh는 writeback 상한 안으로 나눠
+  journal 교체로 이어진다.
+- `abandon_unresolved()`가 완료할 수 없는 operation도 포기하고(일시적 오류는 그대로 반환, commit된 operation·bulk load 제외),
+  abandon을 journal에 먼저 기록한다. 서버는 포기하는 root의 열린 Recovery 세션을 함께 끝낸다.
+- 세션 lease가 read window·stage마다 갱신된다. 서명된 grant의 만료는 open 때 고정(`sessions.grant_expires_at_ms`)이라 갱신 뒤 멱등
+  재-open이 같은 grant를 받는다.
+- 검색은 세션을 열기 전에 최악 writeback으로 봉인 budget을 검사한다(`BUDGET_EXCEEDED`, journal·서버 요청 없음, `searches_remaining()`).
+- `state_dir`을 클라이언트 하나만 연다(`state.lock`, 두 번째는 `UNAVAILABLE`). 원자적 쓰기의 temp 이름이 고유하다.
+- grant digest가 기록되지 않은 Recovery 세션의 commit은 `LEASE_FENCED`다.
+- upper 단계 예산이 끝나면 가져온 노드 중 가장 가까운 노드에서 base 단계를 시작한다.
+- read window가 같은 transcript에서 이미 보낸 bucket을 생략하고 클라이언트가 보관한 hash로 root를 검증한다. 질의당 바이트(생략 전):
+  N=1k d=128 6.4 MB(17.8), d=768 27.1 MB(82.2), d=1536 51.8 MB(157), N=10k d=128 75.0 MB(185.0). receipt 뒤 journal은 commit 암호문을
+  지운다.
+- 로컬 I/O 오류가 파일 역할과 `ErrorKind`를 담는다(OS 메시지·경로 없음).
+
+#### 상태 저장소
+
+- 만료 처리가 다른 head 전이와 같은 lock 순서(`collections` → `collection_heads`)를 쓴다(deadlock 제거). 재시도 backoff 동안 연결을
+  돌려주고, lock·statement·idle-in-transaction 시한 초과는 재시도 가능한 `UNAVAILABLE`이다.
+- 버전 GC가 head lock 없이 쪽 단위(`StoreConfig::version_gc_page`)로 지운다. 검색·projector는 active generation을 키로 조회하고,
+  `list_projection_generations`는 `dropped`가 아닌 행만 돌려준다. 미해결 세션 조회에 부분 index를 쓴다.
+- 컬렉션 삭제가 두 단계다: 저장소가 `deleted` 표시와 generation `dropping` claim을 한 transaction에서 하고 서비스가 Qdrant에서 지운다.
+  실패한 drop은 GC가 다시 하고, `history_retention_ms` 뒤 행을 purge한다(tombstone 유지). 같은 `?request_id=`의 재삭제는 같은 응답이다.
+- CAS에서 졌거나 활성화 전에 죽은 build의 generation을 drop 대상으로 삼는다.
+- 동결 해제 시 미해결 세션이 있으면 `recovery_required`로 넘긴다.
+- 중단된 `rotate_key`를 같은 `request_id`로 재시도하면 이어서 끝난다(batch 하위 id·digest를 내용과 재봉인 레코드의 version
+  generation에서 유도, keyset cursor).
+- 만료 판단의 인스턴스 시계를 PostgreSQL 시계 + `policy.max_clock_skew_ms`로 제한한다.
+- `upsert_op`가 다른 digest를 조용히 무시하지 않고 `REPLAY_CONFLICT`다(Mem·PG 동일).
+- `client_ckks_storage` owner version 최고값을 삭제·GC 뒤에도 보관해(`record_owner_marks`) 지운 레코드를 옛 서명으로 되살릴 수 없다.
+- 바이너리보다 새 스키마를 거부하고 migration 오류에 SQLSTATE·서버 메시지를 담는다. migrator는 `schema_migrations`가 있으면
+  `CREATE`하지 않아 서비스를 DML 전용 역할로 실행할 수 있다(RECOVERY §11.4).
+- `sec-state`의 `conformance` feature는 기본에서 빠졌다. Mem·PG GC 규칙 동등성은 conformance와 무작위 비교 시험이 지킨다.
+
+#### 전송·운영
+
+- gRPC는 tonic이 본문을 읽기 전에 HTTP 계층에서 전역 permit → bearer 인증 → tenant permit → 한도·시한 안 본문 읽기 순으로 받아들인다.
+  HTTP/2 stream 수 상한과 keepalive가 있다.
+- 요청 시한(`limits.body_read_timeout_ms`, `limits.request_timeout_ms`), tenant 동시성 상한(`limits.tenant_concurrency`), tenant별
+  재전송 표 상한(`limits.max_replay_entries_per_tenant`)을 추가했다. 요청 nonce 예약은 인가·정책 검사 뒤에 한다. 시한으로 끊긴
+  요청도 `OUTCOME_PENDING`/`cut_off`로 감사된다.
+- PostgreSQL 시한(`database.connect_timeout_ms`·`pool_wait_timeout_ms`·`statement_timeout_ms`·`lock_timeout_ms`·
+  `idle_in_transaction_timeout_ms`)과 TLS(`database.tls` = `auto`/`verify_full`/`disable`, `database.ca_file`, 평문 fallback 없음).
+- Qdrant·compat upstream과 SDK·이전 도구에 사설 CA를 지원하고, loopback이 아닌 호스트로의 평문 `http://`는 명시적 허용
+  (`qdrant.allow_insecure_http`, `SEC_ALLOW_INSECURE_HTTP=1`, `SEC_LEGACY_ALLOW_INSECURE_HTTP=1`) 없이 거부한다. SDK는 redirect를
+  따르지 않는다(3xx는 `OUTCOME_PENDING`).
+- SDK 재시도 중 한 번이라도 `OUTCOME_PENDING`이었으면 결과도 `OUTCOME_PENDING`이다.
+- `/readyz` 검사를 1초 캐시·단일 실행·검사당 2초로 제한한다. 관리형 봉인 writer 상태는 키별 lock이다.
+- 감사 로그를 bounded queue와 writer 스레드로 옮기고 `audit.on_failure`(`fail_open` 기본, `fail_closed`)를 추가했다. compat 감사가
+  연산 분류와 대상 pseudonym을 기록한다.
+- 매니페스트 공개 필드 이름이 `_sec_`로 시작하면 `INVALID_ARGUMENT`다.
+- `serve`가 SIGTERM·SIGINT에 `listen.shutdown_grace_ms`까지 처리 중 요청을 기다리고 감사 로그를 닫은 뒤 0으로 끝난다.
+
+#### client_ckks_storage·SDK·이전 도구
+
+- `client_ckks_storage`는 owner가 비밀 키를 가진 `ClientCkksContext`만 쓴다. 서비스 context digest와 같거나 모르는 profile, slot 수를
+  넘는 dimension은 생성에서 거부한다. 이 프로파일은 CKKS worker 없는 서비스에서도 동작한다.
+- 레코드에 owner version을 넣어 `record-signature/2`로 묶었다. 서비스는 version 없는 레코드와 기존 이하 version을 거부한다.
+- SDK가 `get_records`·export 응답의 owner 레코드 서명을 다시 검증한다. 선택적 owner 키 고정(`owner_key`, `SEC_OWNER_KEY`, Python
+  `owner_keys`)은 서비스가 준 매니페스트의 owner 서명을 확인하고, `RecordFreshness` 기준점은 rollback·삭제 부활·매니페스트 교체를
+  거부한다. 숨김·누락과 기준점이 보지 못한 상태는 탐지하지 않는다.
+- 이전 도구 인증서 v2가 평문 신뢰 근거(`trust_basis`), owner 평문 digest, 원본 재확인 여부를 서명한다(`check-certificate --plaintext`).
+  `--legacy-url` 원본은 검증 뒤 다시 읽어 바뀌었으면 목적지를 지운다. private 검증 검색은 별도 replica 컬렉션에서 한다. 실패하면
+  목적지를 지우고 결과를 밝힌다. 평탄화 경로 중복·겹침은 거부한다. `--ckks-work-dir`는 `--ckks-key-dir`로 바뀌었다.
+- Python 바인딩: `Client.meta`, `get_records`, `delete_records`, `get_operation`, `ack`, `PrivateCollection.take_recovered`, `recover()`의
+  결과 dict. 오류 메시지에 입력 값을 넣지 않는다.
+- 응답 DTO와 route template을 `sec_protocol::views`·`routes`로 옮겼다.
+
+#### 빌드·CI·배포
+
+- OpenFHE를 정적으로 링크하고 경로를 `-ffile-prefix-map`으로 고정해 worker를 재현 가능하게 빌드한다. 설치 prefix stamp가 맞지 않으면
+  빌드가 실패한다. `deploy/lock.toml` 기준 digest와 예시 `worker_sha256`을 갱신했고 `tools/lock.py check`가 더 많은 어긋남을 잡는다.
+- CI: action SHA 고정, `contents: read`, toolchain 1.97.0 고정과 MSRV 1.94.0 잡, `cargo-deny`, 도구 시험, crate 의존 방향 검사
+  (`tools/check-layering.py`), 독립 vector 검사(`tools/check-v2-vectors.py`).
+- 시험 도우미를 dev 전용 crate `sec-testkit`으로 모았고 시험이 PostgreSQL 포트·`pg_dump` 경로를 하드코딩하지 않는다. grid 자식
+  프로세스 출력을 동시에 비우고 칸마다 임시 디렉터리를 지운다.
+- `tools/dev/qdrant.sh`(loopback 기본, 실제 pid, pipe에서 멈추지 않음), `tools/dev/postgres.sh`(부모 디렉터리 소유권을 바꾸지 않음),
+  `tools/dev/selftest.sh`.
+- 배포 예시 `deploy/docker`, `deploy/compose`, `deploy/systemd`와 운영 문서 `docs/OPERATIONS.md`(백업 범위, 복원, 업그레이드, 다중
+  인스턴스, 감시). 로그는 terminal에서만 색을 쓰고 `QDRANT_SEC_LOG_FORMAT=json`을 지원한다.
+- 설계 문서 의존 그림, SPEC 라우트 표, grid 설명을 실제와 맞췄다.
+
+#### 스키마·인코딩(alpha, 호환 깨짐)
+
+- PostgreSQL migration `0004_lifecycle`(삭제 수명주기 열, GC 진행 표시, 부분 index, 기존 삭제 컬렉션 정리 대상 전환)과
+  `0005_grant_expiry_owner_marks`(`sessions.grant_expires_at_ms`, `record_owner_marks`). 서비스 실행 역할에 새 테이블 권한이 필요하다.
+- 새 domain `qdrant-sec/v2/record-signature/2`, `qdrant-sec/v2/record-write/2`, export item 하위 태그 3, 레코드 codec format 2(owner
+  version이 있을 때만). 이전 인증서 `qdrant-sec-migrate/certificate/v2`(v1 거부).
+- 서비스 내부 rotation batch digest purpose `rotate_key_v3`, batch 하위 id `{rid}.rot<16 hex>`.
+- wire: `RecordWrite`/`RecordView.owner_version`, `AbandonSessionResponse.revealed_windows`. read window `buckets`는 이미 보낸
+  bucket을 생략한다(클라이언트·서버를 함께 올려야 한다).
+- 로컬 형식: nonce floor 줄 종류 `intent`·`suspend`·`anchor`·`intent_failed`와 출처가 있는 `incarnation`(이전 바이너리는 새 줄이 있는
+  floor를 읽지 못한다), private journal의 `Refresh`·`abandon`, `state_dir/state.lock`.
+- 기존 vector 값은 바뀌지 않았고 `v2-vectors.json`·`v2-crypto-vectors.json`에 record 서명, body digest, 매니페스트·state head·private
+  commit 서명 메시지, v2 record 서명, 인증서 digest를 추가했다.
+
+#### 계약 문서에서 옮긴 이력
+
+- SPEC 평가 grid "이전 grid 파라미터와 비교"(2026-12-12 측정: `m`=16, `ef_c`=100, `ef_s`=128, `L`=4, `P`=16, `upper`=4, 층 0 예산 =
+  N의 25%): 이전 통과 칸 / recall 평균 범위는 N=1k d=128 2/5(0.795–0.970), d=768 1/5(0.665–1.000), d=1536 1/5(0.660–1.000),
+  N=10k d=128 4/4(0.970–1.000, uniform 기록 없음), d=768 1/5(0.610–0.965), d=1536 0/5(시간·메모리 상한으로 중단). 이전 MB/질의·p50 ms·
+  RSS MiB는 9.6·52–58·140–147, 37.7·187–222·522–529, 71.5·386–433·985–992, 117·770–872·1424–1435, 463·2567–2976·5304–5694였다.
+  권장 파라미터 뒤 30칸 모두 통과했다. 이전 peak RSS 5.3 GiB(N=10k d=768)는 질의 수에 비례해 늘던 FakeServer 보관분이었다.
+- RECOVERY §14 "큰 journal": genesis journal이 64 MiB를 넘는 index(N=10,000, d=128 등)를 만들 수 없던 문제는 32 MiB chunk 봉인으로
+  해결됐다. 미해결 위험의 "recovery 상호운용"(window digest, recovery receipt `operation`, recovery commit `request_id`)과 "세션 open
+  멱등성"도 해결되어 목록에서 뺐다.
+- RECOVERY §11.4: 만료 처리가 head 행을 먼저 잠가 쓰기와 deadlock(40P01)이 나던 문제는 lock 순서 통일로 해결됐다.
+- PRIVATE_INDEX §15: window digest 세션 binding, recovery receipt operation, recovery `request_id` 규약, 세션 열기 멱등성, Recovery 세션
+  개시 시점, writeback overflow liveness는 모두 해결되어 목록에서 뺐다(현재 동작은 RECOVERY §4.2, §7). nonce budget 사전 검사 전에는
+  read 뒤 봉인에서 실패해 collection이 `recovery_required`로 갇힐 수 있었다.
 
 ### 레거시 대비 호환성 변경
 

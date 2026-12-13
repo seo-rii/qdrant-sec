@@ -176,6 +176,18 @@ pub struct SecClientBuilder {
     reuse_connections: bool,
     request_ttl: Duration,
     max_response_bytes: usize,
+    ca_pem: Vec<Vec<u8>>,
+    allow_insecure_http: bool,
+    freshness: Option<Arc<crate::freshness::RecordFreshness>>,
+    owner_pins: Vec<sec_protocol::manifest::SigningKeyRef>,
+}
+
+/// `true` for `localhost` and loopback IP literals.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl fmt::Debug for SecClientBuilder {
@@ -203,6 +215,10 @@ impl SecClientBuilder {
             reuse_connections: true,
             request_ttl: Duration::from_secs(60),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            ca_pem: Vec::new(),
+            allow_insecure_http: false,
+            freshness: None,
+            owner_pins: Vec::new(),
         }
     }
 
@@ -211,7 +227,11 @@ impl SecClientBuilder {
     /// - `SEC_URL` (default `http://127.0.0.1:8080`), `SEC_TOKEN` (bearer token);
     /// - `SEC_AUTHORITY_KEY`: the authority key as JSON (`SigningKeyRef`, the line printed by
     ///   `qdrant-sec admin gen-authority-key`), or `SEC_TRUST_ON_FIRST_USE=1`;
-    /// - `SEC_NO_PROXY=1`: ignore `HTTP(S)_PROXY`.
+    /// - `SEC_NO_PROXY=1`: ignore `HTTP(S)_PROXY`;
+    /// - `SEC_CA_FILE`: PEM CA certificates to trust in addition to the web PKI roots;
+    /// - `SEC_ALLOW_INSECURE_HTTP=1`: allow `http://` to a non-loopback host;
+    /// - `SEC_OWNER_KEY`: an owner signing key as JSON (`SigningKeyRef`) to pin for
+    ///   client_ckks_storage reads ([`Self::owner_key`]).
     pub fn from_env() -> Result<Self> {
         let url = std::env::var("SEC_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
         let mut b = SecClientBuilder::new(url);
@@ -228,6 +248,17 @@ impl SecClientBuilder {
         }
         if std::env::var("SEC_NO_PROXY").is_ok_and(|v| v == "1") {
             b = b.no_proxy();
+        }
+        if let Ok(p) = std::env::var("SEC_CA_FILE") {
+            b = b.ca_file(p)?;
+        }
+        if std::env::var("SEC_ALLOW_INSECURE_HTTP").is_ok_and(|v| v == "1") {
+            b = b.allow_insecure_http(true);
+        }
+        if let Ok(k) = std::env::var("SEC_OWNER_KEY") {
+            let key: sec_protocol::manifest::SigningKeyRef = serde_json::from_str(&k)
+                .map_err(|_| invalid("SEC_OWNER_KEY is not a signing key JSON object"))?;
+            b = b.owner_key(key);
         }
         Ok(b)
     }
@@ -293,6 +324,57 @@ impl SecClientBuilder {
         self
     }
 
+    /// Trust the PEM CA certificates in `pem` (an internal PKI) in addition to the built-in
+    /// web PKI roots.
+    pub fn add_root_certificates_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.ca_pem.push(pem.into());
+        self
+    }
+
+    /// [`Self::add_root_certificates_pem`] with the content of a PEM file (at most 1 MiB).
+    pub fn ca_file(self, path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use std::io::Read;
+        let f =
+            std::fs::File::open(path.as_ref()).map_err(|_| invalid("cannot open the CA file"))?;
+        let mut pem = Vec::new();
+        f.take((1 << 20) + 1)
+            .read_to_end(&mut pem)
+            .map_err(|_| invalid("cannot read the CA file"))?;
+        if pem.len() > 1 << 20 {
+            return Err(invalid("the CA file is too large"));
+        }
+        Ok(self.add_root_certificates_pem(pem))
+    }
+
+    /// Allow `http://` to a host that is not a loopback address. Off by default: bearer
+    /// tokens and, for managed profiles, plaintext vectors and protected fields would cross
+    /// the network unencrypted.
+    pub fn allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+
+    /// Pin an owner signing key (repeatable) for client_ckks_storage reads. The service
+    /// serves the collection's manifest, and with it the owner keys records are verified
+    /// against; an operator holds the service authority key and could serve a substitute
+    /// manifest naming its own owner key. With pinned keys, `records:get` and export reads of
+    /// a client_ckks_storage collection require the served manifest to be signed by one of
+    /// them (owner-authorized manifests are signed by an owner key, never by the service), so
+    /// the owner keys the records are checked against are the owner's. Without a pin they are
+    /// trusted as served (integrity only against the service's own signature).
+    pub fn owner_key(mut self, key: sec_protocol::manifest::SigningKeyRef) -> Self {
+        self.owner_pins.push(key);
+        self
+    }
+
+    /// Owner-kept freshness anchor for client_ckks_storage records
+    /// ([`crate::freshness::RecordFreshness`]): reads of the latest revision are checked
+    /// against it (rollback, resurrection, manifest swap) and writes and deletes update it.
+    pub fn record_freshness(mut self, anchor: Arc<crate::freshness::RecordFreshness>) -> Self {
+        self.freshness = Some(anchor);
+        self
+    }
+
     pub fn build(self) -> Result<SecClient> {
         let trust = match (self.authority, self.trust_on_first_use) {
             (Some(k), _) => AuthorityTrust::Pinned(k),
@@ -307,13 +389,39 @@ impl SecClientBuilder {
             return Err(invalid("retry policy needs at least one attempt"));
         }
         let base = self.base_url.trim_end_matches('/').to_owned();
-        if !(base.starts_with("http://") || base.starts_with("https://")) {
-            return Err(invalid("base url must be http(s)"));
+        let url = reqwest::Url::parse(&base).map_err(|_| invalid("invalid base url"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| invalid("base url has no host"))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if self.allow_insecure_http || is_loopback_host(host) => {}
+            "http" => {
+                return Err(invalid(
+                    "plaintext http to a non-loopback host is refused (use https, or \
+                     allow_insecure_http)",
+                ));
+            }
+            _ => return Err(invalid("base url must be http(s)")),
         }
+        // Never follow redirects: the plaintext check above covers only the base url, and a
+        // followed 307/308 would re-send the body (plaintext fields for managed profiles) and,
+        // on a same-host scheme downgrade, the bearer token to wherever it points.
         let mut http = reqwest::Client::builder()
             .timeout(self.timeout)
             .connect_timeout(self.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .use_rustls_tls();
+        for pem in &self.ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_| invalid("invalid PEM CA bundle"))?;
+            if certs.is_empty() {
+                return Err(invalid("the CA bundle holds no certificate"));
+            }
+            for c in certs {
+                http = http.add_root_certificate(c);
+            }
+        }
         if self.no_proxy {
             http = http.no_proxy();
         }
@@ -334,6 +442,8 @@ impl SecClientBuilder {
                 max_response_bytes: self.max_response_bytes,
                 verifier: Mutex::new(None),
                 views: Mutex::new(Default::default()),
+                freshness: self.freshness,
+                owner_pins: self.owner_pins,
             }),
         })
     }
@@ -349,6 +459,8 @@ struct Inner {
     max_response_bytes: usize,
     verifier: Mutex<Option<Verifier>>,
     views: Mutex<std::collections::HashMap<CollectionId, CollectionView>>,
+    freshness: Option<Arc<crate::freshness::RecordFreshness>>,
+    owner_pins: Vec<sec_protocol::manifest::SigningKeyRef>,
 }
 
 /// REST client of the qdrant-sec service. Cheap to clone (shared connection pool and caches).
@@ -413,6 +525,11 @@ fn error_from_response(status: u16, body: &[u8]) -> SecError {
         413 => err(ErrorCode::LimitExceeded, "request too large"),
         429 => err(ErrorCode::BudgetExceeded, "too many requests"),
         503 => err(ErrorCode::Unavailable, "service unavailable"),
+        // Redirects are never followed (the request may already have been applied).
+        300..=399 => err(
+            ErrorCode::OutcomePending,
+            "the service answered with a redirect, which is not followed; the outcome is unknown",
+        ),
         // A gateway may have forwarded the request before failing.
         502 | 504 => err(
             ErrorCode::OutcomePending,
@@ -441,6 +558,16 @@ impl SecClient {
 
     pub(crate) fn request_ttl(&self) -> Duration {
         self.inner.request_ttl
+    }
+
+    /// The record freshness anchor, if one was configured.
+    pub fn record_freshness(&self) -> Option<&Arc<crate::freshness::RecordFreshness>> {
+        self.inner.freshness.as_ref()
+    }
+
+    /// Owner signing keys pinned for client_ckks_storage reads ([`SecClientBuilder::owner_key`]).
+    pub fn owner_pins(&self) -> &[sec_protocol::manifest::SigningKeyRef] {
+        &self.inner.owner_pins
     }
 
     pub(crate) fn cached_verifier(&self) -> Option<Verifier> {
@@ -505,17 +632,33 @@ impl SecClient {
         self.send_with(p, self.inner.retry).await
     }
 
-    /// Send with an explicit retry policy.
+    /// Send with an explicit retry policy. If any attempt ended with an unknown outcome
+    /// (`OUTCOME_PENDING`: the service may have applied it) and no later attempt succeeded,
+    /// the result is `OUTCOME_PENDING`, whatever the last attempt's error was: the caller must
+    /// resolve the request (same request id, or `GET /operations/{id}`) instead of treating
+    /// it as failed.
     pub async fn send_with(&self, p: &PreparedRequest, retry: RetryPolicy) -> Result<Bytes> {
         let mut attempt = 0u32;
+        let mut outcome_unknown = false;
         loop {
             match self.send_once(p).await {
                 Ok(b) => return Ok(b),
-                Err(e) if retryable(&e) && attempt + 1 < retry.max_attempts => {
-                    tokio::time::sleep(retry.backoff(attempt)).await;
-                    attempt += 1;
+                Err(e) => {
+                    outcome_unknown |= e.code == ErrorCode::OutcomePending;
+                    if retryable(&e) && attempt + 1 < retry.max_attempts {
+                        tokio::time::sleep(retry.backoff(attempt)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    if outcome_unknown && e.code != ErrorCode::OutcomePending {
+                        return Err(err(
+                            ErrorCode::OutcomePending,
+                            "an earlier attempt's outcome is unknown and the retry failed; \
+                             resolve the request by its id",
+                        ));
+                    }
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -586,6 +729,126 @@ mod tests {
             ErrorCode::OutcomePending
         );
         assert_eq!(error_from_response(503, b"").code, ErrorCode::Unavailable);
+    }
+
+    /// A 307 from the configured endpoint is not followed: the body and token never reach
+    /// the redirect target (regression: reqwest's default policy followed up to 10 hops).
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = target.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = front.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{target_addr}/x\r\n\
+                     content-length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let c = SecClient::builder(format!("http://{front_addr}"))
+            .trust_on_first_use(true)
+            .bearer_token("secret-token")
+            .build()
+            .unwrap();
+        let p = PreparedRequest::new(
+            Method::Post,
+            "/sec/v1/x".into(),
+            Some(RequestId::new("r-1").unwrap()),
+            br#"{"secret":"plaintext"}"#.to_vec(),
+        );
+        let e = c.send_once(&p).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::OutcomePending);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect was followed");
+    }
+
+    #[test]
+    fn plaintext_only_to_loopback_unless_allowed() {
+        let b = |u: &str| SecClient::builder(u).trust_on_first_use(true);
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "https://sec.internal",
+        ] {
+            b(ok).build().unwrap();
+        }
+        let e = b("http://sec.internal:8080").build().unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        b("http://sec.internal:8080")
+            .allow_insecure_http(true)
+            .build()
+            .unwrap();
+        assert!(b("ftp://127.0.0.1").build().is_err());
+        assert!(
+            b("https://sec.internal")
+                .add_root_certificates_pem(b"no pem here".to_vec())
+                .build()
+                .is_err()
+        );
+    }
+
+    /// Attempt 1 times out (outcome unknown), attempt 2 gets a non-JSON 500 (`INTERNAL`):
+    /// the caller must still see `OUTCOME_PENDING`.
+    #[tokio::test]
+    async fn retry_keeps_outcome_pending_after_a_definitive_looking_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // First connection: read the request, never answer.
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = first.read(&mut buf).await;
+            // Second connection: a proxy-style 500 without a JSON body.
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = second.read(&mut buf).await;
+            second
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\n\r\noops")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(first);
+        });
+        let c = SecClient::builder(format!("http://{addr}"))
+            .trust_on_first_use(true)
+            .no_proxy()
+            .reuse_connections(false)
+            .timeout(Duration::from_millis(300))
+            .retry_policy(RetryPolicy {
+                max_attempts: 2,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+            })
+            .build()
+            .unwrap();
+        let p = PreparedRequest::new(
+            Method::Post,
+            "/sec/v1/x".into(),
+            Some(RequestId::new("r-1").unwrap()),
+            b"{}".to_vec(),
+        );
+        let e = c.send(&p).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::OutcomePending, "{e:?}");
+        server.abort();
     }
 
     #[tokio::test]

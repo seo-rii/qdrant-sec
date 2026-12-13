@@ -25,6 +25,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -213,27 +214,48 @@ fn peak_rss_kib() -> Option<u64> {
         .ok()
 }
 
-/// Wire bytes of everything in the transcript (window responses + writeback).
-fn transcript_bytes(events: &[TranscriptEvent]) -> u64 {
-    events
-        .iter()
-        .map(|e| match e {
+/// Wire bytes of everything in the transcript (window responses + writeback), and what the
+/// same transcript cost before read windows elided buckets already served in the session.
+fn transcript_bytes(events: &[TranscriptEvent]) -> (u64, u64) {
+    let mut len: BTreeMap<String, u64> = BTreeMap::new();
+    for e in events {
+        if let TranscriptEvent::Read {
+            index,
+            ciphertext_lens,
+            ..
+        } = e
+            && let Some(l) = ciphertext_lens.iter().max()
+        {
+            len.insert(index.clone(), *l as u64);
+        }
+    }
+    let (mut sent, mut unelided) = (0u64, 0u64);
+    for e in events {
+        match e {
             TranscriptEvent::Read {
+                index,
                 buckets,
-                ciphertext_lens,
+                elided,
                 ..
-            } => *buckets as u64 * ciphertext_lens.iter().max().copied().unwrap_or(0) as u64,
+            } => {
+                let l = len.get(index).copied().unwrap_or(0);
+                sent += *buckets as u64 * l;
+                unelided += (*buckets + *elided) as u64 * l;
+            }
             TranscriptEvent::Commit {
                 writeback,
                 ciphertext_lens,
                 ..
             } => {
-                writeback.iter().map(|(_, b)| *b as u64).sum::<u64>()
-                    * ciphertext_lens.iter().max().copied().unwrap_or(0) as u64
+                let w = writeback.iter().map(|(_, b)| *b as u64).sum::<u64>()
+                    * ciphertext_lens.iter().max().copied().unwrap_or(0) as u64;
+                sent += w;
+                unelided += w;
             }
-            _ => 0,
-        })
-        .sum()
+            _ => {}
+        }
+    }
+    (sent, unelided)
 }
 
 /// One cell, in the child process. Prints one `GRID-RESULT {json}` line.
@@ -267,7 +289,9 @@ fn run_cell(n: usize, d: u32, kind: &str, query_count: usize) -> String {
         recalls.push(ok as f64 / K as f64);
     }
     let elapsed = total.elapsed().as_secs_f64();
-    let bytes_per_query = transcript_bytes(&s.transcript()) / qs.len() as u64;
+    let (sent, unelided) = transcript_bytes(&s.transcript());
+    let bytes_per_query = sent / qs.len() as u64;
+    let unelided_bytes_per_query = unelided / qs.len() as u64;
     // Checkpoint: reopen the client from disk.
     drop(c);
     let t = Instant::now();
@@ -290,7 +314,7 @@ fn run_cell(n: usize, d: u32, kind: &str, query_count: usize) -> String {
         "{{\"n\":{n},\"d\":{d},\"corpus\":\"{kind}\",\"status\":\"{}\",\"recall_mean\":{mean:.4},\
          \"recall_p10\":{p10:.4},\"latency_ms_p50\":{:.1},\"latency_ms_p95\":{:.1},\
          \"latency_ms_p99\":{:.1},\"throughput_qps\":{:.3},\"bytes_per_query\":{bytes_per_query},\
-         \"peak_rss_kib\":{},\"build_ms\":{build_ms},\"checkpoint_bytes\":{checkpoint_bytes},\
+         \"unelided_bytes_per_query\":{unelided_bytes_per_query},\"peak_rss_kib\":{},\"build_ms\":{build_ms},\"checkpoint_bytes\":{checkpoint_bytes},\
          \"checkpoint_load_ms\":{checkpoint_load_ms},\"recovery_ms\":{recovery_ms},\
          \"queries\":{},\"db_wal_bytes\":null}}",
         if passed { "passed" } else { "failed" },
@@ -352,6 +376,95 @@ fn field<'a>(json: &'a str, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
+/// Run one cell child under `timeout`: `(exit status, None on timeout; stdout; stderr)`.
+///
+/// Both pipes are drained on threads while the child runs, so a cell that prints more than a
+/// pipe buffer does not block and get reported as a timeout. The child gets its own `TMPDIR`
+/// inside a directory owned by this process and removed when the child is gone, so a killed
+/// cell leaves no temporary files behind.
+fn run_child(
+    mut cmd: Command,
+    timeout: Duration,
+) -> (Option<std::process::ExitStatus>, String, String) {
+    use std::io::Read as _;
+    let cell_tmp = tempfile::tempdir().unwrap();
+    let mut child = cmd
+        .env("TMPDIR", cell_tmp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    drop(cell_tmp);
+    (status, stdout, stderr)
+}
+
+#[test]
+fn grid_child_output_is_drained_while_it_runs() {
+    // Regression: the pipes used to be read only after exit, so a child writing more than the
+    // pipe buffer blocked forever and was reported as a timeout.
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg("head -c 1048576 /dev/zero | tr '\\0' x; head -c 262144 /dev/zero >&2; echo; echo GRID-RESULT ok");
+    let (status, stdout, stderr) = run_child(cmd, Duration::from_secs(20));
+    assert!(status.is_some_and(|s| s.success()), "child did not finish");
+    assert!(stdout.len() > 1 << 20 && stdout.contains("GRID-RESULT ok"));
+    assert_eq!(stderr.len(), 262144);
+}
+
+#[test]
+fn killed_grid_child_leaves_no_temp_files() {
+    // Regression: a cell killed at the timeout left its tempdir (and checkpoint) behind.
+    let mark = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg("d=$(mktemp -d) && echo \"$d\" > \"$0\" && exec sleep 30")
+        .arg(mark.path().join("dir"));
+    let (status, _, _) = run_child(cmd, Duration::from_millis(500));
+    assert!(status.is_none(), "child should have been killed");
+    let leaked = std::fs::read_to_string(mark.path().join("dir")).unwrap();
+    assert!(!leaked.trim().is_empty());
+    assert!(
+        !std::path::Path::new(leaked.trim()).exists(),
+        "tempdir of a killed cell survived: {leaked}"
+    );
+}
+
 #[test]
 #[ignore = "spec §22 evaluation grid (long-running): run with --ignored in release"]
 fn quality_grid() {
@@ -388,8 +501,8 @@ fn quality_grid() {
                     )
                 } else {
                     // ulimit -v bounds the child's address space (KiB): allocation failure aborts it.
-                    let mut child = Command::new("sh")
-                        .arg("-c")
+                    let mut cmd = Command::new("sh");
+                    cmd.arg("-c")
                         .arg(format!(
                             "ulimit -v {}; exec \"$0\" \"$@\"",
                             budget_mb * 2 * 1024
@@ -402,34 +515,8 @@ fn quality_grid() {
                             "--nocapture",
                             "--test-threads=1",
                         ])
-                        .env("SEC_GRID_CELL", format!("{n},{d},{kind}"))
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    let started = Instant::now();
-                    let status = loop {
-                        if let Some(s) = child.try_wait().unwrap() {
-                            break Some(s);
-                        }
-                        if started.elapsed() > timeout {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break None;
-                        }
-                        std::thread::sleep(Duration::from_millis(200));
-                    };
-                    let mut stdout = String::new();
-                    let mut stderr = String::new();
-                    {
-                        use std::io::Read as _;
-                        if let Some(mut o) = child.stdout.take() {
-                            let _ = o.read_to_string(&mut stdout);
-                        }
-                        if let Some(mut e) = child.stderr.take() {
-                            let _ = e.read_to_string(&mut stderr);
-                        }
-                    }
+                        .env("SEC_GRID_CELL", format!("{n},{d},{kind}"));
+                    let (status, stdout, stderr) = run_child(cmd, timeout);
                     let line = stdout
                         .lines()
                         .find_map(|l| l.split_once("GRID-RESULT ").map(|(_, r)| r.to_owned()));
@@ -463,14 +550,14 @@ fn quality_grid() {
     let mut md = std::fs::File::create(out.with_extension("md")).unwrap();
     writeln!(
         md,
-        "| N | d | corpus | status | recall mean / p10 | p50 / p95 / p99 ms | qps | bytes/query | peak RSS KiB | build ms | checkpoint load ms | recovery ms | note |\n\
-         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| N | d | corpus | status | recall mean / p10 | p50 / p95 / p99 ms | qps | bytes/query | bytes/query without elision | peak RSS KiB | build ms | checkpoint load ms | recovery ms | note |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     )
     .unwrap();
     for r in &rows {
         writeln!(
             md,
-            "| {} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             field(r, "n"),
             field(r, "d"),
             field(r, "corpus"),
@@ -482,6 +569,7 @@ fn quality_grid() {
             field(r, "latency_ms_p99"),
             field(r, "throughput_qps"),
             field(r, "bytes_per_query"),
+            field(r, "unelided_bytes_per_query"),
             field(r, "peak_rss_kib"),
             field(r, "build_ms"),
             field(r, "checkpoint_load_ms"),

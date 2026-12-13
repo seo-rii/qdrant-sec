@@ -11,8 +11,8 @@
 
 - v2의 모든 서명·digest·AAD 입력은 하나의 문법(`sec_protocol::canonical`)으로 만든다: `u32be` 길이의 domain tag, `u32be` 길이의 bytes/str, 고정 폭 big-endian 정수, `0/1` bool·option tag, 원시 32바이트 digest.
 - v2 domain은 모두 `qdrant-sec/v2/` 접두어를 가지며 `sec_protocol::domains`에만 정의한다(`domains::ALL` 중복 시험).
-- 레거시 test vector(`testdata/legacy/*.json`, 레거시 저장소의 9개 `docs/*.json`과 `lib/crypto/testdata/private_oram_activation_authority_v1.json`의 바이트 동일 사본)는 `sec_crypto::legacy`가 바이트 단위로 재현한다(`crates/sec-crypto/tests/legacy_vectors.rs`가 검사). 이 코드는 migration 전용이며 serving 경로가 사용하지 않는다.
-- v2 메시지 자체의 고정 bytes는 `crates/sec-protocol/testdata/v2-vectors.json`으로 고정한다(`crates/sec-protocol/tests/vectors.rs`, 재생성은 `SEC_REGENERATE_VECTORS=1`).
+- 레거시 test vector(`testdata/legacy/*.json`, 레거시 저장소의 9개 `docs/*.json`과 `lib/crypto/testdata/private_oram_activation_authority_v1.json`의 바이트 동일 사본)는 `sec_crypto::legacy`가 바이트 단위로 재현한다(`crates/sec-crypto/tests/legacy_vectors.rs`가 검사). 이 코드는 migration 전용이다. `sec-crypto`의 `legacy` 기능 뒤에 있고 `sec-migrate`만 켜므로 serving 바이너리에는 링크되지 않는다(CI가 `cargo tree`로 확인). 레거시 봉인·wrap 경로처럼 vector 재현에만 쓰는 코드는 `legacy-vectors` 기능에만 있다(`cargo test -p sec-crypto --test legacy_vectors`).
+- v2 메시지 자체의 고정 bytes는 `crates/sec-protocol/testdata/v2-vectors.json`으로 고정한다(`crates/sec-protocol/tests/vectors.rs`, 재생성은 `SEC_REGENERATE_VECTORS=1`). record 서명·write/delete body digest·manifest/state head/private commit 서명 메시지와 migration certificate digest도 고정한다. Rust 구현을 쓰지 않는 독립 구현 `tools/check-v2-vectors.py`(표준 라이브러리만, Ed25519는 `cryptography`가 있을 때)가 같은 값을 다시 계산한다.
 
 ## 결과
 

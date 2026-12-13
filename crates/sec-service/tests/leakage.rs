@@ -78,50 +78,10 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `(host, port, user, password)` of `SEC_TEST_DATABASE_URL`
-/// (`postgres://user[:password]@host[:port]/db`).
-fn pg_conn() -> Option<(String, String, String, Option<String>)> {
-    let url = std::env::var("SEC_TEST_DATABASE_URL").ok()?;
-    let rest = url
-        .strip_prefix("postgres://")
-        .or_else(|| url.strip_prefix("postgresql://"))?;
-    let (auth, hostpart) = rest.split_once('@')?;
-    let (user, password) = match auth.split_once(':') {
-        Some((u, p)) => (u.to_owned(), Some(p.to_owned())),
-        None => (auth.to_owned(), None),
-    };
-    let hostport = hostpart.split(['/', '?']).next()?;
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_owned(), p.to_owned()),
-        None => (hostport.to_owned(), "5432".to_owned()),
-    };
-    Some((host, port, user, password))
-}
-
 /// `pg_dump --data-only` of the test database. With `SEC_REQUIRE_PG` set, a missing or failing
 /// `pg_dump` fails the test instead of skipping the check.
 fn pg_dump(db: &str) -> Option<Vec<u8>> {
-    let required = std::env::var("SEC_REQUIRE_PG").is_ok();
-    let Some((host, port, user, password)) = pg_conn() else {
-        assert!(!required, "SEC_TEST_DATABASE_URL is not a postgres:// URL");
-        return None;
-    };
-    let candidates = ["/usr/lib/postgresql/18/bin/pg_dump", "pg_dump"];
-    for c in candidates {
-        let mut cmd = std::process::Command::new(c);
-        cmd.args(["-h", &host, "-p", &port, "-U", &user, "--data-only", db]);
-        if let Some(p) = &password {
-            cmd.env("PGPASSWORD", p);
-        }
-        let Ok(out) = cmd.output() else {
-            continue;
-        };
-        if out.status.success() {
-            return Some(out.stdout);
-        }
-    }
-    assert!(!required, "no pg_dump candidate ran successfully");
-    None
+    sec_testkit::pg::pg_dump(db)
 }
 
 /// Most recently modified WAL segments read (16 MiB each by default). The test's own writes

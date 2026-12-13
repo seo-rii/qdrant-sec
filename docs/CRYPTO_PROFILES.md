@@ -74,7 +74,7 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 
 정의: `crates/sec-protocol/src/domains.rs`. 모두 `qdrant-sec/v2/` 접두어이며 NUL이 없고 중복이 없음을 단위 시험이
 확인한다(`domains_are_unique_and_prefixed`). 레거시 v1 domain(`qdrant-sec/<purpose>/v1` 등)은
-`crates/sec-crypto/src/legacy`에만 있고 접두어가 달라 충돌하지 않는다(스펙 §20).
+`crates/sec-crypto/src/legacy`(`legacy` 기능, `sec-migrate`만 켠다)에만 있고 접두어가 달라 충돌하지 않는다(스펙 §20).
 
 | 상수 | 문자열 | 용도 (정의 위치) |
 | --- | --- | --- |
@@ -86,7 +86,9 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 | `REQUEST` | `qdrant-sec/v2/request` | 일반 요청 digest (`request.rs` `request_digest`) |
 | `REQUEST_SIGNATURE` | `qdrant-sec/v2/request-signature` | 예약. 구현된 crate에서 사용처 없음 |
 | `RECORD_WRITE` | `qdrant-sec/v2/record-write` | write 본문 digest, delete 본문 digest(하위 태그 `0xD0`) (`wire.rs`) |
-| `RECORD_SIGNATURE` | `qdrant-sec/v2/record-signature` | owner 레코드 서명 메시지 (`record_signing_message`) |
+| `RECORD_SIGNATURE` | `qdrant-sec/v2/record-signature` | owner 레코드 서명 메시지 (`record_signing_message`), owner record version이 없는 레코드(`trusted_ckks` client 암호문 ingest) |
+| `RECORD_WRITE_V2` | `qdrant-sec/v2/record-write/2` | owner record version을 가진 레코드가 하나라도 있는 write 본문 digest (`WriteRecordsRequest::body_digest`) |
+| `RECORD_SIGNATURE_V2` | `qdrant-sec/v2/record-signature/2` | owner record version을 묶는 레코드 서명 메시지(`client_ckks_storage`, `record_signing_message_parts`) |
 | `ENVELOPE_AAD` | `qdrant-sec/v2/envelope-aad` | envelope·bucket AEAD AAD (`crates/sec-crypto/src/envelope.rs`) |
 | `ENVELOPE` | `qdrant-sec/v2/envelope` | envelope의 자기 기술 저장 형식 (`SealedEnvelope::to_bytes`) |
 | `KDF` | `qdrant-sec/v2/kdf` | HKDF info (`crates/sec-crypto/src/kdf.rs`) |
@@ -114,7 +116,7 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 | `PUBLIC_FILTER` | `qdrant-sec/v2/public-filter` | 공개 필터 digest (`wire.rs` `public_filter_digest`) |
 | `EXPORT_MANIFEST` | `qdrant-sec/v2/export-manifest` | `ExportManifest` canonical digest (`wire.rs`) |
 | `EXPORT_MANIFEST_SIGNATURE` | `qdrant-sec/v2/export-manifest-signature` | export 매니페스트 서명 메시지 |
-| `MIGRATION_CERTIFICATE` | `qdrant-sec/v2/migration-certificate` | 이전 증명서의 owner 서명 메시지: `sec-migrate` `certificate.rs` `signing_message`가 만들고 `sec-client` `OwnerKeys::sign_migration_certificate`가 서명 |
+| `MIGRATION_CERTIFICATE` | `qdrant-sec/v2/migration-certificate` | 이전 증명서의 owner 서명 메시지: `sec-migrate` `certificate.rs` `signing_message`가 만들고 `sec-client` `OwnerKeys::sign_migration_certificate`가 서명. 본문 형식 `qdrant-sec-migrate/certificate/v2`(version 2)는 원본 계보의 `dropped.plain_fields` 뒤에 `u8 trust_basis`(1 `legacy_decryption`, 2 `owner_attested_plaintext`), `option<digest32> plaintext_digest`, `bool source_rechecked`를 넣는다(MIGRATION §2.5). `plaintext_digest`는 평문 export를 domain 없는 nested canonical로 쓴 바이트(`u8 4, str format, str crypto_collection_id, option<checkpoint>, list<record>`, record는 id 오름차순)의 SHA-256(첫 태그 `4`가 구분자) |
 | `BLIND_INDEX` | `qdrant-sec/v2/blind-index` | 예약. v2 blind index는 구현되지 않음 |
 
 같은 domain을 두 구조가 공유하는 경우는 다음 다섯이며, 모두 첫 필드의 하위 태그나 고정 구조로 구분된다:
@@ -136,6 +138,7 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 | head digest | `SHA256(STATE_HEAD; uuid collection, uuid incarnation, digest32 manifest_digest, u64 data_generation, u64 access_revision, root_set, option<digest32> client_checkpoint_commitment, option<digest32> last_request_digest)` |
 | `request_digest` | `SHA256(REQUEST; u8 op, str tenant, uuid collection, str request_id, fixed16 request_nonce, option<u64> expected_revision, digest32 policy_digest, u64 expires_at_unix_ms, digest32 body_digest)` |
 | write `body_digest` | `SHA256(RECORD_WRITE; list<record>)`, record = `str logical_id, option<list<f32>> vector, option<list<(str path, str plaintext)>> protected, list<(str, PublicValue)> public, option<(digest32 context, bytes ct)> ckks, option<(u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, bytes ct)> client_payload, option<(str key_id, u8 alg, bytes sig)> signature` |
+| write `body_digest` v2 | 레코드 중 하나라도 `owner_version`이 있으면 `SHA256(RECORD_WRITE_V2; list<record>)`, record = `str logical_id, option<u64> owner_version` 뒤에 위 record와 같은 필드. 없으면 위의 v1 그대로 |
 | delete `body_digest` | `SHA256(RECORD_WRITE; u8 0xD0, list<str logical_id>)` |
 | receipt digest | `SHA256(RECEIPT; str tenant, uuid collection, uuid incarnation, str request_id, digest32 request_digest, u8 operation, u8 status, u64 data_generation, u64 access_revision, root_set, option<digest32> checkpoint_commitment, u64 committed_at_unix_ms)` |
 | `window_digest` | `SHA256(READ_WINDOW; uuid collection, uuid session, u32 seq, str index, list<u64> leaves)` — recovery 세션의 window도 **원래 세션 id**로 계산한다(클라이언트 `sec-private-index`와 `sec-state` `plan_window`가 같음). `sec-policy`는 window digest를 계산하지 않는다 |
@@ -144,7 +147,7 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 | `writeback_digest` | `SHA256(PRIVATE_COMMIT; u8 0xB0, list<(str index, u64 bucket_id, digest32 SHA256(ciphertext))>)`, (index, bucket_id) 오름차순 |
 | session grant digest | `SHA256(RECOVERY_APPROVAL; uuid session, uuid collection, uuid incarnation, SessionKind, u64 lease_generation, u64 fence, u64 baseline_revision, baseline_roots, u64 expires_at_unix_ms, list<(u32 seq, str index, digest32 window_digest)> recorded_windows, option<digest32> original_commit_digest)` |
 | `recovery_grant_digest` | `SHA256(SESSION_GRANT_SIGNATURE; digest32 grant_digest, str sig.key_id, u8 sig.alg, bytes sig.bytes)` (`sign.rs` `signed_session_grant_digest`) |
-| export item digest | 레코드: `SHA256(EXPORT_ITEM; u8 1, str logical_id, u64 version_revision, list<(str path, PublicValue)> public, option<list<u32 f32-bits>> vector, option<list<(str path, envelope)>> sealed, option<list<(str path, str)>> protected, option<(digest32 context, bytes ct)> ckks, option<envelope> client_payload, option<(str key_id, u8 alg, bytes sig)> signature)`, envelope = `u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, bytes ct`. bucket: `SHA256(EXPORT_ITEM; u8 2, str index, u64 bucket_id, u64 write_revision, bytes ciphertext)`. 모두 base64가 아닌 원 바이트 |
+| export item digest | 레코드: `SHA256(EXPORT_ITEM; u8 1, str logical_id, u64 version_revision, list<(str path, PublicValue)> public, option<list<u32 f32-bits>> vector, option<list<(str path, envelope)>> sealed, option<list<(str path, str)>> protected, option<(digest32 context, bytes ct)> ckks, option<envelope> client_payload, option<(str key_id, u8 alg, bytes sig)> signature)`, envelope = `u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, bytes ct`. owner record version이 있는 레코드는 하위 태그 `u8 3`이고 `u64 version_revision` 뒤에 `u64 owner_version`이 온다(나머지 같음). bucket: `SHA256(EXPORT_ITEM; u8 2, str index, u64 bucket_id, u64 write_revision, bytes ciphertext)`. 모두 base64가 아닌 원 바이트 |
 | export `content_digest` | `SHA256(EXPORT_MANIFEST; str "export-content", list<digest32 item_digest>)`(export 순서). 서비스가 계산해 export 매니페스트에 서명하고, SDK의 `create_export`가 모든 item에서 다시 계산해 비교한다(`crates/sec-client/src/verify.rs` `verify_export_content`, 불일치 `INTEGRITY_VIOLATION`) |
 | public filter digest | `SHA256(PUBLIC_FILTER; option<filter>)`, filter = `u8 1 ‖ list<filter>`(And) \| `u8 2 ‖ list<filter>`(Or) \| `u8 3 ‖ filter`(Not) \| `u8 4 ‖ str path ‖ PublicValue`(Match) \| `u8 5 ‖ str path ‖ option<u64 f64-bits> gte ‖ option<u64 f64-bits> lte`(Range) |
 | export manifest digest | `SHA256(EXPORT_MANIFEST; uuid export_id, str tenant, uuid collection, uuid incarnation, u8 profile, digest32 manifest_digest, digest32 policy_digest, u64 data_generation, u64 access_revision, root_set, str key_id, u64 key_epoch, option<digest32> context_digest, option<digest32> checkpoint_commitment, u64 item_count, digest32 content_digest, u64 created_at_unix_ms)` |
@@ -166,7 +169,8 @@ nested     := bytes(내부 인코딩)                       // domain 없는 nes
 | --- | --- | --- |
 | manifest | `canonical(MANIFEST_SIGNATURE; manifest_digest)` | client 키 프로파일: owner 키 중 하나(`verify_with_any`), 관리형: service authority(`verify_signed_manifest`). 서비스는 service 키를 설정 값에 고정 |
 | state head | `canonical(STATE_HEAD_SIGNATURE; head_digest)` | 레코드 쓰기 head(private 이외 모든 프로파일, owner authority인 `client_ckks_storage` 포함): 서비스(`sec-state` `plan_write`의 `ReceiptSigner::sign_head`). private commit head: owner(`plan_commit`이 세션 `owner_key_id` 키로 검증). genesis head: 생성자가 제출하며 `verify_head_authority`는 Service authority일 때만 서명을 검증한다 |
-| record | `canonical(RECORD_SIGNATURE; str tenant, uuid collection, uuid incarnation, str logical_id, option<(digest32 context_digest, digest32 SHA256(ckks ct))>, option<(u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, digest32 SHA256(payload ct))>, list<(str, PublicValue)> public)` | owner (`client_ckks_storage`, `trusted_ckks` client 암호문 ingest). 레코드의 `signature` 필드는 메시지에 없다 |
+| record | `canonical(RECORD_SIGNATURE; str tenant, uuid collection, uuid incarnation, str logical_id, option<(digest32 context_digest, digest32 SHA256(ckks ct))>, option<(u32 version, str key_id, u64 key_epoch, u32 writer_epoch, bytes nonce, digest32 SHA256(payload ct))>, list<(str, PublicValue)> public)` | owner (`trusted_ckks` client 암호문 ingest). 레코드의 `signature` 필드는 메시지에 없다 |
+| record v2 | `canonical(RECORD_SIGNATURE_V2; str tenant, uuid collection, uuid incarnation, str logical_id, u64 owner_version, …)`, `…`는 record v1의 logical_id 뒤와 같음 | owner (`client_ckks_storage`는 v2만 받는다. 관리형·`trusted_ckks` 레코드에 `owner_version`이 있으면 `INVALID_ARGUMENT`). 서비스는 쓰기에서, SDK는 `records:get`·export 읽기에서 검증한다(`sec_crypto::sign::verify_record_view`). 저장소 codec은 version 있는 레코드를 format byte 2(끝에 `u64 owner_version`)로 쓰고 format 1도 읽는다 |
 | CKKS query | `canonical(CKKS_QUERY/2; str tenant, uuid collection, uuid incarnation, str request_id, digest32 context_digest, digest32 SHA256(query ct), option<u64> revision, u32 limit, digest32 public_filter_digest, bool with_public, u64 expires_at_unix_ms)` | owner. 검증자는 암호문 digest와 filter digest를 요청에서 다시 계산한다. 만료 + skew가 지났거나 `now + max_request_ttl + skew`보다 늦으면 `INVALID_ARGUMENT`. 서비스는 같은 request id를 만료까지 한 번만 받는다(인스턴스별, SECURITY_MODEL §4) |
 | private open | `canonical(PRIVATE_OPEN; str tenant, uuid collection, uuid incarnation, str request_id, SessionKind, u64 ttl_ms, u64 baseline_revision, u64 expires_at_unix_ms)`, SessionKind = `u8 1`(genesis) \| `u8 2`(search) \| `u8 3 ‖ uuid original_session`(recovery) | owner(`owner_key_id`, 매니페스트 owner 키). 서버는 `baseline_revision == head.access_revision`(`STALE_REVISION`)과 만료 창(`INVALID_ARGUMENT`)을 요구하고, 메시지 sha256(`private_open_request_digest`)을 만료까지 기록해 세션 하나에만 쓴다(`REPLAY_CONFLICT`) |
 | private abandon | `canonical(PRIVATE_ABANDON; str tenant, uuid collection, uuid incarnation, str request_id, u64 baseline_revision, u64 expires_at_unix_ms)` | owner(매니페스트 owner 키 중 하나). 만료 창과 일회성(`private_abandon_request_digest`)은 open과 같다 |
@@ -269,7 +273,7 @@ info = canonical(KDF; str purpose_label ‖ "/tenant", str tenant_id, uuid colle
 
 서비스의 관리형 하위 키는 `KdfContext::with_tenant`로 유도한다(`crates/sec-service/src/keyring.rs`). label이 달라
 tenant 없는 유도와 충돌하지 않는다. `sec-crypto`의 `ManagedAead`(`nonce.rs`)는 v2·tenant 없는 유도를 쓰는
-라이브러리 구성 요소로 남아 있으며 서비스는 사용하지 않는다.
+시험 전용 참조 모델(`#[cfg(test)]`)이고 출하되는 코드에는 없다. 관리형 열기 경로는 envelope v3만 받는다.
 
 purpose는 닫힌 열거형 `KdfPurpose`라 호출자가 binding 필드를 빠뜨리거나 임의 label을 만들 수 없다.
 
@@ -279,7 +283,7 @@ purpose는 닫힌 열거형 `KdfPurpose`라 호출자가 binding 필드를 빠�
 | `Checkpoint` | `checkpoint` | 빈 값 | owner private-index master | checkpoint AEAD 키 |
 | `Journal` | `journal` | 빈 값 | owner private-index master | journal 상위 비밀(위 §5.4의 두 단계 유도) |
 | `ClientPayload` | `client-payload` | 빈 값 | owner payload master | client payload AEAD 키(SDK가 사용) |
-| `ManagedAead{writer_epoch}` | `managed-aead` (서비스는 `.with_tenant`로 `managed-aead/tenant`) | `u32be(writer_epoch)` | 관리형 master | 관리형 하위 키 (서비스 `keyring.rs`; `nonce.rs`의 `ManagedAead`는 tenant 없는 v2 경로로 서비스가 쓰지 않음) |
+| `ManagedAead{writer_epoch}` | `managed-aead` (서비스는 `.with_tenant`로 `managed-aead/tenant`) | `u32be(writer_epoch)` | 관리형 master | 관리형 하위 키 (서비스 `keyring.rs`; `nonce.rs`의 `ManagedAead`는 tenant 없는 v2 시험 전용 모델) |
 | `OpSeed(sub)` | `op-seed` | sub-purpose 바이트 | 32B `op_seed` | ChaCha20 seed (`rng.rs`): `access/hnsw`, `access/result`, `writeback-nonces/hnsw`, `writeback-nonces/result`, `checkpoint-nonce`, `genesis-leaves/hnsw`, `genesis-leaves/result`, `hnsw-build` |
 
 `collection_id, incarnation_id, key_id, key_epoch`는 private index에서 매니페스트 값이다(`keys.rs` `kdf_context`).
@@ -352,6 +356,10 @@ query_digest   = SHA256(query ciphertext bytes)
 비교하고 설정된 digest에 고정한다. 매니페스트의 `context_digest`는 `CkksProfileRef.context_digest`와 같아야 한다
 (`SecurityManifest::validate`). 평가 키(eval mult/sum)는 digest에 포함되지 않는다(§10).
 
+`client_ckks_storage`의 context digest는 같은 식으로 owner의 클라이언트 context(`ClientCkksContext`, 키 디렉터리의
+`crypto_context.bin`·`public_key.bin`)에서 SDK가 계산한다. 서비스는 이 digest가 설정된 서비스 context digest와 같으면
+거부한다(SECURITY_MODEL §2.3).
+
 ### 8.2 측정값
 
 CKKS 구현 보고서(`sec-ckks`·worker 구현자 보고)와 `workers/openfhe-ckks/README.md`의 측정. x86_64, OpenFHE
@@ -415,13 +423,16 @@ response := canonical(CKKS_WORKER_FRAME; u8 msg_type(echo), u8 status,
 
 | 위치 | 내용 | 검사 명령 | 재생성 |
 | --- | --- | --- | --- |
-| `crates/sec-protocol/testdata/v2-vectors.json` | canonical bytes(base64url)와 SHA-256: manifest, policy digest, state head, request digest, receipt, private commit, window digest, transcript digest | `cargo test -p sec-protocol --test vectors` | `SEC_REGENERATE_VECTORS=1 cargo test -p sec-protocol --test vectors` |
-| `crates/sec-crypto/testdata/v2-crypto-vectors.json` | KDF info·키(purpose 6종), envelope AAD·bytes·ciphertext, bucket AAD·framed, Merkle node hash·높이 2 root, managed nonce, receipt·session grant 서명 메시지·서명·signed digest | `cargo test -p sec-crypto --test v2_vectors` | `SEC_REGENERATE_VECTORS=1 cargo test -p sec-crypto --test v2_vectors` |
+| `crates/sec-protocol/testdata/v2-vectors.json` | canonical bytes(base64url)와 SHA-256: manifest, policy digest, state head, request digest, receipt, private commit, window digest, transcript digest, record 서명 메시지(`record_signature`), write/delete `body_digest`, manifest·state head·private commit 서명 메시지 | `cargo test -p sec-protocol --test vectors` | `SEC_REGENERATE_VECTORS=1 cargo test -p sec-protocol --test vectors` |
+| `crates/sec-crypto/testdata/v2-crypto-vectors.json` | KDF info·키(purpose 6종), envelope AAD·bytes·ciphertext, bucket AAD·framed, Merkle node hash·높이 2 root, managed nonce, receipt·session grant 서명 메시지·서명·signed digest, record 서명 메시지·Ed25519 서명·공개키 | `cargo test -p sec-crypto --test v2_vectors` | `SEC_REGENERATE_VECTORS=1 cargo test -p sec-crypto --test v2_vectors` |
 | `workers/openfhe-ckks/testdata/frame-fixtures.txt` | worker frame payload(요청·응답 각 6종 + 오류), SHA-256 KAT, `context_digest_example` | Rust: `cargo test -p sec-ckks protocol::tests`, C++: worker 빌드 디렉터리에서 `ctest` | `python3 -I tools/gen-frame-fixtures.py > workers/openfhe-ckks/testdata/frame-fixtures.txt`. 생성기는 표준 라이브러리(`struct`, `hashlib`)만 쓰는 독립 구현이며(Rust·C++ 코드를 쓰지 않음), 입력값은 `fixtures_test.cpp` 머리 주석과 같다. CI `core` 잡이 생성 결과와 저장된 파일이 바이트 단위로 같은지 `diff`로 확인한다 |
-| `testdata/legacy/*.json` | 레거시 v1 test vector 원본 복사본(10개) | `cargo test -p sec-crypto --test legacy_vectors` | 재생성 금지(바이트 회귀 기준, 스펙 §20) |
+| `testdata/legacy/*.json` | 레거시 v1 test vector 원본 복사본(10개) | `cargo test -p sec-crypto --test legacy_vectors`(`legacy-vectors` 기능을 dev-dependency로 켜므로 별도 옵션은 필요 없다) | 재생성 금지(바이트 회귀 기준, 스펙 §20) |
+| `tools/check-v2-vectors.py` | 위 두 JSON의 record 서명·body digest·서명 메시지 wrapper·managed nonce·tenant KDF info·record Ed25519 서명, 그리고 `sec-migrate` certificate 서명 메시지 digest를 Rust 코드 없이 다시 계산(독립 구현) | `python3 -I tools/check-v2-vectors.py`(CI `core` 잡, `cargo test -p sec-protocol --test vectors`도 python3가 있으면 실행). Ed25519는 `cryptography`가 없으면 건너뛴다 | - |
+| `crates/sec-migrate/src/certificate.rs` 단위 시험 | migration certificate 서명 메시지의 SHA-256 고정(`signing_message_is_pinned`) | `cargo test -p sec-migrate --lib certificate` | - |
 | `crates/sec-protocol/src/canonical.rs` 단위 시험 | 손으로 쓴 canonical 레이아웃, 엄격 디코더 | `cargo test -p sec-protocol` | - |
 | `crates/sec-crypto/src/kdf.rs` 단위 시험 | RFC 5869 A.3(빈 salt·info) KAT, info 레이아웃 | `cargo test -p sec-crypto` | - |
 | 실제 CKKS | keygen·encrypt·eval·decrypt, 오차 ≤ 1e-4, plan binding, 다른 키 집합 거부, public-only, garbage frame, n16384 | `SEC_OPENFHE_WORKER=<worker> SEC_REQUIRE_OPENFHE=1 cargo test -p sec-ckks --test real_openfhe` (선택: `SEC_OPENFHE_KEY_DIR`) | worker 빌드: `tools/build-openfhe-worker.sh --openfhe-prefix <prefix>`(실행 파일 SHA-256 출력 = pool pin 값). OpenFHE repo·tag·commit·CMake 옵션은 `deploy/lock.toml`에서 읽고, 빌드한 라이브러리·worker의 SHA-256을 `build-record.json`으로 남겨 lock의 기준 빌드 digest와 비교한다(`LOCK_STRICT=1`이면 불일치 시 실패) |
+| worker 재현 빌드 | 정적 OpenFHE·worker의 SHA-256이 빌드 디렉터리와 무관하게 `deploy/lock.toml` `[openfhe.reference_build]`와 같다(prefix map, RUNPATH 없음). 예시 설정의 `worker_sha256`도 같은 값이다 | `LOCK_STRICT=1 tools/build-openfhe-worker.sh --openfhe-prefix <임의 디렉터리>`(lock의 `toolchain`과 같은 g++·cmake), 또는 `docker build -f deploy/docker/Dockerfile .`(build stage가 `LOCK_STRICT=1`) | 기준 빌드 digest는 OpenFHE commit·`cmake_flags`·toolchain이 바뀔 때만 갱신한다. 서로 다른 두 디렉터리에서 빌드해 같은 digest를 확인한 뒤 `[openfhe.reference_build]`와 `deploy/qdrant-sec.example.toml`을 함께 고치고 `python3 -I tools/lock.py check`로 확인한다 |
 
 재생성 원칙: v2 vector는 의도한 프로토콜 변경에서만 재생성하며, 그런 변경은 새 domain 또는 schema version을
 동반해야 한다(`crates/sec-protocol/tests/vectors.rs` 머리 주석).
@@ -441,4 +452,4 @@ response := canonical(CKKS_WORKER_FRAME; u8 msg_type(echo), u8 status,
 | domain 공유 | 설계 §2.1: 용도별 domain | 5개 domain을 두 구조가 공유(§2 끝) | 하위 태그·고정 구조로 구분되어 모호성은 없음 |
 | 미사용 domain | - | `REQUEST_SIGNATURE`, `CKKS_EVAL_PLAN`, `BLIND_INDEX` 사용처 없음 | 예약(`MIGRATION_CERTIFICATE`는 이전 증명서가 사용, §2) |
 | 프로파일별 바이트 한도 | 스펙 §12.2·§18: 실제 측정으로 프로파일별 고정 | 매니페스트 `Limits` 기본값은 프로파일과 무관한 공통값(암호문 4 MiB, public context 8 MiB, 평가 키 256 MiB) | 측정값(§8.2)보다 크므로 동작에는 문제가 없지만 프로파일별 고정은 아님 |
-| supply-chain lock | 스펙 §12.1·§4.2·§14.1: OpenFHE commit·빌드 옵션·digest와 검증된 PostgreSQL image digest를 한 manifest에 | `deploy/lock.toml`(OpenFHE repo/tag/commit/CMake 옵션, 기준 빌드의 `libOPENFHE*`·worker SHA-256과 툴체인, Qdrant v1.20.2 checksum, `postgres:18@sha256:…` image digest). `tools/lock.py check`가 빌드 스크립트·`tools/dev/qdrant.sh`·CI image와의 어긋남을 CI에서 검사 | 기준 빌드 digest는 같은 툴체인(g++ 13.3.0, cmake 3.28.3)에서만 재현된다. 다른 툴체인에서는 `build-record.json`을 기록하고 `LOCK_STRICT=1`을 쓰지 않는다 |
+| supply-chain lock | 스펙 §12.1·§4.2·§14.1: OpenFHE commit·빌드 옵션·digest와 검증된 PostgreSQL image digest를 한 manifest에 | `deploy/lock.toml`(OpenFHE repo/tag/commit/CMake 옵션, 기준 빌드의 `libOPENFHE*`·worker SHA-256과 툴체인, Qdrant v1.20.2 checksum, `postgres:18@sha256:…` image digest). `tools/lock.py check`가 빌드 스크립트·`tools/dev/qdrant.sh`·CI image와의 어긋남을 CI에서 검사 | 기준 빌드 digest는 같은 툴체인(g++ 13.3.0, cmake 3.28.3)에서만 재현된다(빌드 경로와는 무관하다. §10 "worker 재현 빌드"). 다른 툴체인에서는 `build-record.json`을 기록하고 `LOCK_STRICT=1`을 쓰지 않는다 |

@@ -34,7 +34,7 @@
 //!
 //! [ckks]
 //! worker_path = "/opt/qdrant-sec/openfhe-ckks-worker"
-//! worker_sha256 = "1138eadf..."
+//! worker_sha256 = "058c747d..."
 //! workers = 2
 //! queue_capacity = 64
 //! [[ckks.contexts]]
@@ -218,6 +218,13 @@ pub struct ListenConfig {
     pub rest: SocketAddr,
     #[serde(default)]
     pub grpc: Option<SocketAddr>,
+    /// After SIGTERM/SIGINT, how long in-flight requests may finish before the process exits.
+    #[serde(default = "default_shutdown_grace")]
+    pub shutdown_grace_ms: u64,
+}
+
+fn default_shutdown_grace() -> u64 {
+    30_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -239,10 +246,61 @@ pub struct DatabaseConfig {
     pub password_file: Option<PathBuf>,
     #[serde(default = "default_pool")]
     pub pool_size: usize,
+    /// TLS to PostgreSQL. `auto` (default): `verify_full` unless every host of the URL is a
+    /// loopback address or a Unix socket (and the URL does not ask for `sslmode=require`).
+    /// `verify_full`: TLS with certificate chain and host name verification against `ca_file`
+    /// (or the public web PKI roots without it). `disable`: plaintext, also to remote hosts —
+    /// the explicit opt-in for a trusted network.
+    #[serde(default)]
+    pub tls: DbTlsMode,
+    /// PEM CA certificates that sign the server certificate (private PKI).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Establishing one connection (TCP + TLS + authentication).
+    #[serde(default = "default_db_connect_timeout")]
+    pub connect_timeout_ms: u64,
+    /// Waiting for a free pooled connection; beyond it the request fails `UNAVAILABLE`.
+    #[serde(default = "default_db_pool_wait")]
+    pub pool_wait_timeout_ms: u64,
+    /// Session `statement_timeout` (0 = none). Every statement of the service is short.
+    #[serde(default = "default_db_statement_timeout")]
+    pub statement_timeout_ms: u64,
+    /// Session `lock_timeout` (0 = none): a request waiting this long for a collection's head
+    /// row (another writer, a stuck session) fails `UNAVAILABLE` and frees its connection.
+    #[serde(default = "default_db_lock_timeout")]
+    pub lock_timeout_ms: u64,
+    /// Session `idle_in_transaction_session_timeout` (0 = none).
+    #[serde(default = "default_db_idle_tx_timeout")]
+    pub idle_in_transaction_timeout_ms: u64,
+}
+
+/// `database.tls`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbTlsMode {
+    #[default]
+    Auto,
+    VerifyFull,
+    Disable,
 }
 
 fn default_pool() -> usize {
     16
+}
+fn default_db_connect_timeout() -> u64 {
+    10_000
+}
+fn default_db_pool_wait() -> u64 {
+    10_000
+}
+fn default_db_statement_timeout() -> u64 {
+    60_000
+}
+fn default_db_lock_timeout() -> u64 {
+    20_000
+}
+fn default_db_idle_tx_timeout() -> u64 {
+    60_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -255,6 +313,14 @@ pub struct QdrantSection {
     pub api_key_file: Option<PathBuf>,
     #[serde(default = "default_qdrant_timeout")]
     pub request_timeout_ms: u64,
+    /// PEM CA certificates trusted for an `https` Qdrant URL in addition to the public web
+    /// PKI roots (private PKI).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Allow an `http://` URL to a host that is not a loopback address. Off by default: the
+    /// link carries the Qdrant API key, public projections and compat passthrough data.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 fn yes() -> bool {
@@ -408,6 +474,52 @@ pub struct LimitsConfig {
     /// keys are refused with `UNAVAILABLE` until older ones expire.
     #[serde(default = "default_max_replay_entries")]
     pub max_replay_entries: usize,
+    /// Single-use keys one tenant may hold (default: three quarters of `max_replay_entries`),
+    /// so one tenant cannot exhaust the cache for the others.
+    #[serde(default)]
+    pub max_replay_entries_per_tenant: Option<usize>,
+    /// Requests of one tenant served concurrently (default: three quarters of
+    /// `global_concurrency`, at least 1); beyond this the tenant gets `UNAVAILABLE` while the
+    /// remaining permits stay available to other tenants.
+    #[serde(default)]
+    pub tenant_concurrency: Option<usize>,
+    /// Deadline for receiving a whole request body once the request is admitted; a stalled
+    /// upload is refused (`UNAVAILABLE`) and frees its permits.
+    #[serde(default = "default_body_read_timeout")]
+    pub body_read_timeout_ms: u64,
+    /// Deadline of one admitted request (body, execution, response encoding). A request cut
+    /// off mid-execution reports `OUTCOME_PENDING`: its effect may or may not be committed.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_ms: u64,
+    /// HTTP/2 streams per gRPC connection.
+    #[serde(default = "default_grpc_streams")]
+    pub grpc_max_concurrent_streams: u32,
+}
+
+impl LimitsConfig {
+    /// Effective per-tenant concurrency.
+    pub fn tenant_concurrency(&self) -> usize {
+        self.tenant_concurrency
+            .unwrap_or(self.global_concurrency - self.global_concurrency / 4)
+            .clamp(1, self.global_concurrency.max(1))
+    }
+
+    /// Effective per-tenant replay-cache bound.
+    pub fn max_replay_entries_per_tenant(&self) -> usize {
+        self.max_replay_entries_per_tenant
+            .unwrap_or(self.max_replay_entries - self.max_replay_entries / 4)
+            .clamp(1, self.max_replay_entries.max(1))
+    }
+}
+
+fn default_body_read_timeout() -> u64 {
+    30_000
+}
+fn default_request_timeout() -> u64 {
+    300_000
+}
+fn default_grpc_streams() -> u32 {
+    64
 }
 
 pub(crate) fn default_max_replay_entries() -> usize {
@@ -439,6 +551,11 @@ impl Default for LimitsConfig {
             nonce_lease_size: default_nonce_lease(),
             export_ttl_ms: default_export_ttl(),
             max_replay_entries: default_max_replay_entries(),
+            max_replay_entries_per_tenant: None,
+            tenant_concurrency: None,
+            body_read_timeout_ms: default_body_read_timeout(),
+            request_timeout_ms: default_request_timeout(),
+            grpc_max_concurrent_streams: default_grpc_streams(),
         }
     }
 }
@@ -449,6 +566,21 @@ pub struct AuditConfig {
     /// Append-only JSON-lines audit log. Without it audit events go to the log only.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// What happens when an audit record cannot be written to `path` (write error, or the
+    /// writer is too far behind): `fail_open` (default) keeps serving and logs the loss;
+    /// `fail_closed` refuses every later API request with `UNAVAILABLE` (and readiness turns
+    /// false) until the service is restarted with a working audit file.
+    #[serde(default)]
+    pub on_failure: AuditFailurePolicy,
+}
+
+/// `audit.on_failure`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditFailurePolicy {
+    #[default]
+    FailOpen,
+    FailClosed,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -564,12 +696,19 @@ impl Config {
         if self.database.pool_size == 0 || self.database.pool_size > 1024 {
             return Err(cfg_err("database.pool_size must be in 1..=1024"));
         }
-        if let Some(q) = &self.qdrant
-            && q.url.contains('@')
-        {
+        if self.database.connect_timeout_ms == 0 || self.database.pool_wait_timeout_ms == 0 {
             return Err(cfg_err(
-                "qdrant.url must not contain credentials; use qdrant.api_key_file",
+                "database.connect_timeout_ms and database.pool_wait_timeout_ms must be positive",
             ));
+        }
+        if let Some(q) = &self.qdrant {
+            if q.url.contains('@') {
+                return Err(cfg_err(
+                    "qdrant.url must not contain credentials; use qdrant.api_key_file",
+                ));
+            }
+            sec_qdrant_adapter::check_transport(&q.url, q.allow_insecure_http)
+                .map_err(|e| cfg_err(format!("qdrant.url: {}", e.message)))?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for k in &self.managed_keys {
@@ -654,7 +793,16 @@ impl Config {
         {
             return Err(cfg_err("invalid request byte limits"));
         }
-        if l.global_concurrency == 0 || l.nonce_lease_size == 0 || l.export_ttl_ms == 0 {
+        if l.global_concurrency == 0
+            || l.nonce_lease_size == 0
+            || l.export_ttl_ms == 0
+            || l.max_replay_entries == 0
+            || l.tenant_concurrency == Some(0)
+            || l.max_replay_entries_per_tenant == Some(0)
+            || l.body_read_timeout_ms == 0
+            || l.request_timeout_ms == 0
+            || l.grpc_max_concurrent_streams == 0
+        {
             return Err(cfg_err("limits must be positive"));
         }
         if self.projector.poll_interval_ms == 0
@@ -682,7 +830,61 @@ impl Config {
                 .map_err(|_| cfg_err("database password file is not UTF-8"))?;
             pg.password(text.trim_end_matches(['\n', '\r']));
         }
+        let d = &self.database;
+        pg.connect_timeout(std::time::Duration::from_millis(d.connect_timeout_ms));
+        // Session deadlines (server side): no statement, lock wait or open transaction of the
+        // service can pin a connection indefinitely.
+        let mut options = pg.get_options().unwrap_or("").to_owned();
+        for (name, ms) in [
+            ("statement_timeout", d.statement_timeout_ms),
+            ("lock_timeout", d.lock_timeout_ms),
+            (
+                "idle_in_transaction_session_timeout",
+                d.idle_in_transaction_timeout_ms,
+            ),
+        ] {
+            if !options.is_empty() {
+                options.push(' ');
+            }
+            options.push_str(&format!("-c {name}={ms}"));
+        }
+        pg.options(options);
         Ok(pg)
+    }
+
+    /// Pool and TLS settings of the database connection (`database.tls`, `database.ca_file`,
+    /// pool timeouts) for `pg`, the configuration of [`Self::database_config`].
+    pub fn database_connect_options(
+        &self,
+        pg: &deadpool_postgres::tokio_postgres::Config,
+    ) -> ConfigResult<sec_state::PgConnectOptions> {
+        use deadpool_postgres::tokio_postgres::config::{Host, SslMode};
+        let d = &self.database;
+        let mut o = sec_state::PgConnectOptions::new(d.pool_size);
+        o.wait_timeout = std::time::Duration::from_millis(d.pool_wait_timeout_ms);
+        o.create_timeout = std::time::Duration::from_millis(d.connect_timeout_ms);
+        let local = !pg.get_hosts().is_empty()
+            && pg.get_hosts().iter().all(|h| match h {
+                Host::Tcp(name) => sec_qdrant_adapter::is_loopback_host(name),
+                #[cfg(unix)]
+                Host::Unix(_) => true,
+            });
+        let tls = match d.tls {
+            DbTlsMode::Disable => false,
+            DbTlsMode::VerifyFull => true,
+            DbTlsMode::Auto => !local || pg.get_ssl_mode() == SslMode::Require,
+        };
+        if tls {
+            let ca = match &d.ca_file {
+                Some(p) => Some(read_ca_file(p)?),
+                None => None,
+            };
+            o.tls = Some(
+                sec_state::pg::tls::PgTls::verify_full(ca.as_deref())
+                    .map_err(|e| cfg_err(format!("database.ca_file: {e}")))?,
+            );
+        }
+        Ok(o)
     }
 }
 
@@ -696,19 +898,53 @@ pub(crate) fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Read a secret file after checking it is a regular file with owner-only permissions
-/// (0600 or 0400). The content is returned zeroizing; it is never logged.
+/// Largest CA bundle the service reads.
+pub const MAX_CA_FILE_BYTES: u64 = 1 << 20;
+
+/// Read a PEM CA bundle (public material: no permission checks, bounded size).
+pub fn read_ca_file(path: &Path) -> ConfigResult<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)
+        .map_err(|_| cfg_err(format!("cannot open CA file {}", path.display())))?;
+    let mut out = Vec::new();
+    f.take(MAX_CA_FILE_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| cfg_err(format!("cannot read CA file {}", path.display())))?;
+    if out.len() as u64 > MAX_CA_FILE_BYTES {
+        return Err(cfg_err(format!("CA file {} is too large", path.display())));
+    }
+    Ok(out)
+}
+
+/// Largest secret file the service reads (keys, tokens, passwords are far smaller).
+pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read a secret file: opened once without following a symlink (`O_NOFOLLOW`, and
+/// `O_NONBLOCK` so a FIFO cannot stall startup), then the **open descriptor** is checked
+/// (`fstat`): a regular file, mode 0600 or 0400, owned by the service's effective user or
+/// root, at most [`MAX_SECRET_FILE_BYTES`]. The content is read from that descriptor (no
+/// second lookup by name), returned zeroizing and never logged.
 pub fn read_secret_file(path: &Path) -> ConfigResult<Zeroizing<Vec<u8>>> {
-    check_secret_permissions(path)?;
-    let bytes = fs_err::read(path)
-        .map_err(|_| cfg_err(format!("cannot read secret file {}", path.display())))?;
-    Ok(Zeroizing::new(bytes))
+    read_secret_file_bounded(path, MAX_SECRET_FILE_BYTES)
 }
 
 #[cfg(unix)]
-fn check_secret_permissions(path: &Path) -> ConfigResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::symlink_metadata(path)
+fn read_secret_file_bounded(path: &Path, max: u64) -> ConfigResult<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                cfg_err(format!("secret file {} is a symbolic link", path.display()))
+            } else {
+                cfg_err(format!("cannot open secret file {}", path.display()))
+            }
+        })?;
+    let meta = file
+        .metadata()
         .map_err(|_| cfg_err(format!("cannot stat secret file {}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(cfg_err(format!(
@@ -723,11 +959,34 @@ fn check_secret_permissions(path: &Path) -> ConfigResult<()> {
             path.display()
         )));
     }
-    Ok(())
+    let euid = rustix::process::geteuid().as_raw();
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err(cfg_err(format!(
+            "secret file {} must be owned by the service user or root",
+            path.display()
+        )));
+    }
+    if meta.len() > max {
+        return Err(cfg_err(format!(
+            "secret file {} is too large",
+            path.display()
+        )));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| cfg_err(format!("cannot read secret file {}", path.display())))?;
+    if bytes.len() as u64 > max {
+        return Err(cfg_err(format!(
+            "secret file {} is too large",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 #[cfg(not(unix))]
-fn check_secret_permissions(_path: &Path) -> ConfigResult<()> {
+fn read_secret_file_bounded(_path: &Path, _max: u64) -> ConfigResult<Zeroizing<Vec<u8>>> {
     Err(cfg_err(
         "secret file permission checks need a Unix platform",
     ))
@@ -776,6 +1035,117 @@ backend = "mem"
 key_id = "svc-1"
 signing_key_file = "/nonexistent"
 "#;
+
+    fn pg_config(url: &str, extra: &str) -> Config {
+        let text = MIN.replace(
+            "backend = \"mem\"",
+            &format!("backend = \"postgres\"\nurl = {url:?}\n{extra}"),
+        );
+        Config::from_toml_str(&text).unwrap()
+    }
+
+    /// `database.tls = "auto"` uses verifying TLS for every non-loopback host (and when the
+    /// URL asks for `sslmode=require`); `disable` is the explicit plaintext opt-in.
+    #[test]
+    fn database_tls_mode_resolution() {
+        let tls = |url: &str, extra: &str| {
+            let c = pg_config(url, extra);
+            let pg = c.database_config().unwrap();
+            c.database_connect_options(&pg).unwrap().tls.is_some()
+        };
+        assert!(!tls("postgres://u@127.0.0.1/db", ""));
+        assert!(!tls("postgres://u@localhost/db", ""));
+        assert!(!tls("postgres://u@[::1]/db", ""));
+        assert!(!tls("host=/run/postgresql user=u dbname=db", ""));
+        assert!(tls("postgres://u@db.internal/db", ""));
+        assert!(tls("postgres://u@10.1.2.3/db", ""));
+        assert!(tls("postgres://u@127.0.0.1/db?sslmode=require", ""));
+        assert!(tls("postgres://u@127.0.0.1/db", "tls = \"verify_full\""));
+        assert!(!tls("postgres://u@db.internal/db", "tls = \"disable\""));
+        let c = pg_config(
+            "postgres://u@db.internal/db",
+            "ca_file = \"/nonexistent/ca.pem\"",
+        );
+        let pg = c.database_config().unwrap();
+        assert!(c.database_connect_options(&pg).is_err());
+        // Session deadlines go into the startup options.
+        let opts = pg.get_options().unwrap();
+        assert!(opts.contains("-c statement_timeout=60000"), "{opts}");
+        assert!(opts.contains("-c lock_timeout=20000"), "{opts}");
+        assert!(
+            opts.contains("-c idle_in_transaction_session_timeout=60000"),
+            "{opts}"
+        );
+    }
+
+    /// Plaintext `http` to Qdrant is accepted only for loopback hosts unless explicitly
+    /// allowed.
+    #[test]
+    fn qdrant_plaintext_needs_loopback_or_opt_in() {
+        let q = |url: &str, extra: &str| {
+            Config::from_toml_str(&format!("{MIN}[qdrant]\nurl = {url:?}\n{extra}\n"))
+        };
+        q("http://127.0.0.1:6333", "").unwrap();
+        q("https://qdrant.internal:6333", "").unwrap();
+        assert!(q("http://qdrant.internal:6333", "").is_err());
+        q("http://qdrant.internal:6333", "allow_insecure_http = true").unwrap();
+    }
+
+    #[test]
+    fn tenant_shares_default_to_three_quarters() {
+        let l = LimitsConfig::default();
+        assert_eq!(l.tenant_concurrency(), 192);
+        assert_eq!(l.max_replay_entries_per_tenant(), (1 << 20) - (1 << 18));
+        let l = LimitsConfig {
+            global_concurrency: 1,
+            ..LimitsConfig::default()
+        };
+        assert_eq!(l.tenant_concurrency(), 1);
+    }
+
+    /// Secret files are checked on the open descriptor: a symlink (even to a valid 0600 file),
+    /// a FIFO, a group-readable file or an oversized file is refused.
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_checks_the_opened_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("key");
+        std::fs::write(&good, "a".repeat(64)).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_file(&good).unwrap().len(), 64);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let e = read_secret_file(&link).unwrap_err();
+        assert!(e.0.contains("symbolic link"), "{}", e.0);
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let e = read_secret_file(&fifo).unwrap_err();
+        assert!(e.0.contains("regular file"), "{}", e.0);
+        let open = dir.path().join("open");
+        std::fs::write(&open, "x").unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_secret_file(&open).unwrap_err().0.contains("mode"));
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'x'; MAX_SECRET_FILE_BYTES as usize + 1]).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(&big).unwrap_err().0.contains("too large"));
+        // Owned by another (non-root) user: only checkable when running as root.
+        if rustix::process::geteuid().is_root() {
+            let other = dir.path().join("other");
+            std::fs::write(&other, "x").unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::chown(&other, Some(65534), Some(65534)).unwrap();
+            assert!(read_secret_file(&other).unwrap_err().0.contains("owned"));
+        }
+    }
 
     #[test]
     fn parses_minimal_and_rejects_unknown_fields() {

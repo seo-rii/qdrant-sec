@@ -555,6 +555,30 @@ async fn compat_passthrough_and_secure_query_against_qdrant() {
     // through the service.
     let (s, v) = call(&h, M::DELETE, &p(""), Some(TOK_ADMIN), None).await;
     assert_eq!(s, 200, "{v}");
+    // The audit entry names the operation class and a pseudonymous target (SHA-256 prefix of
+    // the namespaced Qdrant name), never the name itself.
+    let target = sec_service::audit::target_digest(&format!("{ns_a}{plain}"));
+    let audit_path = h.material.path("audit.log");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let hit = text.lines().any(|l| {
+            let v: Value = serde_json::from_str(l).unwrap_or(Value::Null);
+            v["operation"] == "compat.passthrough.delete_collection"
+                && v["subject"] == "admin-a"
+                && v["result"] == "OK"
+                && v["target"] == target.as_str()
+        });
+        if hit {
+            assert!(!text.contains(&plain), "the audit log names no collection");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "audit entry: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (s, v) = h.delete(&coll_path(&docs, ""), TOK_ADMIN).await;
     assert_eq!(s, 200, "{v}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);

@@ -20,7 +20,10 @@ use sec_protocol::b64;
 use sec_protocol::ids::*;
 use sec_protocol::profile::{Operation, Profile};
 use sec_protocol::request::{OperationStatus, Receipt};
-use sec_protocol::wire::{SessionGrant, SessionKind};
+use sec_protocol::wire::{
+    CkksCiphertextWire, PublicFields, PublicValue, RecordWrite, SessionGrant, SessionKind,
+    record_signing_message,
+};
 use sec_protocol::{Digest32, sha256};
 use uuid::Uuid;
 
@@ -202,6 +205,42 @@ fn vectors() -> BTreeMap<String, String> {
         checkpoint_commitment: Some(Digest32([2; 32])),
         committed_at_unix_ms: 3,
     };
+    // Owner record signature (client-produced records; long-lived: verified again on export
+    // import and migration).
+    let owner = SigningKey::from_seed(&[0x31; 32]).unwrap();
+    let tenant_a = TenantId::new("tenant-a").unwrap();
+    let mut public = PublicFields::new();
+    public.insert(
+        FieldPath::new("category").unwrap(),
+        PublicValue::Keyword("x".into()),
+    );
+    let record = RecordWrite {
+        logical_id: LogicalId::new("doc-1").unwrap(),
+        vector: None,
+        protected: None,
+        public,
+        ckks: Some(CkksCiphertextWire {
+            context_digest: Digest32([0x0f; 32]),
+            ciphertext: vec![1, 2, 3, 4],
+        }),
+        client_payload: None,
+        signature: None,
+        owner_version: None,
+    };
+    let scope = sign::RecordScope {
+        tenant: &tenant_a,
+        collection: &coll(),
+        incarnation: &inc(),
+    };
+    put(
+        "sign.record.message",
+        &record_signing_message(&tenant_a, &coll(), &inc(), &record),
+    );
+    put(
+        "sign.record.signature",
+        &sign::sign_record(&owner, &kid("tenant-a/owner-v1"), scope, &record).bytes,
+    );
+    put("sign.record.public_key", owner.verifying_key().as_bytes());
     put("sign.receipt.message", &sign::receipt_message(&receipt));
     put(
         "sign.receipt.signature",

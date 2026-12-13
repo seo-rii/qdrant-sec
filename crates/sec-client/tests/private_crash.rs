@@ -30,6 +30,10 @@ struct Env {
 
 impl Env {
     async fn start(pg: bool) -> Option<Env> {
+        Self::start_with(pg, PrivateFixture::new(false)).await
+    }
+
+    async fn start_with(pg: bool, f: PrivateFixture) -> Option<Env> {
         let h = Harness::start(Options {
             store: if pg {
                 StoreChoice::Pg
@@ -40,7 +44,6 @@ impl Env {
         })
         .await?;
         let proxy = FaultProxy::start(&h.base).await;
-        let f = PrivateFixture::new(false);
         drop(f.create_and_build(h.client(), TTL_MS).await);
         Some(Env { h, proxy, f })
     }
@@ -336,11 +339,62 @@ async fn journal_lost(env: &Env) {
     let r = pc.abandon_unresolved().await.expect("abandon");
     assert_eq!(r.abandoned, 1);
     assert_eq!(r.status, sec_protocol::wire::CollectionStatus::Active);
-    assert_eq!(env.revision().await, r0, "abandon commits nothing");
+    // The service reports the window the lost operation recorded, and the client refreshes
+    // its leaves (one search-shaped commit without results) before the next search.
+    assert_eq!(r.revealed_windows.len(), 1);
+    assert_eq!(env.revision().await, r0 + 1, "one refresh commit");
+    assert!(!pc.recovery_pending());
     env.check_search(&mut pc, 3).await;
-    assert_eq!(env.revision().await, r0 + 1);
+    assert_eq!(env.revision().await, r0 + 2);
 }
 both_stores!(journal_lost, crash_journal_lost_mem, crash_journal_lost_pg);
+
+// ---------------------------------------------------------------------------------------------
+// Writeback over the manifest limit: every recovery fails the same way after its reads, and
+// `abandon_unresolved` abandons it anyway (it used to return the recovery error forever).
+// ---------------------------------------------------------------------------------------------
+
+async fn writeback_limit(pg: bool) {
+    let Some(env) = Env::start_with(pg, PrivateFixture::with_writeback_buckets(20, 8)).await else {
+        return;
+    };
+    let r0 = env.revision().await;
+    let mut pc = env.open().await.expect("open");
+    let e = pc
+        .search(&env.f.vector(2), 3)
+        .await
+        .expect_err("over the limit");
+    assert_eq!(e.code, ErrorCode::LimitExceeded, "{e:?}");
+    assert!(pc.recovery_pending());
+    // Recovery waits for the search session's lease, then replays into the same failure.
+    env.h.clock.advance(TTL_MS + 1_000);
+    let e = pc.recover().await.expect_err("deterministic replay");
+    assert_eq!(e.code, ErrorCode::LimitExceeded);
+    // The replay in this call fails the same way; the recovery session it (or the replay
+    // above) left open is abandoned together with the operation.
+    let r = pc.abandon_unresolved().await.expect("abandon");
+    assert!(r.abandoned >= 1);
+    assert!(!r.revealed_windows.is_empty());
+    assert!(!pc.recovery_pending());
+    // Every refresh fits the limit (the service checks it too); more than one was needed.
+    assert!(env.revision().await >= r0 + 2, "refreshes in chunks");
+    drop(pc);
+    // A restart finds nothing to recover.
+    let mut pc = env.open().await.expect("reopen");
+    assert!(!pc.recovery_pending());
+    assert!(pc.take_recovered().is_none());
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writeback_limit_abandon_mem() {
+    writeback_limit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writeback_limit_abandon_pg() {
+    writeback_limit(true).await;
+}
 
 // ---------------------------------------------------------------------------------------------
 // After prepare: the commit (staged in chunks) never reached the server.

@@ -9,15 +9,21 @@
 #   tools/build-openfhe-worker.sh  builds from [openfhe] (tag, commit, cmake_flags) and checks
 #                                  the result against [openfhe.reference_build]
 #   tools/dev/qdrant.sh            downloads and verifies [qdrant]
-#   .github/workflows/ci.yml       uses [postgres].image (digest pinned)
+#   .github/workflows/ci.yml       uses [postgres].image (digest pinned), the Rust toolchains and
+#                                  actions pinned by commit
+#   deploy/docker/Dockerfile       uses [container] (base image, rustup, Rust toolchain) and builds
+#                                  the worker from [openfhe] with LOCK_STRICT=1
+#   deploy/compose/compose.yaml    uses [postgres].image and [qdrant].image
 #   tools/lock.py check            fails when any of them drifts from this file (run in CI)
 #
-# Binary digests depend on the toolchain: a C++ build is not bit-reproducible across compiler
-# versions. [openfhe.reference_build] holds the digests of the reference build on the recorded
-# toolchain; tools/build-openfhe-worker.sh warns on a mismatch and fails with LOCK_STRICT=1.
-# Deployments must pin the digest of the worker they actually ship (`ckks.worker_sha256`) and
-# should record it, with the library digests from target/openfhe-worker/build-record.json, in
-# their own deployment manifest.
+# Reproducibility: OpenFHE is built as a static library with the options below and linked into
+# the worker, and tools/build-openfhe-worker.sh remaps every build path (-ffile-prefix-map), so
+# the worker has no RUNPATH and embeds no build or install directory. On the recorded toolchain
+# the same commit and options give the same digests in any directory (verified by building twice
+# in unrelated directories). A different compiler version gives different digests; the build
+# script warns on a mismatch and fails with LOCK_STRICT=1. Verification procedure:
+# docs/CRYPTO_PROFILES.md §10. Deployments pin the digest of the worker they actually ship
+# (`ckks.worker_sha256`) and keep target/openfhe-worker/build-record.json with it.
 
 lock_version = 1
 
@@ -25,11 +31,13 @@ lock_version = 1
 repo = "https://github.com/openfheorg/openfhe-development.git"
 tag = "v1.6.1"
 commit = "b59e1f291965f14fbee5172cd83a20f5b856204f"
-# Single-threaded library (the worker pool provides concurrency); no tests/examples/benchmarks.
+# Static, single-threaded library (the worker pool provides concurrency) linked into the worker;
+# no tests/examples/benchmarks. tools/build-openfhe-worker.sh adds only -ffile-prefix-map.
 cmake_flags = [
   "-DCMAKE_BUILD_TYPE=Release",
-  "-DBUILD_SHARED=ON",
-  "-DBUILD_STATIC=OFF",
+  "-DBUILD_SHARED=OFF",
+  "-DBUILD_STATIC=ON",
+  "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
   "-DBUILD_UNITTESTS=OFF",
   "-DBUILD_EXAMPLES=OFF",
   "-DBUILD_BENCHMARKS=OFF",
@@ -42,10 +50,11 @@ cmake_flags = [
 
 [openfhe.reference_build]
 toolchain = "g++ 13.3.0 (Ubuntu 24.04), cmake 3.28.3, x86_64"
-libOPENFHEcore = "af4382d293d7d7bfd2f71eb4a147bd9b5e79ce0ed02cfcef91a38ffcc3392e92"
-libOPENFHEpke = "2f7b27f65f34bae931a74ff83f8d820bc3230ebb076a3b502990284145873033"
-libOPENFHEbinfhe = "7a2e9fcf5e4b33c7b46f772033a11cc07b9232bd83c91e9546796ffa8a324f75"
-worker = "1138eadf2a7196db29fbafe466e3d8d56f8e882a700b45a7ef31c378c00cfdc6"
+# Static archives lib<name>_static.a as installed, and the worker that links them.
+libOPENFHEcore = "1cdd214f193932e3fa2a6837f36cead2a521dcf0a554d539116029e247d53192"
+libOPENFHEpke = "ea1cc74d192906c37b6e61a7ae6acfaed9e4e286d4bbc44bf09452495de6d667"
+libOPENFHEbinfhe = "636b3de2867ab1fc31987d5f28b7b3d5658f539fda416f5aef8ea113f343b7e3"
+worker = "058c747d1de0700067fde4158f7af89cb014c6e71cc73b3ac291868480dbf7f0"
 
 [qdrant]
 version = "v1.20.2"
@@ -53,9 +62,22 @@ commit = "23065a0bf6857c3e5da45f6c8939cc746cc0580e"
 asset = "qdrant-x86_64-unknown-linux-musl.tar.gz"
 tgz_sha256 = "7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"
 bin_sha256 = "315342e8f783935932e8672c06fcc1a13903c819a82f1263765c3f00a831d893"
+# Official image of the same release (multi-arch index digest), used by the compose example.
+image = "qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac"
 
 [postgres]
 # Multi-arch index digest of postgres:18 as validated (PG_VERSION 18.7-1.pgdg13+5, amd64
 # manifest sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3).
 image = "postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 version = "18.7"
+
+[container]
+# Build and runtime base of deploy/docker/Dockerfile (multi-arch index digest). Its g++ 13.3 and
+# cmake 3.28 are the [openfhe.reference_build] toolchain, so the image ships the reference worker.
+base_image = "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+rustup_version = "1.29.3"
+# sha256 of https://static.rust-lang.org/rustup/archive/<rustup_version>/x86_64-unknown-linux-gnu/rustup-init
+rustup_init_sha256 = "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+# Toolchain for release builds (image) and the CI lint/test jobs. The MSRV (Cargo.toml
+# rust-version) is checked by its own CI job.
+rust_toolchain = "1.97.0"

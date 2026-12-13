@@ -325,7 +325,8 @@ async fn managed_flow(h: &Harness, qdrant: Option<&QdrantEnv>) {
         .get_export(&cid, &export.manifest.manifest.export_id)
         .await
         .expect("export status");
-    assert!(!status.status.is_null());
+    assert_eq!(status.status, sec_client::views::ExportState::Completed);
+    assert_eq!(status.export_id, export.manifest.manifest.export_id);
 
     // A tampered export manifest is rejected by the verifier.
     let mut tampered = export.manifest.clone();

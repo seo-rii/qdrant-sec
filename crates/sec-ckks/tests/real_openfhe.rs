@@ -543,6 +543,104 @@ async fn worker_enforces_plan_binding() {
     assert!((s[0] - 0.15).abs() < MAX_ABS_ERROR);
 }
 
+/// Fields of the serialized object are attacker-chosen: a ciphertext whose polynomial
+/// coefficients are not reduced modulo the tower modulus is refused before evaluation (it used
+/// to be evaluated and decrypted).
+#[tokio::test]
+async fn unreduced_ciphertext_coefficients_are_rejected() {
+    let Some(worker) = worker_path() else { return };
+    let keys = keys(&worker, N8192);
+    let b = backend(&worker, &keys.dir).await;
+    let info = b.context_info().await.unwrap();
+    let cts = b.encrypt(&[vec![0.5, 0.5], vec![0.1, 0.2]]).await.unwrap();
+    let q = cts[0].as_slice();
+    // The coefficient arrays make up nearly all of the bytes: 8 bytes of 0xff in the middle
+    // cover the top byte of some 64-bit coefficient, which is then >= 2^63 > every modulus.
+    let mut bad = cts[1].clone();
+    let mid = bad.len() / 2;
+    bad[mid..mid + 8].fill(0xff);
+    let pool = b.pool();
+    let spawned = pool.stats().spawned;
+    let e = send_raw(pool, plan(&info, q, 1, true), q, vec![bad.as_slice()])
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
+    assert_eq!(pool.stats().spawned, spawned, "rejected without a crash");
+    let s = b
+        .score_batch(&plan(&info, q, 1, true), q, &[cts[1].as_slice()])
+        .await
+        .unwrap();
+    assert!((s[0] - 0.15).abs() < MAX_ABS_ERROR);
+}
+
+/// After loading its keys the worker can no longer open files, create sockets or execute
+/// programs (Landlock and seccomp; SECURITY_MODEL §4).
+#[test]
+fn worker_confines_itself_after_load() {
+    let Some(worker) = worker_path() else { return };
+    let out = std::process::Command::new(&worker)
+        .arg("confinement-selftest")
+        .env_clear()
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}");
+    for probe in ["open", "opendir", "socket", "unix_socket", "exec"] {
+        assert!(
+            text.lines().any(|l| l == format!("{probe}=denied")),
+            "{probe} not denied: {text}"
+        );
+    }
+    assert!(text.contains("seccomp=on"), "{text}");
+    assert!(out.status.success(), "{text}");
+}
+
+/// The key directory holding the secret key must not be accessible by group/other.
+#[tokio::test]
+async fn key_directory_must_be_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(worker) = worker_path() else { return };
+    let keys = keygen(&worker, N8192);
+    std::fs::set_permissions(&keys.dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let r = async {
+        let pool = Arc::new(WorkerPool::start(pool_config(&worker, &keys.dir)).await?);
+        OpenFheWorkerBackend::connect(pool, None).await
+    }
+    .await;
+    assert!(r.is_err(), "a group-accessible key directory was accepted");
+    std::fs::set_permissions(&keys.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pool = Arc::new(
+        WorkerPool::start(pool_config(&worker, &keys.dir))
+            .await
+            .unwrap(),
+    );
+    OpenFheWorkerBackend::connect(pool, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn keygen_tightens_an_existing_directory_to_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(worker) = worker_path() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("keys");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(&worker)
+        .args(["keygen", "--profile", N8192, "--key-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "keygen into an existing 0755 directory failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "keygen left the key directory at {mode:o}");
+    let pool = Arc::new(WorkerPool::start(pool_config(&worker, &dir)).await.unwrap());
+    OpenFheWorkerBackend::connect(pool, None).await.unwrap();
+}
+
 #[tokio::test]
 async fn ciphertexts_from_another_key_set_are_rejected() {
     let Some(worker) = worker_path() else { return };

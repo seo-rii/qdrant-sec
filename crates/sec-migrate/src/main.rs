@@ -5,30 +5,38 @@
 //! qdrant-sec-migrate verify    --descriptor D SOURCE [--trust T] [--keyring K --worker-auth A]
 //! qdrant-sec-migrate run       --descriptor D SOURCE --plan P --owner-keys O --certificate-out C
 //!                              [--trust T] [--keyring K --worker-auth A] [--plaintext S]
-//!                              [--ckks-worker W --ckks-work-dir DIR]
+//!                              [--ckks-worker W --ckks-key-dir DIR]
 //! qdrant-sec-migrate check-certificate --certificate C --owner-key KEY.json
-//!                              [--online] [--descriptor D SOURCE]
+//!                              [--online] [--descriptor D SOURCE] [--plaintext S]
 //! ```
 //!
 //! The destination service is reached with `SEC_URL`, `SEC_TOKEN`, `SEC_AUTHORITY_KEY` (see
-//! `SecClientBuilder::from_env`). Key, keyring and plaintext files must be mode `0600`.
+//! `SecClientBuilder::from_env`). Key, keyring and plaintext files must be mode `0600` files
+//! of the current user in a directory that group/other cannot write.
+//!
+//! client_ckks_storage uses the owner's own CKKS key directory (`openfhe-ckks-worker keygen`
+//! on the owner's machine; only its public material is read), never a service context.
+//! With `--legacy-url`, the source is read again after the validation and the certificate is
+//! only written when it did not change.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
-use sec_client::{LocalCkksEncryptor, OwnerKeys, SecClient, SecClientBuilder};
-use sec_migrate::certificate::{MigrationCertificate, verify_certificate};
+use sec_client::{ClientCkksContext, LocalCkksEncryptor, OwnerKeys, SecClient, SecClientBuilder};
+use sec_migrate::certificate::{
+    MigrationCertificate, verify_certificate, verify_certificate_plaintext,
+};
 use sec_migrate::descriptor::LegacyCollectionDescriptor;
 use sec_migrate::extract::ExtractInputs;
 use sec_migrate::inventory::{InventoryReport, inventory};
 use sec_migrate::keys::{
-    LegacyKeyring, LegacyTrust, TrustedMigrationWorker, WorkerAuthorization, check_private_file,
+    LegacyKeyring, LegacyTrust, TrustedMigrationWorker, WorkerAuthorization, read_private_file,
 };
 use sec_migrate::owner::{CkksEncrypt, PlaintextSource};
 use sec_migrate::plan::DestinationPlan;
-use sec_migrate::run::{MigrationRequest, migrate, verify_source};
+use sec_migrate::run::{MigrationRequest, SourceRecheck, migrate, verify_source};
 use sec_migrate::scroll::{
     DEFAULT_PAGE_SIZE, FileScrollSource, HttpScrollSource, LegacySnapshot, ScrollSource,
     read_snapshot,
@@ -79,12 +87,13 @@ enum Cmd {
         owner_keys: PathBuf,
         #[arg(long)]
         certificate_out: PathBuf,
-        /// OpenFHE worker (client_ckks_storage: local encryption under the destination context).
+        /// OpenFHE worker (client_ckks_storage: local encryption under the owner's context).
         #[arg(long, env = "SEC_OPENFHE_WORKER")]
         ckks_worker: Option<PathBuf>,
-        /// New directory for the destination's public CKKS material.
+        /// The owner's own CKKS key directory (client_ckks_storage; public material only is
+        /// read; the service never holds its secret key).
         #[arg(long)]
-        ckks_work_dir: Option<PathBuf>,
+        ckks_key_dir: Option<PathBuf>,
     },
     /// Verify a migration certificate.
     CheckCertificate {
@@ -98,6 +107,9 @@ enum Cmd {
         online: bool,
         #[command(flatten)]
         src: OptSourceArgs,
+        /// Owner-attested certificates: the plaintext export to compare with its digest.
+        #[arg(long)]
+        plaintext: Option<PathBuf>,
     },
 }
 
@@ -184,18 +196,23 @@ async fn snapshot(
         (true, Some(u)) => {
             let key = match key_file {
                 Some(p) => {
-                    check_private_file(p)?;
-                    let k = fs_err::read_to_string(p)
-                        .map_err(|_| e(ErrorCode::NotFound, "cannot read the legacy API key"))?;
+                    let raw = read_private_file(p, 64 * 1024)?;
+                    let k = std::str::from_utf8(&raw).map_err(|_| {
+                        e(
+                            ErrorCode::InvalidArgument,
+                            "the legacy API key is not UTF-8",
+                        )
+                    })?;
                     Some(k.trim().to_owned())
                 }
                 None => None,
             };
-            Box::new(HttpScrollSource::new(
+            Box::new(HttpScrollSource::with_transport(
                 u,
                 descriptor.name.clone(),
                 key,
                 page_size,
+                &sec_migrate::scroll::ScrollTransport::from_env()?,
             )?)
         }
         _ => {
@@ -270,6 +287,28 @@ impl Legacy {
     }
 }
 
+/// Reads a live legacy source again (`--legacy-url`).
+struct LiveRecheck<'a> {
+    src: &'a SourceArgs,
+    descriptor: &'a LegacyCollectionDescriptor,
+}
+
+#[async_trait::async_trait]
+impl SourceRecheck for LiveRecheck<'_> {
+    async fn source_digest(&self) -> Result<sec_protocol::Digest32> {
+        let s = snapshot(
+            self.descriptor,
+            &self.src.scroll_files,
+            self.src.legacy_url.as_deref(),
+            self.src.legacy_api_key_file.as_deref(),
+            self.src.page_size,
+            self.src.max_points,
+        )
+        .await?;
+        Ok(s.source_digest())
+    }
+}
+
 fn client() -> Result<SecClient> {
     SecClientBuilder::from_env()?.build()
 }
@@ -314,7 +353,7 @@ async fn run(cli: Cli) -> Result<i32> {
             owner_keys,
             certificate_out,
             ckks_worker,
-            ckks_work_dir,
+            ckks_key_dir,
         } => {
             let (d, snap) = load_source(&src).await?;
             let l = Legacy::load(&legacy)?;
@@ -322,30 +361,24 @@ async fn run(cli: Cli) -> Result<i32> {
             let owner = Arc::new(OwnerKeys::load(&owner_keys)?);
             let client = client()?;
             let mut encryptor: Option<LocalCkksEncryptor> = None;
-            if let (Some(w), Some(dir), Some(profile)) =
-                (&ckks_worker, &ckks_work_dir, plan.ckks_profile.as_deref())
-            {
-                let caps = client.capabilities().await?;
-                let info = caps.ckks_profile(profile).ok_or_else(|| {
+            let mut client_ctx: Option<ClientCkksContext> = None;
+            if let Some(dir) = &ckks_key_dir {
+                let w = ckks_worker.as_ref().ok_or_else(|| {
                     e(
-                        ErrorCode::ContextMismatch,
-                        "destination has no such CKKS profile",
+                        ErrorCode::InvalidArgument,
+                        "--ckks-key-dir needs --ckks-worker",
                     )
                 })?;
-                let public = client.ckks_public(&info.context_digest).await?;
+                let cc = ClientCkksContext::load(dir)?;
                 let sha = sec_client::ckks::sha256_file(w)?;
-                encryptor = Some(
-                    LocalCkksEncryptor::from_public_material(
-                        w,
-                        sha,
-                        dir,
-                        profile,
-                        &public,
-                        info.context_digest,
-                    )
-                    .await?,
-                );
+                encryptor =
+                    Some(LocalCkksEncryptor::start(w, sha, dir, Some(cc.context_digest())).await?);
+                client_ctx = Some(cc);
             }
+            let recheck = LiveRecheck {
+                src: &src,
+                descriptor: &d,
+            };
             let out = migrate(MigrationRequest {
                 snapshot: &snap,
                 descriptor: &d,
@@ -354,6 +387,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 client: &client,
                 owner,
                 ckks_encryptor: encryptor.as_ref().map(|x| x as &dyn CkksEncrypt),
+                client_ckks_context: client_ctx.as_ref(),
+                source_recheck: src
+                    .legacy_url
+                    .is_some()
+                    .then_some(&recheck as &dyn SourceRecheck),
                 now_unix_ms: now_ms(),
             })
             .await;
@@ -367,6 +405,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 "destination_collection_id": out.imported.manifest.manifest.collection_id,
                 "destination_incarnation_id": out.imported.manifest.manifest.incarnation_id,
                 "profile": out.imported.manifest.manifest.profile,
+                "trust_basis": out.certificate.body.source.trust_basis,
+                "source_rechecked": out.certificate.body.source.source_rechecked,
                 "verification": out.verification,
                 "validation": out.validation,
             });
@@ -378,6 +418,7 @@ async fn run(cli: Cli) -> Result<i32> {
             owner_key,
             online,
             src,
+            plaintext,
         } => {
             let cert = MigrationCertificate::load(&certificate)?;
             let key: SigningKeyRef = read_json(&owner_key, "owner key")?;
@@ -406,14 +447,36 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 None => None,
             };
-            match verify_certificate(
+            let checked = verify_certificate(
                 &cert,
                 &key,
                 view.as_ref(),
                 source.as_ref().map(|(d, s)| (s, d)),
-            ) {
+            )
+            .and_then(|()| match &plaintext {
+                Some(p) => verify_certificate_plaintext(&cert, &PlaintextSource::load(p)?),
+                None => Ok(()),
+            });
+            match checked {
                 Ok(()) => {
-                    println!("certificate valid");
+                    let s = &cert.body.source;
+                    let basis = serde_json::to_value(s.trust_basis)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    println!(
+                        "certificate valid (trust basis: {basis}{}; source freeze: {})",
+                        if plaintext.is_some() {
+                            ", plaintext export matches"
+                        } else {
+                            ""
+                        },
+                        if s.source_rechecked {
+                            "rechecked unchanged"
+                        } else {
+                            "operator-asserted"
+                        }
+                    );
                     Ok(0)
                 }
                 Err(err) => {

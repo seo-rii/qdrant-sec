@@ -1,0 +1,6 @@
+target/
+.dev/
+.git/
+**/*.swp
+deploy/compose/secrets/
+**/__pycache__/

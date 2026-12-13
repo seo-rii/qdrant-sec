@@ -6,11 +6,11 @@
 //! tenant, collection, operation).
 
 use sec_protocol::ids::{CollectionId, ExportId, RequestId, SessionId};
-use sec_protocol::profile::Operation;
+use sec_protocol::profile::{Operation, Profile};
 use sec_protocol::request::{OperationView, SignedReceipt, request_digest};
 use sec_protocol::wire::{
     AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest, CollectionView,
-    CreateCollectionRequest, CreateExportRequest, DeleteRecordsRequest, ExportResponse,
+    CreateCollectionRequest, CreateExportRequest, DeleteRecordsRequest, ExportItem, ExportResponse,
     GetRecordsRequest, GetRecordsResponse, ImportRequest, OpenSessionRequest, PrivateCommitRequest,
     ReadWindowRequest, ReadWindowResponse, SearchRequest, SearchResponse, SignedSessionGrant,
     StageBucketsRequest, StageBucketsResponse, WriteRecordsRequest, WriteResponse,
@@ -26,14 +26,27 @@ use crate::views::{
     CapabilitiesView, CkksPublicView, DeletedView, ExportStatusView, ImportView, RotateKeyView,
 };
 
-const API: &str = "/sec/v1";
+use sec_protocol::routes as r;
 
-fn coll(id: &CollectionId) -> String {
-    format!("{API}/collections/{id}")
+/// A collection route (`{collection_id}` filled).
+fn coll(template: &str, id: &CollectionId) -> String {
+    r::path(template, &[("collection_id", &id.to_string())])
 }
 
-fn session(c: &CollectionId, s: &SessionId) -> String {
-    format!("{API}/collections/{c}/private/sessions/{s}")
+/// A private session route (`{collection_id}` and `{session_id}` filled).
+fn session(template: &str, c: &CollectionId, s: &SessionId) -> String {
+    r::path(
+        template,
+        &[
+            ("collection_id", &c.to_string()),
+            ("session_id", &s.to_string()),
+        ],
+    )
+}
+
+/// An operation route (`{request_id}` filled).
+fn op_path(template: &str, request_id: &RequestId) -> String {
+    r::path(template, &[("request_id", request_id.as_str())])
 }
 
 /// The service answers a commit with `{"receipt": ...}`; a bare receipt is accepted too.
@@ -61,7 +74,7 @@ impl SecClient {
     /// `GET /capabilities`, with the served authority key checked against the pin. The first
     /// successful call fixes the [`Verifier`] for the lifetime of this client.
     pub async fn capabilities(&self) -> Result<CapabilitiesView> {
-        let p = PreparedRequest::new(Method::Get, format!("{API}/capabilities"), None, vec![]);
+        let p = PreparedRequest::new(Method::Get, r::CAPABILITIES.to_owned(), None, vec![]);
         let caps: CapabilitiesView = self.send_json(&p).await?;
         match self.cached_verifier() {
             Some(v) => {
@@ -93,7 +106,10 @@ impl SecClient {
     pub async fn ckks_public(&self, context_digest: &Digest32) -> Result<CkksPublicView> {
         let p = PreparedRequest::new(
             Method::Get,
-            format!("{API}/ckks/{}/public", context_digest.to_b64()),
+            r::path(
+                r::CKKS_PUBLIC,
+                &[("context_digest", &context_digest.to_b64())],
+            ),
             None,
             vec![],
         );
@@ -113,7 +129,7 @@ impl SecClient {
     pub async fn create_collection(&self, req: &CreateCollectionRequest) -> Result<CollectionView> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{API}/collections"),
+            r::COLLECTIONS.to_owned(),
             Some(req.request_id.clone()),
             req,
         )?;
@@ -133,7 +149,7 @@ impl SecClient {
 
     /// `GET /collections/{id}/manifest`, verified; refreshes the cached view.
     pub async fn get_collection(&self, id: &CollectionId) -> Result<CollectionView> {
-        let p = PreparedRequest::new(Method::Get, format!("{}/manifest", coll(id)), None, vec![]);
+        let p = PreparedRequest::new(Method::Get, coll(r::MANIFEST, id), None, vec![]);
         let v: CollectionView = self.send_json(&p).await?;
         self.verifier().await?.verify_collection_view(&v)?;
         if &v.manifest.manifest.collection_id != id {
@@ -173,7 +189,7 @@ impl SecClient {
     ) -> Result<DeletedView> {
         let p = PreparedRequest::new(
             Method::Delete,
-            format!("{}?request_id={}", coll(id), request_id),
+            format!("{}?request_id={}", coll(r::COLLECTION, id), request_id),
             Some(request_id.clone()),
             vec![],
         );
@@ -190,7 +206,7 @@ impl SecClient {
     pub fn prepare_write(&self, req: &WriteRecordsRequest) -> Result<PreparedRequest> {
         PreparedRequest::json(
             Method::Post,
-            format!("{}/records:write", coll(&req.meta.collection_id)),
+            coll(r::RECORDS_WRITE, &req.meta.collection_id),
             Some(req.meta.request_id.clone()),
             req,
         )
@@ -213,6 +229,19 @@ impl SecClient {
         let digest = request_digest(Operation::WriteRecords, &req.meta, &req.body_digest()?);
         self.check_write_receipt(&body.receipt, &req.meta, &digest, Operation::WriteRecords)
             .await?;
+        if let Some(anchor) = self.record_freshness()
+            && req.records.iter().any(|r| r.owner_version.is_some())
+        {
+            let view = self.collection(&req.meta.collection_id).await?;
+            if view.manifest.manifest.profile == Profile::ClientCkksStorage {
+                let written: Vec<_> = req
+                    .records
+                    .iter()
+                    .filter_map(|r| r.owner_version.map(|v| (r.logical_id.clone(), v)))
+                    .collect();
+                anchor.observe_written(&view.manifest.manifest, &written)?;
+            }
+        }
         self.forget_view(&req.meta.collection_id);
         Ok(body.receipt)
     }
@@ -220,7 +249,7 @@ impl SecClient {
     pub fn prepare_delete(&self, req: &DeleteRecordsRequest) -> Result<PreparedRequest> {
         PreparedRequest::json(
             Method::Post,
-            format!("{}/records:delete", coll(&req.meta.collection_id)),
+            coll(r::RECORDS_DELETE, &req.meta.collection_id),
             Some(req.meta.request_id.clone()),
             req,
         )
@@ -233,6 +262,12 @@ impl SecClient {
         let digest = request_digest(Operation::DeleteRecords, &req.meta, &req.body_digest());
         self.check_write_receipt(&body.receipt, &req.meta, &digest, Operation::DeleteRecords)
             .await?;
+        if let Some(anchor) = self.record_freshness() {
+            let view = self.collection(&req.meta.collection_id).await?;
+            if view.manifest.manifest.profile == Profile::ClientCkksStorage {
+                anchor.observe_deleted(&view.manifest.manifest, &req.ids)?;
+            }
+        }
         self.forget_view(&req.meta.collection_id);
         Ok(body.receipt)
     }
@@ -257,28 +292,91 @@ impl SecClient {
     }
 
     /// `POST /collections/{id}/records:get`.
+    ///
+    /// Every returned id was requested and appears once. For client_ckks_storage every record
+    /// is verified against the collection's verified manifest
+    /// ([`crate::records::verify_record_view`]: owner signature over the ciphertext digest,
+    /// payload envelope, public fields and owner version); with pinned owner keys
+    /// ([`crate::SecClientBuilder::owner_key`]) that manifest must be signed by one of them
+    /// (`SIGNATURE_INVALID`). With a [`crate::freshness::RecordFreshness`] anchor the manifest
+    /// must be the pinned one, and without an explicit `revision` the records are checked for
+    /// rollback and resurrection. Failures are `INTEGRITY_VIOLATION`.
     pub async fn get_records(
         &self,
         id: &CollectionId,
         req: &GetRecordsRequest,
     ) -> Result<GetRecordsResponse> {
-        let p =
-            PreparedRequest::json(Method::Post, format!("{}/records:get", coll(id)), None, req)?;
-        self.send_json(&p).await
+        let p = PreparedRequest::json(Method::Post, coll(r::RECORDS_GET, id), None, req)?;
+        let resp: GetRecordsResponse = self.send_json(&p).await?;
+        let requested: std::collections::BTreeSet<_> = req.ids.iter().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for lid in resp
+            .records
+            .iter()
+            .map(|r| &r.logical_id)
+            .chain(resp.missing.iter())
+        {
+            if !requested.contains(lid) || !seen.insert(lid) {
+                return Err(integrity(
+                    "records response does not match the requested ids",
+                ));
+            }
+        }
+        let view = self.collection(id).await?;
+        let m = &view.manifest.manifest;
+        if m.profile == Profile::ClientCkksStorage {
+            self.check_owner_manifest(&view.manifest).await?;
+            for r in &resp.records {
+                crate::records::verify_record_view(m, r)?;
+            }
+            if let Some(anchor) = self.record_freshness() {
+                match req.revision {
+                    None => anchor.check_read(m, &resp.records)?,
+                    // A past revision is not checked for freshness, but its records are
+                    // verified against the same manifest, so its pin applies.
+                    Some(_) => anchor.check_manifest(m)?,
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    /// client_ckks_storage: with pinned owner keys ([`crate::SecClientBuilder::owner_key`]),
+    /// the served manifest, which names the owner keys records are verified against, must be
+    /// signed by one of them. `SIGNATURE_INVALID` otherwise. No-op without pins.
+    pub(crate) async fn check_owner_manifest(
+        &self,
+        signed: &sec_protocol::manifest::SignedManifest,
+    ) -> Result<()> {
+        let pins = self.owner_pins();
+        if pins.is_empty() {
+            return Ok(());
+        }
+        let verifier = self.verifier().await?;
+        let mut last = None;
+        for pin in pins {
+            match verifier.verify_owner_manifest(signed, pin) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| integrity("no owner key is pinned")))
     }
 
     /// `POST /collections/{id}/search` (managed projection or trusted CKKS full scan).
     pub async fn search(&self, id: &CollectionId, req: &SearchRequest) -> Result<SearchResponse> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/search", coll(id)),
+            coll(r::SEARCH, id),
             Some(req.request_id.clone()),
             req,
         )?;
         self.send_json(&p).await
     }
 
-    /// `POST /collections/{id}/keys:rotate` (managed wrapping-key rotation).
+    /// `POST /collections/{id}/keys:rotate`: a managed data-key change, not a wrapping-key rewrap.
+    /// The service signs a new manifest at its newest configured key epoch, then re-seals the
+    /// protected fields still under an older epoch.
     pub async fn rotate_key(
         &self,
         id: &CollectionId,
@@ -287,7 +385,7 @@ impl SecClient {
         let body = serde_json::json!({ "request_id": request_id });
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/keys:rotate", coll(id)),
+            coll(r::KEYS_ROTATE, id),
             Some(request_id.clone()),
             &body,
         )?;
@@ -307,8 +405,8 @@ impl SecClient {
         collection: Option<&CollectionId>,
     ) -> Result<OperationView> {
         let path = match collection {
-            Some(c) => format!("{API}/operations/{request_id}?collection_id={c}"),
-            None => format!("{API}/operations/{request_id}"),
+            Some(c) => format!("{}?collection_id={c}", op_path(r::OPERATION, request_id)),
+            None => op_path(r::OPERATION, request_id),
         };
         let p = PreparedRequest::new(Method::Get, path, None, vec![]);
         let v: OperationView = self.send_json(&p).await?;
@@ -332,7 +430,7 @@ impl SecClient {
     ) -> Result<serde_json::Value> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{API}/operations/{request_id}/ack"),
+            op_path(r::OPERATION_ACK, request_id),
             Some(request_id.clone()),
             req,
         )?;
@@ -356,7 +454,7 @@ impl SecClient {
     ) -> Result<ExportResponse> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/exports", coll(id)),
+            coll(r::EXPORTS, id),
             Some(req.request_id.clone()),
             req,
         )?;
@@ -370,6 +468,27 @@ impl SecClient {
             return Err(integrity("export item count does not match its manifest"));
         }
         crate::verify::verify_export_content(&e)?;
+        let view = self.collection(id).await?;
+        let cm = &view.manifest.manifest;
+        if cm.profile == Profile::ClientCkksStorage {
+            if m.manifest_digest != cm.manifest_digest() {
+                return Err(integrity("export manifest names another manifest"));
+            }
+            self.check_owner_manifest(&view.manifest).await?;
+            let mut records = Vec::new();
+            for item in &e.items {
+                if let ExportItem::Record(r) = item {
+                    crate::records::verify_record_view(cm, r)?;
+                    records.push(r.clone());
+                }
+            }
+            if let Some(anchor) = self.record_freshness() {
+                match req.revision {
+                    None => anchor.check_read(cm, &records)?,
+                    Some(_) => anchor.check_manifest(cm)?,
+                }
+            }
+        }
         Ok(e)
     }
 
@@ -381,7 +500,10 @@ impl SecClient {
     ) -> Result<ExportStatusView> {
         let p = PreparedRequest::new(
             Method::Get,
-            format!("{API}/exports/{export_id}?collection_id={id}"),
+            format!(
+                "{}?collection_id={id}",
+                r::path(r::EXPORT, &[("export_id", &export_id.to_string())])
+            ),
             None,
             vec![],
         );
@@ -392,7 +514,7 @@ impl SecClient {
     pub async fn import(&self, req: &ImportRequest) -> Result<ImportView> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{API}/imports"),
+            r::IMPORTS.to_owned(),
             Some(req.request_id.clone()),
             req,
         )?;
@@ -419,7 +541,7 @@ impl SecClient {
     ) -> Result<SignedSessionGrant> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/private/sessions", coll(id)),
+            coll(r::PRIVATE_SESSIONS, id),
             Some(req.request_id.clone()),
             req,
         )?;
@@ -436,7 +558,7 @@ impl SecClient {
     ) -> Result<ReadWindowResponse> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/read", session(id, &req.session_id)),
+            session(r::PRIVATE_READ, id, &req.session_id),
             None,
             req,
         )?;
@@ -451,7 +573,7 @@ impl SecClient {
     ) -> Result<StageBucketsResponse> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/stage", session(id, &req.session_id)),
+            session(r::PRIVATE_STAGE, id, &req.session_id),
             None,
             req,
         )?;
@@ -466,7 +588,7 @@ impl SecClient {
     ) -> Result<PreparedRequest> {
         PreparedRequest::json(
             Method::Post,
-            format!("{}/commit", session(id, &req.binding.session_id)),
+            session(r::PRIVATE_COMMIT, id, &req.binding.session_id),
             Some(req.binding.request_id.clone()),
             req,
         )
@@ -495,7 +617,7 @@ impl SecClient {
     ) -> Result<()> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/abort", session(id, session_id)),
+            session(r::PRIVATE_ABORT, id, session_id),
             None,
             req,
         )?;
@@ -512,7 +634,7 @@ impl SecClient {
     ) -> Result<AbandonSessionResponse> {
         let p = PreparedRequest::json(
             Method::Post,
-            format!("{}/private/abandon", coll(id)),
+            coll(r::PRIVATE_ABANDON, id),
             Some(req.request_id.clone()),
             req,
         )?;

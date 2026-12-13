@@ -5,6 +5,13 @@
 //! signing key. [`verify_certificate`] checks the signature against a pinned owner key and,
 //! optionally, that the certificate names exactly a given destination state and legacy
 //! source (wrong collection, incarnation, context or checkpoint are refused).
+//!
+//! Format v2 states what binds the imported plaintext to the legacy data
+//! ([`TrustBasis`]): `legacy_decryption`, or `owner_attested_plaintext` with the digest of
+//! the owner's plaintext export ([`verify_certificate_plaintext`] recomputes it). A
+//! certificate never implies a decryption it did not perform. `source_frozen` is the
+//! operator's assertion; `source_rechecked` says that the source was read again after the
+//! validation and had not changed.
 
 use std::path::Path;
 
@@ -24,12 +31,12 @@ use crate::descriptor::LegacyCollectionDescriptor;
 use crate::error::{Result, err, fail, io, json};
 use crate::extract::{DroppedCounts, SourceDataset};
 use crate::inventory::{CollectionInventory, MigrationPath};
-use crate::owner::LegacyCheckpointRef;
+use crate::owner::{LegacyCheckpointRef, PlaintextSource, TrustBasis};
 use crate::scroll::LegacySnapshot;
 use crate::validate::ValidationReport;
 
-pub const CERTIFICATE_FORMAT: &str = "qdrant-sec-migrate/certificate/v1";
-pub const CERTIFICATE_VERSION: u32 = 1;
+pub const CERTIFICATE_FORMAT: &str = "qdrant-sec-migrate/certificate/v2";
+pub const CERTIFICATE_VERSION: u32 = 2;
 const MAX_CERTIFICATE_FILE: u64 = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +55,15 @@ pub struct SourceLineage {
     pub source_digest: Digest32,
     /// Private rebuilds: the verified legacy checkpoint the plaintext export was taken at.
     pub legacy_checkpoint: Option<LegacyCheckpointRef>,
+    /// The operator's assertion that the source takes no writes (descriptor).
     pub source_frozen: bool,
     pub dropped: DroppedCounts,
+    /// What binds the imported plaintext to the legacy ciphertexts.
+    pub trust_basis: TrustBasis,
+    /// `owner_attested_plaintext`: digest of the owner's plaintext export.
+    pub plaintext_digest: Option<Digest32>,
+    /// The source was read again after the validation and its digest had not changed.
+    pub source_rechecked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +156,11 @@ pub fn signing_message(b: &CertificateBody) -> Vec<u8> {
         .bool(s.source_frozen)
         .u64(s.dropped.blind_index_tokens)
         .u64(s.dropped.plain_fields)
+        .u8(s.trust_basis.tag())
+        .opt(s.plaintext_digest.as_ref(), |w, d| {
+            w.digest(d);
+        })
+        .bool(s.source_rechecked)
         // destination
         .str(d.tenant_id.as_str())
         .uuid(d.collection_id.as_uuid())
@@ -232,6 +251,9 @@ pub fn certificate_body(
             legacy_checkpoint: ds.legacy_checkpoint.clone(),
             source_frozen: descriptor.source_frozen,
             dropped: ds.dropped.clone(),
+            trust_basis: ds.trust_basis,
+            plaintext_digest: ds.plaintext_digest,
+            source_rechecked: false,
         },
         destination: DestinationState {
             tenant_id: m.tenant_id.clone(),
@@ -304,6 +326,7 @@ pub fn verify_certificate(
             "certificate signature is invalid",
         )
     })?;
+    check_trust_basis(&b.source)?;
     if b.digests.validation != b.validation.digest()
         || b.digests.records != b.validation.records_digest
         || !b.validation.ok()
@@ -365,6 +388,48 @@ pub fn verify_certificate(
     Ok(())
 }
 
+/// The trust basis must be consistent: owner-attested plaintext names its digest, a legacy
+/// decryption names none, and a private rebuild (the legacy ORAM is never decrypted) is
+/// always owner-attested.
+fn check_trust_basis(s: &SourceLineage) -> Result<()> {
+    let ok = match s.trust_basis {
+        TrustBasis::OwnerAttestedPlaintext => s.plaintext_digest.is_some(),
+        TrustBasis::LegacyDecryption => {
+            s.plaintext_digest.is_none() && s.migration_path != MigrationPath::PrivateRebuild
+        }
+    };
+    if !ok {
+        return fail(
+            ErrorCode::IntegrityViolation,
+            "certificate trust basis is inconsistent with its plaintext digest or migration path",
+        );
+    }
+    Ok(())
+}
+
+/// Check that an owner-attested certificate names exactly this plaintext export.
+pub fn verify_certificate_plaintext(
+    cert: &MigrationCertificate,
+    plaintext: &PlaintextSource,
+) -> Result<()> {
+    let s = &cert.body.source;
+    if s.trust_basis != TrustBasis::OwnerAttestedPlaintext {
+        return fail(
+            ErrorCode::PolicyMismatch,
+            "certificate is not based on an owner-attested plaintext export",
+        );
+    }
+    if plaintext.crypto_collection_id != s.crypto_collection_id
+        || s.plaintext_digest != Some(plaintext.digest())
+    {
+        return fail(
+            ErrorCode::IntegrityViolation,
+            "certificate names another plaintext export",
+        );
+    }
+    Ok(())
+}
+
 impl MigrationCertificate {
     pub fn to_json(&self) -> Result<Vec<u8>> {
         serde_json::to_vec_pretty(self).map_err(json("migration certificate"))
@@ -380,5 +445,103 @@ impl MigrationCertificate {
             return fail(ErrorCode::LimitExceeded, "certificate file too large");
         }
         Self::from_json(&fs_err::read(path).map_err(io)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use sec_protocol::ids::{IndexName, KeyId};
+    use sec_protocol::profile::SignatureAlgorithm;
+
+    use super::*;
+    use crate::validate::SearchCheck;
+
+    fn d(b: u8) -> Digest32 {
+        Digest32([b; 32])
+    }
+
+    /// The migration certificate message is long-lived (verified again long after the
+    /// migration): its canonical bytes are pinned.
+    #[test]
+    fn signing_message_is_pinned() {
+        let body = CertificateBody {
+            format: CERTIFICATE_FORMAT.to_owned(),
+            version: CERTIFICATE_VERSION,
+            source: SourceLineage {
+                source_label: "legacy-a".into(),
+                legacy_collection: "docs".into(),
+                crypto_collection_id: "c-1".into(),
+                migration_path: MigrationPath::PrivateRebuild,
+                providers: vec!["local".into()],
+                legacy_keys: vec!["local/k/rk/1".into()],
+                point_count: 3,
+                source_digest: d(1),
+                legacy_checkpoint: Some(LegacyCheckpointRef {
+                    hnsw_index_epoch: 4,
+                    hnsw_root_hash: "root".into(),
+                    result_index_epoch: Some(5),
+                    result_root_hash: None,
+                }),
+                source_frozen: true,
+                dropped: DroppedCounts {
+                    blind_index_tokens: 2,
+                    plain_fields: 1,
+                },
+                trust_basis: TrustBasis::OwnerAttestedPlaintext,
+                plaintext_digest: Some(d(10)),
+                source_rechecked: true,
+            },
+            destination: DestinationState {
+                tenant_id: TenantId::new("tenant-a").unwrap(),
+                collection_id: CollectionId::from_str("32345678-90ab-cdef-1234-567890abcdef")
+                    .unwrap(),
+                incarnation_id: IncarnationId::from_str("00000000-0000-4000-8000-000000000001")
+                    .unwrap(),
+                profile: Profile::PrivateAnnIdsHidden,
+                context_digest: None,
+                manifest_digest: d(2),
+                policy_digest: d(3),
+                data_generation: 1,
+                access_revision: 6,
+                root_set: vec![RootEntry {
+                    index: IndexName::new("hnsw").unwrap(),
+                    root: d(4),
+                }],
+                checkpoint_commitment: Some(d(5)),
+                record_count: 3,
+            },
+            digests: CertificateDigests {
+                id_map: d(6),
+                records: d(7),
+                validation: d(8),
+            },
+            validation: ValidationReport {
+                source_records: 3,
+                destination_records: 3,
+                manifest_digest: d(2),
+                policy_digest: d(3),
+                data_generation: 1,
+                key_bindings_checked: 3,
+                payloads_compared: 3,
+                vectors_compared: 3,
+                search: SearchCheck::NotRun { reason: "x".into() },
+                records_digest: d(7),
+                failures: vec![],
+            },
+            issued_at_unix_ms: 1_700_000_000_000,
+            owner_key: SigningKeyRef {
+                key_id: KeyId::new("tenant-a/owner-v1").unwrap(),
+                alg: SignatureAlgorithm::Ed25519,
+                public_key: vec![9; 32],
+            },
+        };
+        let msg = signing_message(&body);
+        assert_eq!(
+            sec_protocol::sha256(&msg).to_b64(),
+            "GFtJCL7YZeBnDKPUr6kffqqnFSLJJw0MbWCrD1lP8u4",
+            "migration certificate message changed: a new CERTIFICATE_VERSION is required"
+        );
     }
 }

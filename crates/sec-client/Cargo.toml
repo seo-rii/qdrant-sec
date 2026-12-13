@@ -14,7 +14,9 @@ workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 fs-err = { workspace = true }
+libc = { workspace = true }
 reqwest = { workspace = true }
+rustix = { workspace = true }
 sec-ckks = { workspace = true }
 sec-crypto = { workspace = true }
 sec-private-index = { workspace = true }
@@ -27,10 +29,11 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+sec-testkit = { workspace = true }
 hex = { workspace = true }
 sec-ckks = { workspace = true, features = ["testing"] }
 # The service is only used as an in-process server in tests (never a runtime dependency).
 sec-service = { path = "../sec-service", features = ["testing"] }
-sec-state = { workspace = true }
+sec-state = { workspace = true, features = ["conformance"] }
 tempfile = { workspace = true }
 tokio-postgres = { workspace = true }

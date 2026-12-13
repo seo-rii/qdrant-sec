@@ -73,7 +73,7 @@ use zeroize::Zeroizing;
 
 use crate::api;
 use crate::app::AppState;
-use crate::audit::{AuditEvent, duration_bucket};
+use crate::audit::PendingAudit;
 use crate::commands::{self, Command, CommandOutput};
 
 /// Path prefix of the compat routes.
@@ -106,8 +106,11 @@ impl Upstream {
         base: &str,
         api_key: Option<Zeroizing<String>>,
         timeout: Duration,
+        ca_pem: Option<&[u8]>,
+        allow_insecure_http: bool,
     ) -> Result<Upstream, SecError> {
-        let client = reqwest::Client::builder()
+        sec_qdrant_adapter::check_transport(base, allow_insecure_http)?;
+        let client = sec_qdrant_adapter::transport::client_builder(ca_pem)?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .no_proxy()
@@ -356,21 +359,42 @@ pub async fn handle(State(s): State<Arc<AppState>>, req: Request) -> Response {
         Ok(p) => p,
         Err(e) => return error_response(&e, started),
     };
-    let result = run(&s, &principal, req, started).await;
+    let _tenant_permit = match s.admit_tenant(&principal.tenant_id) {
+        Ok(p) => p,
+        Err(e) => return error_response(&e, started),
+    };
+    // Operation class and pseudonymous target of the request, refined by `run`:
+    // `compat.passthrough.{read,write,create_collection,delete_collection}`,
+    // `compat.secure.{query,retrieve}` (the command layer also records the inner command),
+    // `compat.rejected`, or `compat` when the request failed before classification. The
+    // target is [`crate::audit::target_digest`] of the addressed Qdrant collection name (for
+    // passthrough: the tenant-namespaced name). Recorded however the request ends (a request
+    // cut off by `limits.request_timeout_ms` is `OUTCOME_PENDING`).
+    let mut class = PendingAudit::new(
+        &s.audit,
+        s.clock.now_ms(),
+        "compat",
+        &principal.subject,
+        principal.tenant_id.as_str(),
+        started,
+    );
+    let result = run(&s, &principal, req, started, &mut class).await;
     let (code, response) = match result {
         Ok((code, r)) => (code, r),
         Err(e) => (e.code.as_str(), error_response(&e, started)),
     };
-    s.audit.record(&AuditEvent {
-        at_unix_ms: s.clock.now_ms(),
-        operation: "compat",
-        subject: &principal.subject,
-        tenant: principal.tenant_id.as_str(),
-        result: code,
-        duration: duration_bucket(started.elapsed()),
-        detail: None,
-    });
+    class.finish(code, None);
     response
+}
+
+fn pass_operation(kind: Option<PassKind>) -> &'static str {
+    match kind {
+        Some(PassKind::Read) => "compat.passthrough.read",
+        Some(PassKind::Write) => "compat.passthrough.write",
+        Some(PassKind::CreateCollection) => "compat.passthrough.create_collection",
+        Some(PassKind::DeleteCollection) => "compat.passthrough.delete_collection",
+        None => "compat.passthrough",
+    }
 }
 
 async fn run(
@@ -378,6 +402,7 @@ async fn run(
     principal: &Principal,
     req: Request,
     started: Instant,
+    class: &mut PendingAudit<'_>,
 ) -> Result<(&'static str, Response), SecError> {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -398,11 +423,35 @@ async fn run(
     {
         return Err(api::limit_error());
     }
-    let body = axum::body::to_bytes(req.into_body(), limit)
-        .await
-        .map_err(|_| api::limit_error())?;
+    let body = crate::rest::read_body(s, req.into_body(), limit).await?;
 
     let (route, names) = classify(s, principal, method.as_str(), &path).await?;
+    match &route {
+        CompatRoute::Rejected { .. } => class.operation = "compat.rejected",
+        CompatRoute::SecureQuery { collection_name } => {
+            class.operation = "compat.secure.query";
+            class.target = Some(crate::audit::target_digest(collection_name));
+        }
+        CompatRoute::SecureRetrieve {
+            collection_name, ..
+        } => {
+            class.operation = "compat.secure.retrieve";
+            class.target = Some(crate::audit::target_digest(collection_name));
+        }
+        CompatRoute::Passthrough {
+            collection_name, ..
+        } => {
+            let segs = segments(&path);
+            let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            class.operation = pass_operation(passthrough_allowed(method.as_str(), &seg_refs));
+            class.target = collection_name.as_ref().map(|n| {
+                crate::audit::target_digest(&format!(
+                    "{}{n}",
+                    tenant_namespace(&principal.tenant_id)
+                ))
+            });
+        }
+    }
     match route {
         CompatRoute::Rejected { code, reason } => Err(SecError::new(code, reason)),
         CompatRoute::SecureQuery { collection_name } => {

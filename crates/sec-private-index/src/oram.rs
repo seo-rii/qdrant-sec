@@ -6,9 +6,16 @@
 //!   is read in a session its baseline blocks move to the stash ("drained"); later windows
 //!   that cover the same bucket use the local overlay (the bucket is locally empty until
 //!   eviction), so baseline blocks are never resurrected or duplicated.
-//! - Access: a real block is read on `pos[block]`; a block already in the stash or already
-//!   accessed in this session, and every dummy, reads a uniformly random leaf. After the read
-//!   the block is remapped to a fresh uniform leaf.
+//! - Access: a real block is always read on its current `pos[block]` (standard Path ORAM),
+//!   also when it is already in the stash or was already accessed in this session; every
+//!   dummy reads a uniformly random leaf. After the read the block is remapped to a fresh
+//!   uniform leaf that is not revealed until its next access. Every revealed leaf is
+//!   therefore a fresh uniform value independent of all leaves revealed before, in this
+//!   session and in earlier ones, so real and dummy slots have the same joint distribution
+//!   (not only the same marginal histogram). An earlier rule read a random leaf for blocks
+//!   already in the stash; with eviction deferred to the session end a real slot then never
+//!   repeated a leaf of the same session while dummies did, which let the server estimate the
+//!   number of real fetches per window.
 //! - Eviction at session end writes back exactly the union of all read paths (write set =
 //!   read set): deepest bucket first, each bucket filled with up to `Z` fitting stash blocks
 //!   in ascending block id order.
@@ -190,8 +197,11 @@ pub struct OramSession {
     rng: ChaCha20Rng,
     drained: BTreeSet<u64>,
     leaves_read: Vec<u64>,
-    accessed: BTreeSet<u32>,
     frontier: BTreeMap<u64, Digest32>,
+    /// Buckets whose baseline ciphertext was received (and verified) in this session:
+    /// `(write_revision, sha256(ciphertext))`. Later windows of the session do not carry them
+    /// again (spec §14.1: the server elides buckets already served in the transcript).
+    served: BTreeMap<u64, (u64, Digest32)>,
 }
 
 impl fmt::Debug for OramSession {
@@ -212,9 +222,20 @@ impl OramSession {
             rng,
             drained: BTreeSet::new(),
             leaves_read: Vec::new(),
-            accessed: BTreeSet::new(),
             frontier: BTreeMap::new(),
+            served: BTreeMap::new(),
         }
+    }
+
+    /// `(write_revision, sha256(ciphertext))` of a bucket already received in this session.
+    pub fn served(&self, bucket: u64) -> Option<(u64, Digest32)> {
+        self.served.get(&bucket).copied()
+    }
+
+    /// Remember a verified baseline bucket received in this session (see [`Self::served`]).
+    pub fn record_served(&mut self, bucket: u64, write_revision: u64, ciphertext_hash: Digest32) {
+        self.served
+            .insert(bucket, (write_revision, ciphertext_hash));
     }
 
     pub fn geometry(&self) -> &OramGeometry {
@@ -225,24 +246,28 @@ impl OramSession {
         &self.state
     }
 
-    /// Leaves of one window: one per real block (in order), padded with uniform dummies to
-    /// exactly `width`.
+    /// Leaves of one window: `pos[x]` of each real block (in order), padded with uniform
+    /// dummies to exactly `width`. Each entry is an independent uniform leaf, so the order of
+    /// real and dummy slots carries no information.
     pub fn plan(&mut self, real: &[u32], width: usize) -> Result<Vec<u64>> {
         if real.len() > width {
             return Err(internal("window over budget"));
         }
         let mut leaves = Vec::with_capacity(width);
-        for id in real {
+        for (i, id) in real.iter().enumerate() {
+            if real[..i].contains(id) {
+                return Err(internal("block requested twice in one window"));
+            }
+            // Always the block's current position, wherever the block physically is (a
+            // bucket, the stash, or a path already drained in this session): `pos[x]` was
+            // drawn uniformly at the block's last access and has never been revealed since,
+            // so it is independent of every leaf revealed before, exactly like a dummy.
             let leaf = *self
                 .state
                 .pos
                 .get(*id as usize)
                 .ok_or(integrity("block id out of range"))?;
-            if self.state.stash.contains_key(id) || self.accessed.contains(id) {
-                leaves.push(uniform_leaf(&mut self.rng, self.geom.height));
-            } else {
-                leaves.push(u64::from(leaf));
-            }
+            leaves.push(u64::from(leaf));
         }
         while leaves.len() < width {
             leaves.push(uniform_leaf(&mut self.rng, self.geom.height));
@@ -309,9 +334,36 @@ impl OramSession {
             e.leaf = leaf;
             out.push(e.data.clone());
             self.state.pos[*id as usize] = leaf;
-            self.accessed.insert(*id);
         }
         Ok(out)
+    }
+
+    /// Refresh after an abandoned operation (RECOVERY §7.2): every block whose position is one
+    /// of the `revealed` leaves (the leaves an abandoned transcript showed the server) gets a
+    /// fresh uniform leaf that was never revealed. All of `revealed` must have been read in
+    /// this session, so each such block is in the stash (its path was drained). Returns the
+    /// number of remapped blocks.
+    pub fn remap_revealed(&mut self, revealed: &BTreeSet<u64>) -> Result<usize> {
+        let read: BTreeSet<u64> = self.leaves_read.iter().copied().collect();
+        if !revealed.is_subset(&read) {
+            return Err(internal("refresh did not read every revealed leaf"));
+        }
+        let mut n = 0;
+        for (block, pos) in self.state.pos.iter_mut().enumerate() {
+            if !revealed.contains(&u64::from(*pos)) {
+                continue;
+            }
+            let e = self
+                .state
+                .stash
+                .get_mut(&(block as u32))
+                .ok_or(integrity("revealed block missing from its path"))?;
+            let leaf = uniform_leaf(&mut self.rng, self.geom.height) as u32;
+            e.leaf = leaf;
+            *pos = leaf;
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// Union of every path read in the session (the exact writeback set).
@@ -347,6 +399,7 @@ pub struct SessionWriteback {
 mod tests {
     use super::*;
     use crate::rng::seeded;
+    use rand_chacha::rand_core::RngCore;
 
     fn geom() -> OramGeometry {
         OramGeometry {
@@ -409,6 +462,91 @@ mod tests {
             max_stash = max_stash.max(state.stash.len());
         }
         assert!(max_stash <= 32);
+    }
+
+    /// Conditional obliviousness (PRIVATE_INDEX §8): with eviction deferred to the end of the
+    /// session, a real slot must repeat a leaf already read in the same session exactly as
+    /// often as a dummy slot does (both are fresh uniform leaves independent of everything
+    /// revealed before). The marginal leaf histogram cannot see a difference here; the
+    /// same-session repeat rate can. Requested blocks repeat within a session so that blocks
+    /// already in the stash and already accessed are exercised.
+    #[test]
+    fn real_and_dummy_slots_repeat_earlier_leaves_at_the_same_rate() {
+        let g = OramGeometry {
+            height: 7,
+            bucket_size: 4,
+            block_size: 8,
+        };
+        let n_blocks = 300u32;
+        let blocks: Vec<Vec<u8>> = (0..n_blocks).map(|i| vec![i as u8; 8]).collect();
+        let (mut state, mut tree) =
+            OramState::genesis(&g, blocks, &mut seeded([9; 32]), 256).unwrap();
+        let mut picker = seeded([10; 32]);
+        // (observed repeats, expected repeats) for real and dummy slots.
+        let (mut real_obs, mut real_exp) = (0f64, 0f64);
+        let (mut dummy_obs, mut dummy_exp) = (0f64, 0f64);
+        let leaves_total = g.leaf_count() as f64;
+        for session in 0..400u32 {
+            let mut seed = [0u8; 32];
+            seed[..4].copy_from_slice(&session.to_le_bytes());
+            seed[31] = 0xA5;
+            let mut s = OramSession::new(g, state.clone(), seeded(seed));
+            let mut seen: BTreeSet<u64> = BTreeSet::new();
+            let mut touched: Vec<u32> = Vec::new();
+            for _w in 0..8 {
+                // Four distinct real blocks per window; half of them re-request a block of
+                // an earlier window of this session (stash / already-accessed path).
+                let mut real: Vec<u32> = Vec::new();
+                while real.len() < 4 {
+                    let reuse = !touched.is_empty() && picker.next_u64().is_multiple_of(2);
+                    let id = if reuse {
+                        touched[(picker.next_u64() % touched.len() as u64) as usize]
+                    } else {
+                        (picker.next_u64() % u64::from(n_blocks)) as u32
+                    };
+                    if !real.contains(&id) {
+                        real.push(id);
+                    }
+                }
+                let leaves = s.plan(&real, 8).unwrap();
+                for (i, l) in leaves.iter().enumerate() {
+                    let p = seen.len() as f64 / leaves_total;
+                    let hit = f64::from(u8::from(seen.contains(l)));
+                    if i < real.len() {
+                        real_obs += hit;
+                        real_exp += p;
+                    } else {
+                        dummy_obs += hit;
+                        dummy_exp += p;
+                    }
+                }
+                seen.extend(leaves.iter().copied());
+                for b in union(&leaves, g.height).unwrap() {
+                    if s.needs_bucket(b) {
+                        s.absorb_bucket(b, tree[&b].clone()).unwrap();
+                    }
+                }
+                s.record_window(&leaves, &[]);
+                let data = s.finish_access(&real).unwrap();
+                for (id, d) in real.iter().zip(data) {
+                    assert_eq!(d, vec![*id as u8; 8]);
+                }
+                touched.extend(real);
+            }
+            let wb = s.finish().unwrap();
+            for (b, slots) in wb.buckets {
+                tree.insert(b, slots);
+            }
+            state = wb.state;
+            state.check_tree(&g, &tree).unwrap();
+        }
+        let real_ratio = real_obs / real_exp;
+        let dummy_ratio = dummy_obs / dummy_exp;
+        assert!(
+            (0.9..1.1).contains(&real_ratio) && (0.9..1.1).contains(&dummy_ratio),
+            "real slots repeat earlier leaves at {real_ratio:.3}x and dummies at \
+             {dummy_ratio:.3}x the uniform rate"
+        );
     }
 
     #[test]

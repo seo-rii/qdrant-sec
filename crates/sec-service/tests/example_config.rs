@@ -106,14 +106,33 @@ fn example_config_lists_every_setting() {
         got.sort();
         assert_eq!(got, sorted(want), "{path:?}");
     };
-    check(&["listen"], vec!["rest", "grpc"]);
+    check(&["listen"], vec!["rest", "grpc", "shutdown_grace_ms"]);
     check(
         &["database"],
-        vec!["backend", "url", "password_file", "pool_size"],
+        vec![
+            "backend",
+            "url",
+            "password_file",
+            "pool_size",
+            "tls",
+            "ca_file",
+            "connect_timeout_ms",
+            "pool_wait_timeout_ms",
+            "statement_timeout_ms",
+            "lock_timeout_ms",
+            "idle_in_transaction_timeout_ms",
+        ],
     );
     check(
         &["qdrant"],
-        vec!["enabled", "url", "api_key_file", "request_timeout_ms"],
+        vec![
+            "enabled",
+            "url",
+            "api_key_file",
+            "request_timeout_ms",
+            "ca_file",
+            "allow_insecure_http",
+        ],
     );
     check(
         &["authority"],
@@ -173,9 +192,14 @@ fn example_config_lists_every_setting() {
             "nonce_lease_size",
             "export_ttl_ms",
             "max_replay_entries",
+            "max_replay_entries_per_tenant",
+            "tenant_concurrency",
+            "body_read_timeout_ms",
+            "request_timeout_ms",
+            "grpc_max_concurrent_streams",
         ],
     );
-    check(&["audit"], vec!["path"]);
+    check(&["audit"], vec!["path", "on_failure"]);
     check(
         &["policy"],
         vec![

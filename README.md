@@ -36,7 +36,7 @@ CKKS·ORAM·AEAD를 넣은 1.x)를 **Qdrant를 고치지 않는 구조**로 다�
 | crate | 내용 |
 | --- | --- |
 | `crates/sec-protocol` | 식별자, canonical encoding v2, DTO, capability 표, 오류 코드, domain 상수, v2 test vector |
-| `crates/sec-crypto` | AEAD(AES-256-GCM), Ed25519, HKDF, sealed envelope v2/v3, ORAM Merkle, 관리형 nonce, 레거시 v1 인코더(migration 전용) |
+| `crates/sec-crypto` | AEAD(AES-256-GCM), Ed25519, HKDF, sealed envelope v2/v3, ORAM Merkle, 관리형 nonce, 레거시 v1 reader(`legacy` 기능, `sec-migrate`만 켠다) |
 | `crates/sec-policy` | capability 표 집행, 인증된 명령 → 검증된 실행 plan |
 | `crates/sec-state` | `StateStore` trait, PostgreSQL(`PgStore`)과 메모리(`MemStore`) 구현, 공용 conformance 시험, migration SQL |
 | `crates/sec-ckks` | OpenFHE worker frame 프로토콜, 격리된 worker pool, 전체 스캔 top-k, 시험용 fake backend |
@@ -48,8 +48,8 @@ CKKS·ORAM·AEAD를 넣은 1.x)를 **Qdrant를 고치지 않는 구조**로 다�
 | `crates/sec-migrate` | 레거시 → v2 이전 도구 `qdrant-sec-migrate` |
 | `workers/openfhe-ckks` | C++ OpenFHE CKKS worker (`keygen`, `serve`, `digest`) |
 | `proto/qdrant_sec/v1` | gRPC 정의(REST DTO JSON을 담는 envelope, [ADR-0006](docs/adr/0006-grpc-json-envelope.md)) |
-| `deploy/` | 공급망 lock(`lock.toml`), 설정 예시(`qdrant-sec.example.toml`) |
-| `tools/` | 개발용 PostgreSQL·Qdrant 실행, OpenFHE worker 빌드, lock 검사, frame fixture 생성기 |
+| `deploy/` | 공급망 lock(`lock.toml`), 설정 예시(`qdrant-sec.example.toml`), 배포 예시(`docker/Dockerfile`, `compose/`, `systemd/`; [docs/OPERATIONS.md](docs/OPERATIONS.md)) |
+| `tools/` | 개발용 PostgreSQL·Qdrant 실행(`dev/`), OpenFHE worker 재현 빌드, lock 검사(`lock.py`), crate 의존 방향 검사(`check-layering.py`), frame fixture 생성기, 도구 시험(`tests/`) |
 | `testdata/legacy/` | 레거시 1.x의 JSON test vector(바이트 동일 사본). `sec_crypto::legacy`가 바이트 단위로 재현하는지 `crates/sec-crypto/tests/legacy_vectors.rs`가 검사한다 |
 
 ## 빠른 시작 (로컬 개발)
@@ -139,29 +139,37 @@ DB schema를 적용하고 서비스를 띄운다.
 ```sh
 $B db migrate --config "$D/service.toml"
 $B serve --config "$D/service.toml" &
-curl -s http://127.0.0.1:18080/readyz       # {"ready":true,"database":true,"qdrant":true,"managed_writes":true} ([ckks]를 넣었으면 "ckks":true도)
+curl -s http://127.0.0.1:18080/readyz       # {"ready":true,"database":true,"qdrant":true,"managed_writes":true,"audit":true} ([ckks]를 넣었으면 "ckks":true도)
 curl -s -H "authorization: Bearer $TOKEN" http://127.0.0.1:18080/sec/v1/capabilities
 ```
 
 PostgreSQL·Qdrant 없이 API만 써 보려면 `dev_mode = true`와 `[database] backend = "mem"`을 쓰고 `[qdrant]`를 뺀다
 (재시작하면 데이터가 사라진다). 개발용 서버는 `tools/dev/postgres.sh stop`, `tools/dev/qdrant.sh stop`으로 멈춘다.
 
+개발 스크립트 메모: 데이터는 `.dev/`(git이 무시한다)에 둔다. `qdrant.sh`는 `127.0.0.1`에만 bind하고(`QDRANT_HOST`로
+바꿀 수 있다) 실제 Qdrant pid를 기록하며, 출력을 pipe로 넘겨도 멈추지 않는다. `postgres.sh`는 root로 실행할 때
+데이터 디렉터리 자체만 `postgres` 소유로 바꾸고 부모 디렉터리는 건드리지 않는다. 두 스크립트의 동작은
+`tools/dev/selftest.sh qdrant|postgres`로 확인한다. 테스트는 포트·호스트·경로를 `SEC_TEST_DATABASE_URL` 등 환경 변수에서만
+읽으므로 다른 포트의 PostgreSQL 18 클러스터로도 실행할 수 있다. 운영 배포(이미지, compose, systemd, 백업·복원,
+업그레이드)는 [docs/OPERATIONS.md](docs/OPERATIONS.md)에 있다.
+
 ### `qdrant-sec` 명령
 
 | 명령 | 내용 |
 | --- | --- |
 | `qdrant-sec serve --config <파일>` | REST(와 설정 시 gRPC) 리스너, projector, CKKS worker pool, 세션 sweeper·GC를 시작한다 |
-| `qdrant-sec db migrate --config <파일>` | PostgreSQL migration(`crates/sec-state/migrations`)을 적용한다. 적용된 파일은 checksum으로 검사한다 |
+| `qdrant-sec db migrate --config <파일>` | PostgreSQL migration(`crates/sec-state/migrations`)을 적용한다. 적용된 파일은 checksum으로 검사한다. 이 바이너리가 모르는 더 새로운 스키마 버전이 기록된 DB는 거부한다(실패 시 SQLSTATE와 서버 메시지를 출력) |
 | `qdrant-sec capabilities [--markdown]` | capability 표(JSON 또는 docs/SPEC.md와 같은 Markdown) |
 | `qdrant-sec admin gen-authority-key --out <파일> [--key-id <id>]` | 서비스 authority Ed25519 키 파일(0600, 기존 파일 덮어쓰기 거부)을 만들고 공개 키 JSON을 출력한다. `--key-id` 기본값 `authority-1` |
 | `qdrant-sec admin gen-managed-key --out <파일>` | 관리형 AEAD master 키 파일(32바이트 hex, 0600) |
 | `qdrant-sec admin token-hash` | stdin 한 줄(token)의 SHA-256 hex. `auth.tokens`의 `token_sha256`에 넣는다 |
 | `qdrant-sec admin reincarnate --config <파일> --tenant <t> --collection <id>` | DB 백업 복원 뒤 관리형 컬렉션을 새 collection·incarnation으로 옮긴다. 클라이언트 키 컬렉션은 거부(owner가 다시 import) ([RECOVERY §9](docs/RECOVERY.md)) |
+| `qdrant-sec admin nonce-anchor --config <파일> [--acknowledge-suspension]` | 설정된 관리형 키마다 nonce floor 상태(정지 사유)를 보여 준다. `--acknowledge-suspension`이면 floor·DB 위의 writer epoch를 등록하고 정지를 해제한다. reincarnate 대신 쓰면 floor가 보지 못한 복원의 nonce 분리는 확률적 보장뿐이다([RECOVERY §8](docs/RECOVERY.md)) |
 | `qdrant-sec admin export-abort --config <파일> --tenant <t> --collection <id> --export <id>` | 멈춘 export를 중단하고 그 동결을 푼다. 멱등 |
-| `qdrant-sec admin set-status --config <파일> --tenant <t> --collection <id> --status active\|frozen` | 관리 동결·해제. 미해결 private 세션이 있으면 해제는 `RECOVERY_REQUIRED` |
+| `qdrant-sec admin set-status --config <파일> --tenant <t> --collection <id> --status active\|frozen` | 관리 동결·해제. 미해결 private 세션이 있는 채로 동결을 풀면 `recovery_required`가 된다(owner가 recover 또는 abandon, [RECOVERY §3](docs/RECOVERY.md)) |
 | `qdrant-sec admin gc --config <파일> --tenant <t> --collection <id>` | 한 컬렉션의 버전·이력 GC와 완료된 outbox GC를 한 번 실행하고 보고서를 출력한다 |
 
-`reincarnate`·`export-abort`·`set-status`·`gc`는 설정의 DB에 직접 연결한다(projector는 띄우지 않는다).
+`reincarnate`·`nonce-anchor`·`export-abort`·`set-status`·`gc`는 설정의 DB에 직접 연결한다(projector는 띄우지 않는다). 봉인하지 않는 관리 명령은 관리형 writer epoch를 등록하지 않는다.
 
 ## 시험
 
@@ -212,6 +220,7 @@ CI(`.github/workflows/ci.yml`)는 `core` 잡(fmt, lock 검사, frame fixture 재
 | [docs/CRYPTO_PROFILES.md](docs/CRYPTO_PROFILES.md) | canonical encoding, domain, digest, 서명 메시지, AEAD·HKDF, Merkle, CKKS 프로파일, worker frame |
 | [docs/PRIVATE_INDEX.md](docs/PRIVATE_INDEX.md) | 클라이언트 HNSW + Path ORAM, transcript, checkpoint, 파라미터 지침과 측정값 |
 | [docs/RECOVERY.md](docs/RECOVERY.md) | 복구 runbook: 세션 만료·recovery·abandon, nonce floor, DB 복원, export, projection, 보존·GC, worker 장애 |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | 운영: 배포 예시(이미지·compose·systemd), 백업 범위, 복원 절차, 업그레이드·migration, 다중 인스턴스, 감시·로그 |
 | [docs/MIGRATION.md](docs/MIGRATION.md) | 레거시 → v2 이전 절차와 rollback |
 | [docs/TEST_TRACKING.md](docs/TEST_TRACKING.md) | 레거시 보안 시험의 v2 대응 |
 | [docs/adr/](docs/adr/) | 설계 결정 기록(ADR-0001–0012) |
@@ -227,20 +236,23 @@ CI(`.github/workflows/ci.yml`)는 `core` 잡(fmt, lock 검사, frame fixture 재
 [RECOVERY §14](docs/RECOVERY.md)에 있다.
 
 - **지원 규모**: private ANN은 측정한 N ∈ {1,000, 10,000}, d ∈ {128, 768, 1536}만, `trusted_ckks`는 N ≤ 1,000만 선언한다.
-  N = 100k는 측정하지 않았다. private 검색은 N=10k에서 질의당 약 189 MB–2.5 GB를 전송한다.
+  N = 100k는 측정하지 않았다. private 검색은 질의당 N=1k에서 약 6.4–52 MB, N=10k에서 약 75 MB(d=128)–2.5 GB(d=1536, bucket 생략 전 측정)를
+  전송한다(`docs/SPEC.md` 평가 grid).
 - **`trusted_ckks` 복호 oracle**: tenant 범위 밖은 `[[ckks.contexts]] tenants`로 막지만, 같은 tenant 안과 공유 context에서는
   쓰기·검색 권한자가 벡터를 복원할 수 있다. 컬렉션별 키와 질의 횟수 정책은 없다.
-- **관리형 쓰기의 다중 인스턴스**: nonce floor는 인스턴스 로컬 파일이다. 여러 인스턴스가 관리형 쓰기를 하려면 floor를 공유하거나
-  키 epoch를 나눠야 하며, 그렇지 않으면 쓰기가 멈춘다. 처음 등록할 때 floor가 비어 있는 인스턴스는 다른 인스턴스의 writer를 감지하지 못한다(`keyring.rs` `register`).
-- **rollback 탐지**: private 프로파일만 클라이언트 checkpoint로 탐지한다. 관리형·스토리지 프로파일의 DB rollback은 탐지하지 않는다.
+- **관리형 쓰기의 다중 인스턴스**: nonce floor는 호스트 로컬 파일이다. 같은 호스트의 프로세스는 floor 파일을 공유할 수 있지만 호스트 간
+  공유 floor는 구현되지 않았다. 다른 호스트의 관리형 writer는 `foreign`으로 보여 쓰기가 멈춘다(fail closed, `docs/RECOVERY.md` §8).
+- **rollback 탐지**: private 프로파일은 클라이언트 checkpoint로 탐지한다. `client_ckks_storage`는 SDK의 선택적 `RecordFreshness` 기준점이
+  본 상태에 대해서만 rollback·삭제 부활을 탐지한다(레코드 숨김·누락은 탐지하지 않음). 관리형 프로파일의 DB rollback은 탐지하지 않는다.
 - **요청 nonce·서명된 CKKS 질의의 재사용 검사**는 인스턴스 메모리 단위다.
 - **할당량**: tenant 단위 counter(컬렉션 수, 보존 operation, 동시 export)는 없다. committed private operation의 receipt는
   incarnation 수명 동안 남는다.
 - **export**: paging 없이 한 응답이며 매니페스트 `max_response_bytes`를 넘으면 `LIMIT_EXCEEDED`다.
-- **CKKS worker 격리**: rlimit·no_new_privs·fd 정리·실행 파일 pin만 한다. 네트워크·파일 접근 제한과 uid 분리는 배포 계층에서 한다.
-- **private 클라이언트**: 기기 간 checkpoint 동기화가 없고(단일 checkpoint owner), Python `state_dir`에는 프로세스 간 잠금이 없다.
+- **CKKS worker 격리**: rlimit·no_new_privs·fd 정리·실행 파일 pin에 더해, 키를 읽은 뒤 Landlock(파일 접근 전부 거부)과 seccomp-bpf(socket·exec 등 거부)로 스스로를 가둔다. 커널이 지원하지 않으면 stderr에 상태 한 줄을 남기고 앞의 격리만으로 계속한다. uid 분리와 네트워크 namespace는 배포 계층에서 한다.
+- **private 클라이언트**: 기기 간 checkpoint 동기화가 없다(단일 checkpoint owner). `state_dir`은 `state.lock`으로 한 클라이언트만 연다.
 - **HA**: PostgreSQL 동기 복제·failover는 지원 표에 없다.
-- 서비스는 TLS를 하지 않는다. 외부에 노출할 때는 앞단에서 TLS를 종료한다.
+- 서비스는 클라이언트 쪽 TLS를 하지 않는다. 외부에 노출할 때는 앞단에서 TLS를 종료한다. 서비스에서 저장소로 가는 링크는 TLS를 지원한다: PostgreSQL `database.tls`(원격 호스트는 기본 `verify_full`), Qdrant `https://`와 `qdrant.ca_file`. 원격 호스트로의 평문 `http://`는 명시적으로 허용해야 한다(`docs/SECURITY_MODEL.md` §1).
+- 메트릭 endpoint(`/metrics`)는 없다. 상태는 로그(`QDRANT_SEC_LOG_FORMAT=json`이면 JSON lines)와 `/readyz`로 본다([docs/OPERATIONS.md](docs/OPERATIONS.md) §8).
 
 ## 라이선스
 

@@ -12,23 +12,66 @@
 //!   implements both traits and is the only input for private ORAM rebuilds.
 //! - [`CkksEncrypt`]: encryption under the destination CKKS context
 //!   ([`sec_client::LocalCkksEncryptor`]).
+//!
+//! Every opener/decryptor states its [`TrustBasis`]. The plaintext export is
+//! [`TrustBasis::OwnerAttestedPlaintext`]: the legacy fork never fixed the client key
+//! derivation, so its values cannot be decrypted and compared here. Only their structure is
+//! checked against the verified legacy ciphertexts (payload length = ciphertext length - 16,
+//! vector slot count, private checkpoint); the certificate records the export's digest and
+//! says that the plaintext is owner-attested instead of implying a decryption.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
 use async_trait::async_trait;
+use sec_crypto::legacy::encoding::b64_decode_bounded;
 use sec_crypto::legacy::payload::LegacyClientPayloadEnvelope;
-use sec_protocol::ErrorCode;
+use sec_protocol::canonical::CanonicalWriter;
 use sec_protocol::manifest::SecurityManifest;
 use sec_protocol::wire::CkksCiphertextWire;
+use sec_protocol::{Digest32, ErrorCode};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::error::{Result, err, fail, io, json};
+use crate::error::{Result, err, fail, json};
 
 pub const PLAINTEXT_SOURCE_FORMAT: &str = "qdrant-sec-migrate/plaintext-source/v1";
 const MAX_SOURCE_FILE: u64 = 4 << 30;
+
+/// AES-GCM tag length of a legacy client payload envelope.
+const LEGACY_PAYLOAD_TAG: usize = 16;
+
+/// What binds the imported plaintext to the legacy data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustBasis {
+    /// Every value was decrypted from the verified legacy ciphertexts (trusted migration
+    /// worker, or an opener holding the owner's legacy keys).
+    LegacyDecryption,
+    /// The owner's plaintext export: attested by the owner, structurally checked against the
+    /// legacy ciphertexts, not decrypted from them. The certificate records its digest.
+    OwnerAttestedPlaintext,
+}
+
+impl TrustBasis {
+    pub fn tag(self) -> u8 {
+        match self {
+            TrustBasis::LegacyDecryption => 1,
+            TrustBasis::OwnerAttestedPlaintext => 2,
+        }
+    }
+
+    /// The weaker of two bases (one owner-attested value makes the dataset owner-attested).
+    pub fn weakest(self, other: TrustBasis) -> TrustBasis {
+        if self == TrustBasis::OwnerAttestedPlaintext || other == TrustBasis::OwnerAttestedPlaintext
+        {
+            TrustBasis::OwnerAttestedPlaintext
+        } else {
+            TrustBasis::LegacyDecryption
+        }
+    }
+}
 
 /// Where a legacy CKKS ciphertext came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +95,11 @@ pub struct LegacyCkksInput<'a> {
 }
 
 pub trait LegacyClientPayloadOpener: Send + Sync {
+    /// What the returned plaintext is bound to (owner-attested unless the opener decrypts).
+    fn trust_basis(&self) -> TrustBasis {
+        TrustBasis::OwnerAttestedPlaintext
+    }
+
     /// Plaintext of a verified legacy client payload envelope.
     fn open(
         &self,
@@ -63,6 +111,11 @@ pub trait LegacyClientPayloadOpener: Send + Sync {
 }
 
 pub trait LegacyCkksDecryptor: Send + Sync {
+    /// What the returned vector is bound to (owner-attested unless the decryptor decrypts).
+    fn trust_basis(&self) -> TrustBasis {
+        TrustBasis::OwnerAttestedPlaintext
+    }
+
     /// Plaintext vector of a legacy CKKS ciphertext (`slots` values).
     fn decrypt(&self, input: &LegacyCkksInput<'_>) -> Result<Vec<f32>>;
 }
@@ -198,14 +251,44 @@ impl PlaintextSource {
         Ok(s)
     }
 
-    /// Load an owner plaintext export (must not be group/other readable).
+    /// Load an owner plaintext export (a private file of the current user; see
+    /// [`crate::keys::read_private_file`]).
     pub fn load(path: &Path) -> Result<Self> {
-        crate::keys::check_private_file(path)?;
-        if fs_err::metadata(path).map_err(io)?.len() > MAX_SOURCE_FILE {
-            return fail(ErrorCode::LimitExceeded, "plaintext source too large");
-        }
-        let bytes = Zeroizing::new(fs_err::read(path).map_err(io)?);
+        let bytes = crate::keys::read_private_file(path, MAX_SOURCE_FILE)?;
         Self::from_json(&bytes)
+    }
+
+    /// Digest of the whole export (records in id order): recorded by an owner-attested
+    /// migration certificate and recomputed by `check-certificate --plaintext`.
+    pub fn digest(&self) -> Digest32 {
+        let mut w = CanonicalWriter::nested();
+        w.u8(4)
+            .str(&self.format)
+            .str(&self.crypto_collection_id)
+            .opt(self.checkpoint.as_ref(), |w, c| {
+                w.u64(c.hnsw_index_epoch)
+                    .str(&c.hnsw_root_hash)
+                    .opt(c.result_index_epoch, |w, e| {
+                        w.u64(e);
+                    })
+                    .opt(c.result_root_hash.as_deref(), |w, h| {
+                        w.str(h);
+                    });
+            });
+        let mut order: Vec<&PlaintextRecord> = self.records.iter().collect();
+        order.sort_by(|a, b| a.id.cmp(&b.id));
+        w.list(order, |w, r| {
+            w.str(&r.id)
+                .opt(r.vector.as_ref(), |w, v| {
+                    w.list(v.iter(), |w, x| {
+                        w.u32(x.to_bits());
+                    });
+                })
+                .list(r.payload.iter(), |w, (k, v)| {
+                    w.str(k).str(v);
+                });
+        });
+        w.digest_sha256()
     }
 
     pub fn record(&self, id: &str) -> Option<&PlaintextRecord> {
@@ -229,7 +312,7 @@ impl LegacyClientPayloadOpener for PlaintextSource {
         crypto_collection_id: &str,
         point_id: &str,
         field_path: &str,
-        _envelope: &LegacyClientPayloadEnvelope,
+        envelope: &LegacyClientPayloadEnvelope,
     ) -> Result<Zeroizing<Vec<u8>>> {
         self.check_collection(crypto_collection_id)?;
         let v = self
@@ -241,6 +324,21 @@ impl LegacyClientPayloadOpener for PlaintextSource {
                     format!("plaintext source lacks point {point_id} field {field_path}"),
                 )
             })?;
+        // AES-GCM keeps the length: the attested plaintext must have exactly the length of
+        // the verified legacy ciphertext (minus the tag).
+        let ct = b64_decode_bounded(
+            &envelope.ciphertext,
+            LEGACY_PAYLOAD_TAG,
+            (MAX_SOURCE_FILE as usize).min(64 << 20),
+        )?;
+        if ct.len() != v.len() + LEGACY_PAYLOAD_TAG {
+            return fail(
+                ErrorCode::IntegrityViolation,
+                format!(
+                    "plaintext of point {point_id} field {field_path} does not match the length of the legacy ciphertext"
+                ),
+            );
+        }
         Ok(Zeroizing::new(v.as_bytes().to_vec()))
     }
 }

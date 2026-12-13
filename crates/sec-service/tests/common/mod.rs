@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sec_ckks::CkksBackend;
@@ -55,69 +55,12 @@ pub fn kw(s: &str) -> PublicValue {
     PublicValue::Keyword(s.to_owned())
 }
 
-fn required(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v == "1")
-}
-
-/// `None` (printing why) when an optional dependency is not configured; panics if the
-/// matching `SEC_REQUIRE_*` is set.
-pub fn optional<T>(require_var: &str, value: Option<T>, reason: &str) -> Option<T> {
-    match value {
-        Some(v) => Some(v),
-        None => {
-            if required(require_var) {
-                panic!("{require_var}=1 but {reason}");
-            }
-            println!("skipped: {reason}");
-            None
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct QdrantEnv {
-    pub url: String,
-    pub api_key: Option<String>,
-}
-
-pub fn qdrant_env() -> Option<QdrantEnv> {
-    let url = std::env::var("SEC_TEST_QDRANT_URL")
-        .ok()
-        .filter(|u| !u.is_empty());
-    optional(
-        "SEC_REQUIRE_QDRANT",
-        url.map(|url| QdrantEnv {
-            url,
-            api_key: std::env::var("SEC_TEST_QDRANT_API_KEY").ok(),
-        }),
-        "SEC_TEST_QDRANT_URL is not set",
-    )
-}
-
-pub fn openfhe_worker() -> Option<PathBuf> {
-    let p = std::env::var("SEC_OPENFHE_WORKER")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-    optional(
-        "SEC_REQUIRE_OPENFHE",
-        p,
-        "SEC_OPENFHE_WORKER is not set to an executable",
-    )
-}
-
-pub fn write_secret(path: &Path, content: &[u8]) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .expect("create secret");
-    f.write_all(content).expect("write secret");
-}
+// Environment gating, secret files and TOML quoting are shared with the sec-client and
+// sec-migrate harnesses (crates/sec-testkit).
+#[allow(unused_imports)]
+pub use sec_testkit::env::{QdrantEnv, openfhe_worker, optional, qdrant_env};
+#[allow(unused_imports)]
+pub use sec_testkit::fs::{toml_str, write_secret};
 
 pub fn sha256_hex(s: &str) -> String {
     sec_service::auth::token_hash_hex(s)
@@ -189,6 +132,9 @@ pub struct Options {
     pub background_tasks: bool,
     /// `[compat] passthrough` (off by default in the service configuration).
     pub compat_passthrough: bool,
+    /// Extra lines inside `[limits]` and `[audit]` (TOML).
+    pub limits_extra: String,
+    pub audit_extra: String,
 }
 
 impl Default for Options {
@@ -207,6 +153,8 @@ impl Default for Options {
             projector_poll_ms: 100,
             background_tasks: true,
             compat_passthrough: true,
+            limits_extra: String::new(),
+            audit_extra: String::new(),
         }
     }
 }
@@ -218,10 +166,6 @@ pub struct Harness {
     pub material: Arc<Material>,
     pub pg: Option<Arc<PgBackend>>,
     server: tokio::task::JoinHandle<()>,
-}
-
-fn toml_str(p: &Path) -> String {
-    format!("{:?}", p.display().to_string())
 }
 
 pub fn config_text(m: &Material, o: &Options) -> String {
@@ -246,11 +190,13 @@ signing_key_file = {auth}
 
 [audit]
 path = {audit}
+{audit_extra}
 
 [limits]
 max_request_bytes = {max}
 small_request_bytes = 65536
 global_concurrency = 64
+{limits_extra}
 
 [projector]
 poll_interval_ms = {poll}
@@ -280,6 +226,8 @@ permissions = [{all}]
         },
         auth = toml_str(&m.path("authority.key")),
         audit = toml_str(&m.path("audit.log")),
+        audit_extra = o.audit_extra,
+        limits_extra = o.limits_extra,
         max = o.max_request_bytes,
         poll = o.projector_poll_ms,
         a = sha256_hex(TOK_ADMIN),
@@ -702,6 +650,7 @@ pub fn managed_record(
         ckks: None,
         client_payload: None,
         signature: None,
+        owner_version: None,
     }
 }
 
@@ -714,9 +663,24 @@ pub fn plain_ckks_record(id: &str, vector: Vec<f32>, lang: &str, year: i64) -> R
         ckks: None,
         client_payload: None,
         signature: None,
+        owner_version: None,
     }
 }
 
+/// A client-owned CKKS context (client_ckks_storage): a known profile and a digest the
+/// service has no worker (and no secret key) for.
+pub fn client_context() -> (&'static str, Digest32) {
+    ("ckks-v2-n8192-d2-s50", Digest32([0xC7; 32]))
+}
+
+/// Increasing owner record versions for client_ckks_storage records.
+pub fn next_owner_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An owner-signed client CKKS record: client_ckks_storage records carry the next owner
+/// record version, trusted_ckks client ciphertexts none.
 pub fn signed_ckks_record(
     m: &SecurityManifest,
     owner: &Owner,
@@ -724,6 +688,20 @@ pub fn signed_ckks_record(
     ciphertext: Vec<u8>,
     lang: &str,
     year: i64,
+) -> RecordWrite {
+    let version = (m.profile == Profile::ClientCkksStorage).then(next_owner_version);
+    signed_ckks_record_at(m, owner, id, ciphertext, lang, year, version)
+}
+
+/// [`signed_ckks_record`] with an explicit owner record version.
+pub fn signed_ckks_record_at(
+    m: &SecurityManifest,
+    owner: &Owner,
+    id: &str,
+    ciphertext: Vec<u8>,
+    lang: &str,
+    year: i64,
+    owner_version: Option<u64>,
 ) -> RecordWrite {
     let mut r = RecordWrite {
         logical_id: lid(id),
@@ -736,6 +714,7 @@ pub fn signed_ckks_record(
         }),
         client_payload: None,
         signature: None,
+        owner_version,
     };
     r.signature = Some(owner.sign_record(m, &r));
     r

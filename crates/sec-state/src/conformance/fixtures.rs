@@ -521,10 +521,30 @@ impl PrivateFixture {
         kind: SessionKind,
         now_ms: u64,
     ) -> SessionGrant {
-        ok(
+        let g = ok(
             store.open_session(self.open_input(kind, now_ms)).await,
             "open session",
-        )
+        );
+        // Like the service: a recovery grant is recorded before it is handed out.
+        if matches!(g.kind, SessionKind::Recovery { .. }) {
+            ok(
+                store
+                    .set_session_grant_digest(
+                        &self.tenant,
+                        &self.collection,
+                        &g.session_id,
+                        self.grant_digest(&g),
+                    )
+                    .await,
+                "record grant digest",
+            );
+        }
+        g
+    }
+
+    /// Digest of the grant as the service signs it.
+    pub fn grant_digest(&self, g: &SessionGrant) -> Digest32 {
+        sec_crypto::sign::signed_session_grant_digest(&self.signer.sign_grant(g.clone()))
     }
 
     pub fn open_input(&self, kind: SessionKind, now_ms: u64) -> OpenSessionInput {

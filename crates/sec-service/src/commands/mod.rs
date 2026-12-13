@@ -13,7 +13,7 @@
 //! 5. the plan is executed against the state store, the sealer, Qdrant or the CKKS backend;
 //! 6. an audit event records operation, subject, tenant, result code and a duration bucket.
 
-mod collections;
+pub(crate) mod collections;
 mod export;
 pub(crate) mod filter;
 mod keys;
@@ -26,19 +26,19 @@ use std::time::Instant;
 
 use sec_policy::{CollectionContext, ExecutionPlan, Principal};
 use sec_protocol::capability::{self, Support};
-use sec_protocol::ids::{CollectionId, ExportId, KeyEpoch, KeyId, RequestId};
+use sec_protocol::ids::{CollectionId, ExportId, RequestId};
 use sec_protocol::manifest::Limits;
 use sec_protocol::profile::{Distance, Operation, Profile};
 use sec_protocol::request::OperationView;
 use sec_protocol::wire::{
-    CapabilitiesResponse, CollectionStatus, CollectionView, ExportResponse, GetRecordsResponse,
-    SearchResponse, WriteResponse,
+    CapabilitiesResponse, CollectionView, ExportResponse, GetRecordsResponse, SearchResponse,
+    WriteResponse,
 };
 use sec_protocol::{Digest32, ErrorCode, SecError};
 use serde::Serialize;
 
 use crate::app::AppState;
-use crate::audit::{AuditEvent, duration_bucket};
+use crate::audit::PendingAudit;
 
 pub use export::{
     ExportStatusView, ImportView, content_digest as export_content_digest,
@@ -77,11 +77,7 @@ impl Command {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ManagedKeyInfo {
-    pub key_id: KeyId,
-    pub key_epoch: KeyEpoch,
-}
+pub use sec_protocol::views::{CkksPublicView, DeletedView, ManagedKeyInfo};
 
 /// `GET /capabilities`: the protocol capability response plus the managed key ids this
 /// deployment serves.
@@ -90,22 +86,6 @@ pub struct CapabilitiesView {
     #[serde(flatten)]
     pub capabilities: CapabilitiesResponse,
     pub managed_keys: Vec<ManagedKeyInfo>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CkksPublicView {
-    pub context_digest: Digest32,
-    #[serde(with = "sec_protocol::b64::serde_bytes")]
-    pub crypto_context: Vec<u8>,
-    #[serde(with = "sec_protocol::b64::serde_bytes")]
-    pub public_key: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeletedView {
-    pub collection_id: CollectionId,
-    pub status: CollectionStatus,
-    pub dropped_projections: u64,
 }
 
 /// Result of a command, serialized as the response body.
@@ -152,12 +132,22 @@ pub async fn execute(
     principal: &Principal,
     command: Command,
 ) -> Result<CommandOutput, SecError> {
-    let started = Instant::now();
-    let name = command.name();
+    let now_ms = state.clock.now_ms();
+    // Written however the request ends: a request cut off by `limits.request_timeout_ms` (or
+    // by a client disconnect) drops this future, and the guard then records
+    // `OUTCOME_PENDING`.
+    let audit = PendingAudit::new(
+        &state.audit,
+        now_ms,
+        command.name(),
+        &principal.subject,
+        principal.tenant_id.as_str(),
+        Instant::now(),
+    );
     let mut exec = Exec {
         state,
         principal,
-        now_ms: state.clock.now_ms(),
+        now_ms,
         detail: None,
     };
     let result = run(&mut exec, command).await;
@@ -166,15 +156,7 @@ pub async fn execute(
         Ok(_) => "OK",
         Err(e) => e.code.as_str(),
     };
-    state.audit.record(&AuditEvent {
-        at_unix_ms: exec.now_ms,
-        operation: name,
-        subject: &principal.subject,
-        tenant: principal.tenant_id.as_str(),
-        result: code,
-        duration: duration_bucket(started.elapsed()),
-        detail: exec.detail,
-    });
+    audit.finish(code, exec.detail);
     result
 }
 
@@ -300,6 +282,16 @@ async fn run_policy(x: &mut Exec<'_>, cmd: sec_policy::Command) -> Result<Comman
         Some(id) => load_view(x, &id).await?,
         None => None,
     };
+    // A deleted collection is invisible, but an exact retry of the delete that removed it is
+    // answered again (and resumes dropping its projections).
+    if view.is_none()
+        && let sec_policy::Command::DeleteCollection {
+            collection_id,
+            request_id,
+        } = &cmd
+    {
+        return collections::delete_retry(x, *collection_id, request_id).await;
+    }
     let creating = matches!(
         cmd,
         sec_policy::Command::CreateCollection(_) | sec_policy::Command::Import(_)
@@ -362,13 +354,15 @@ async fn run_policy(x: &mut Exec<'_>, cmd: sec_policy::Command) -> Result<Comman
                     .saturating_add(x.state.config.policy.max_request_ttl_ms),
             )
             .saturating_add(x.state.config.policy.max_clock_skew_ms);
+        let cfg = x.state.policy_config(x.now_ms);
+        // The nonce is reserved only for a request that passed scope, permission, existence
+        // and lifetime validation: a refused request never occupies a cache slot.
+        let plan = sec_policy::validate(x.principal, cmd, ctx.as_ref(), &cfg)?;
         x.state
             .replay
             .lock()
             .map_err(|_| SecError::internal())?
             .reserve(key, digest, until, x.now_ms, true)?;
-        let cfg = x.state.policy_config(x.now_ms);
-        let plan = sec_policy::validate(x.principal, cmd, ctx.as_ref(), &cfg)?;
         let out = dispatch(x, plan, ctx.as_ref(), resume_import).await?;
         check_response_size(&out, ctx.as_ref())?;
         return Ok(out);
@@ -496,8 +490,11 @@ async fn dispatch(
         }
         ExecutionPlan::DeleteCollection {
             collection_id,
-            request_id: _,
-        } => collections::delete(x, need()?, collection_id).await,
+            request_id,
+        } => {
+            need()?;
+            collections::delete(x, collection_id, &request_id).await
+        }
         ExecutionPlan::WriteManaged(p) => records::write_managed(x, need()?, p).await,
         ExecutionPlan::WriteTrustedCkks(p) => records::write_trusted(x, need()?, p).await,
         ExecutionPlan::WriteClientCkks(p) => records::write_client(x, need()?, p).await,

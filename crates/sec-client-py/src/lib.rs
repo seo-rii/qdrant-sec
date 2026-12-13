@@ -14,6 +14,9 @@
 //! | `private_params`, `private_manifest` | `PrivateParamsBuilder`, `ManifestBuilder::private_ann` |
 //! | `private_index_advice` | `sec_client::private_index_advice` |
 //! | `SecError` (exception; `.code`, `.message`) | `sec_protocol::SecError` |
+//!
+//! Exception messages never carry input values: JSON conversion errors report only the error
+//! category and position (serde's message can quote the offending value, e.g. a payload).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -26,9 +29,11 @@ use serde::de::DeserializeOwned;
 
 use sec_client::{
     ManifestBuilder, OwnerKeys, PrivateCollectionConfig, PrivateParamsBuilder, PrivateRecord,
-    SecClient,
+    PrivateRecovery, SecClient,
 };
-use sec_protocol::ids::{CollectionId, DisplayName, KeyEpoch, KeyId, LogicalId, TenantId};
+use sec_protocol::ids::{
+    CollectionId, DisplayName, KeyEpoch, KeyId, LogicalId, RequestId, TenantId,
+};
 use sec_protocol::manifest::{Limits, PrivateIndexParams, SigningKeyRef};
 use sec_protocol::profile::Distance;
 
@@ -67,27 +72,84 @@ where
     py.detach(|| runtime().block_on(fut)).map_err(sec_err)
 }
 
+/// A JSON conversion error without serde's message (which can quote the offending value,
+/// e.g. a secret payload): category and position only.
+fn json_err(what: &str, e: &serde_json::Error) -> PyErr {
+    let kind = match e.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    };
+    if e.line() > 0 {
+        invalid(format!(
+            "invalid {what} ({kind} error at line {} column {})",
+            e.line(),
+            e.column()
+        ))
+    } else {
+        invalid(format!("invalid {what} ({kind} error)"))
+    }
+}
+
 /// Python object (dict/list/str/number) -> wire type, through JSON.
 fn from_py<T: DeserializeOwned>(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<T> {
     let text: String = py
         .import("json")?
         .call_method1("dumps", (obj,))?
         .extract()?;
-    serde_json::from_str(&text).map_err(|e| invalid(format!("invalid value: {e}")))
+    serde_json::from_str(&text).map_err(|e| json_err("value", &e))
 }
 
 /// Wire type -> Python object, through JSON.
 fn to_py<T: Serialize>(py: Python<'_>, v: &T) -> PyResult<Py<PyAny>> {
-    let text = serde_json::to_string(v).map_err(|e| invalid(e.to_string()))?;
+    let text = serde_json::to_string(v).map_err(|e| json_err("value", &e))?;
     Ok(py.import("json")?.call_method1("loads", (text,))?.unbind())
 }
 
 fn parse<T: DeserializeOwned>(value: serde_json::Value, what: &str) -> PyResult<T> {
-    serde_json::from_value(value).map_err(|e| invalid(format!("invalid {what}: {e}")))
+    serde_json::from_value(value).map_err(|e| json_err(what, &e))
 }
 
 fn key_id(s: &str) -> PyResult<KeyId> {
-    KeyId::new(s).map_err(|e| invalid(e.to_string()))
+    KeyId::new(s).map_err(|_| invalid("invalid key id"))
+}
+
+fn request_id(s: &str) -> PyResult<RequestId> {
+    parse(s.into(), "request id")
+}
+
+fn collection_id(s: &str) -> PyResult<CollectionId> {
+    parse(s.into(), "collection id")
+}
+
+/// A private search hit as a dict `{"logical_id", "score", "payload"}`.
+fn hits_to_py(py: Python<'_>, hits: Vec<sec_client::PrivateHit>) -> PyResult<Py<PyAny>> {
+    let out = pyo3::types::PyList::empty(py);
+    for h in hits {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("logical_id", h.logical_id.as_str())?;
+        d.set_item("score", h.score)?;
+        d.set_item("payload", h.payload.map(|p| PyBytes::new(py, &p).unbind()))?;
+        out.append(d)?;
+    }
+    Ok(out.into_any().unbind())
+}
+
+/// A recovery outcome as a dict `{"outcome": "clean"|"aborted"|"completed"|"refreshed",
+/// "request_id": str|None, "hits": [...]}` (hits: results of a completed search).
+fn recovery_to_py(py: Python<'_>, r: PrivateRecovery) -> PyResult<Py<PyAny>> {
+    let d = pyo3::types::PyDict::new(py);
+    let (outcome, rid, hits) = match r {
+        PrivateRecovery::Clean => ("clean", None, Vec::new()),
+        PrivateRecovery::Aborted { request_id } => ("aborted", Some(request_id), Vec::new()),
+        PrivateRecovery::Completed { request_id, hits } => ("completed", Some(request_id), hits),
+        PrivateRecovery::Refreshed { request_id } => ("refreshed", Some(request_id), Vec::new()),
+    };
+    d.set_item("outcome", outcome)?;
+    d.set_item("request_id", rid.as_ref().map(|r| r.as_str().to_owned()))?;
+    d.set_item("hits", hits_to_py(py, hits)?)?;
+    Ok(d.into_any().unbind())
 }
 
 /// Owner keys (`sec_client::OwnerKeys`): signing key, client payload AEAD master and
@@ -178,7 +240,8 @@ struct PyClient {
 #[pymethods]
 impl PyClient {
     #[new]
-    #[pyo3(signature = (base_url, token=None, authority_key=None, trust_on_first_use=false, no_proxy=false))]
+    #[pyo3(signature = (base_url, token=None, authority_key=None, trust_on_first_use=false, no_proxy=false, ca_file=None, allow_insecure_http=false, owner_keys=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         base_url: &str,
@@ -186,6 +249,9 @@ impl PyClient {
         authority_key: Option<&Bound<'_, PyAny>>,
         trust_on_first_use: bool,
         no_proxy: bool,
+        ca_file: Option<String>,
+        allow_insecure_http: bool,
+        owner_keys: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut b = SecClient::builder(base_url).trust_on_first_use(trust_on_first_use);
         if let Some(t) = token {
@@ -197,6 +263,16 @@ impl PyClient {
         }
         if no_proxy {
             b = b.no_proxy();
+        }
+        if let Some(p) = ca_file {
+            b = b.ca_file(p).map_err(sec_err)?;
+        }
+        b = b.allow_insecure_http(allow_insecure_http);
+        if let Some(keys) = owner_keys {
+            let keys: Vec<SigningKeyRef> = from_py(py, keys)?;
+            for k in keys {
+                b = b.owner_key(k);
+            }
         }
         Ok(PyClient {
             inner: b.build().map_err(sec_err)?,
@@ -217,7 +293,7 @@ impl PyClient {
 
     /// `GET /sec/v1/collections/{id}` (manifest and head verified against the authority).
     fn get_collection(&self, py: Python<'_>, collection_id: &str) -> PyResult<Py<PyAny>> {
-        let id: CollectionId = parse(collection_id.into(), "collection id")?;
+        let id = self::collection_id(collection_id)?;
         let c = self.inner.clone();
         let v = block_on(py, async move { c.get_collection(&id).await })?;
         to_py(py, &v)
@@ -239,6 +315,89 @@ impl PyClient {
         to_py(py, &v)
     }
 
+    /// Request metadata for a write/delete (`RequestMetaBuilder`) as wire JSON: tenant,
+    /// collection and policy digest from the verified view, fresh nonce and expiry.
+    #[pyo3(signature = (collection_id, request_id=None, expected_revision=None, expect_current_revision=false, ttl_ms=None))]
+    fn meta(
+        &self,
+        py: Python<'_>,
+        collection_id: &str,
+        request_id: Option<&str>,
+        expected_revision: Option<u64>,
+        expect_current_revision: bool,
+        ttl_ms: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let id = self::collection_id(collection_id)?;
+        let rid = request_id.map(self::request_id).transpose()?;
+        let c = self.inner.clone();
+        let mut b = block_on(py, async move { c.meta(&id).await })?;
+        if let Some(r) = rid {
+            b = b.request_id(r);
+        }
+        if expect_current_revision {
+            b = b.expect_current_revision();
+        }
+        if let Some(r) = expected_revision {
+            b = b.expected_revision(r);
+        }
+        if let Some(t) = ttl_ms {
+            b = b.ttl(std::time::Duration::from_millis(t));
+        }
+        to_py(py, &b.build().map_err(sec_err)?)
+    }
+
+    /// `POST .../records:get` with a `GetRecordsRequest` (client_ckks_storage records are
+    /// verified against the owner signature).
+    fn get_records(
+        &self,
+        py: Python<'_>,
+        collection_id: &str,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let id = self::collection_id(collection_id)?;
+        let req = from_py(py, request)?;
+        let c = self.inner.clone();
+        let v = block_on(py, async move { c.get_records(&id, &req).await })?;
+        to_py(py, &v)
+    }
+
+    /// `POST .../records:delete` with a `DeleteRecordsRequest`: returns the verified receipt.
+    fn delete_records(&self, py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let req = from_py(py, request)?;
+        let c = self.inner.clone();
+        let v = block_on(py, async move { c.delete_records(&req).await })?;
+        to_py(py, &v)
+    }
+
+    /// `GET /sec/v1/operations/{request_id}` (a receipt in the view is verified).
+    #[pyo3(signature = (request_id, collection_id=None))]
+    fn get_operation(
+        &self,
+        py: Python<'_>,
+        request_id: &str,
+        collection_id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let rid = self::request_id(request_id)?;
+        let cid = collection_id.map(self::collection_id).transpose()?;
+        let c = self.inner.clone();
+        let v = block_on(py, async move { c.get_operation(&rid, cid.as_ref()).await })?;
+        to_py(py, &v)
+    }
+
+    /// `POST /sec/v1/operations/{request_id}/ack` with an `AckRequest`.
+    fn ack(
+        &self,
+        py: Python<'_>,
+        request_id: &str,
+        request: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let rid = self::request_id(request_id)?;
+        let req = from_py(py, request)?;
+        let c = self.inner.clone();
+        let v = block_on(py, async move { c.ack_operation(&rid, &req).await })?;
+        to_py(py, &v)
+    }
+
     /// `POST .../search` with a `SearchRequest`.
     fn search(
         &self,
@@ -246,7 +405,7 @@ impl PyClient {
         collection_id: &str,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let id: CollectionId = parse(collection_id.into(), "collection id")?;
+        let id = self::collection_id(collection_id)?;
         let req = from_py(py, request)?;
         let c = self.inner.clone();
         let v = block_on(py, async move { c.search(&id, &req).await })?;
@@ -275,7 +434,7 @@ fn records(items: Vec<(String, Vec<f32>, Option<Vec<u8>>)>) -> PyResult<Vec<Priv
         .into_iter()
         .map(|(id, vector, payload)| {
             Ok(PrivateRecord {
-                logical_id: LogicalId::new(id).map_err(|e| invalid(e.to_string()))?,
+                logical_id: LogicalId::new(id).map_err(|_| invalid("invalid logical id"))?,
                 vector,
                 payload,
             })
@@ -312,7 +471,7 @@ impl PyPrivateCollection {
         collection_id: &str,
         state_dir: PathBuf,
     ) -> PyResult<Self> {
-        let id: CollectionId = parse(collection_id.into(), "collection id")?;
+        let id = self::collection_id(collection_id)?;
         let (c, k) = (client.inner.clone(), owner.inner.clone());
         let cfg = PrivateCollectionConfig::new(state_dir);
         let pc = block_on(py, async move {
@@ -352,22 +511,24 @@ impl PyPrivateCollection {
     fn search(&mut self, py: Python<'_>, query: Vec<f32>, k: usize) -> PyResult<Py<PyAny>> {
         let pc = self.get()?;
         let hits = block_on(py, pc.search(&query, k))?;
-        let out = pyo3::types::PyList::empty(py);
-        for h in hits {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("logical_id", h.logical_id.as_str())?;
-            d.set_item("score", h.score)?;
-            d.set_item("payload", h.payload.map(|p| PyBytes::new(py, &p).unbind()))?;
-            out.append(d)?;
-        }
-        Ok(out.into_any().unbind())
+        hits_to_py(py, hits)
     }
 
-    /// Finish an interrupted operation (no-op when there is none).
-    fn recover(&mut self, py: Python<'_>) -> PyResult<String> {
+    /// Finish an interrupted operation (no-op when there is none): `{"outcome",
+    /// "request_id", "hits"}`; the hits of a completed search are returned, not dropped.
+    fn recover(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let pc = self.get()?;
         let r = block_on(py, pc.recover())?;
-        Ok(format!("{r:?}"))
+        recovery_to_py(py, r)
+    }
+
+    /// The outcome of the recovery `open` performed (once; `None` afterwards or when nothing
+    /// was pending), in the same shape as `recover()`.
+    fn take_recovered(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match self.get()?.take_recovered() {
+            Some(r) => Ok(Some(recovery_to_py(py, r)?)),
+            None => Ok(None),
+        }
     }
 
     /// Release the local state (the checkpoint stays on disk).
@@ -431,8 +592,8 @@ fn private_manifest(
     let distance: Distance = parse(distance.into(), "distance")?;
     let params: PrivateIndexParams = from_py(py, params)?;
     let mut b = ManifestBuilder::new(
-        TenantId::new(tenant_id).map_err(|e| invalid(e.to_string()))?,
-        DisplayName::new(display_name).map_err(|e| invalid(e.to_string()))?,
+        TenantId::new(tenant_id).map_err(|_| invalid("invalid tenant id"))?,
+        DisplayName::new(display_name).map_err(|_| invalid("invalid display name"))?,
         dimension,
         distance,
     );

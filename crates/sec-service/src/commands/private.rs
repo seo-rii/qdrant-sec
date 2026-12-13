@@ -130,6 +130,7 @@ async fn abandon(x: &mut Exec<'_>, p: PrivateAbandonPlan) -> Result<CommandOutpu
     Ok(CommandOutput::Abandon(AbandonSessionResponse {
         abandoned: out.abandoned,
         status: out.status,
+        revealed_windows: out.revealed,
     }))
 }
 

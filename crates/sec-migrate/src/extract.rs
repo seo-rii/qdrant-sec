@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use sec_crypto::legacy::encoding::b64_decode_bounded;
-use sec_protocol::ErrorCode;
 use sec_protocol::ids::{FieldPath, LogicalId};
 use sec_protocol::profile::{Distance, Profile, PublicFieldKind};
 use sec_protocol::wire::{PublicFields, PublicValue};
+use sec_protocol::{Digest32, ErrorCode};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -28,7 +28,7 @@ use crate::inventory::{CollectionInventory, MigrationPath, Verdict, destination_
 use crate::keys::{LegacyTrust, TrustedMigrationWorker};
 use crate::owner::{
     LegacyCheckpointRef, LegacyCkksDecryptor, LegacyCkksInput, LegacyCkksKind,
-    LegacyClientPayloadOpener, PlaintextSource,
+    LegacyClientPayloadOpener, PlaintextSource, TrustBasis,
 };
 use crate::plan::{DestinationPlan, PlainFieldPolicy};
 use crate::scroll::{LegacySnapshot, LegacyVector, parse_vectors};
@@ -72,6 +72,38 @@ impl SourceRecord {
         Some(Zeroizing::new(serde_json::to_vec(&m).unwrap_or_default()))
     }
 
+    /// Add a protected field; a path that is already set (public or protected) is an error.
+    fn put_protected(&mut self, path: FieldPath, text: Zeroizing<String>) -> Result<()> {
+        if self.public.contains_key(&path) || self.protected.contains_key(&path) {
+            return fail(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "point {}: field {} occurs twice after flattening",
+                    self.legacy_id,
+                    path.as_str()
+                ),
+            );
+        }
+        self.protected.insert(path, text);
+        Ok(())
+    }
+
+    /// Add a public field; a path that is already set (public or protected) is an error.
+    fn put_public(&mut self, path: FieldPath, v: PublicValue) -> Result<()> {
+        if self.public.contains_key(&path) || self.protected.contains_key(&path) {
+            return fail(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "point {}: field {} occurs twice after flattening",
+                    self.legacy_id,
+                    path.as_str()
+                ),
+            );
+        }
+        self.public.insert(path, v);
+        Ok(())
+    }
+
     pub fn protected_plain(&self) -> BTreeMap<FieldPath, String> {
         self.protected
             .iter()
@@ -96,6 +128,10 @@ pub struct SourceDataset {
     pub records: Vec<SourceRecord>,
     pub dropped: DroppedCounts,
     pub legacy_checkpoint: Option<LegacyCheckpointRef>,
+    /// What binds the plaintext to the legacy data (recorded in the certificate).
+    pub trust_basis: TrustBasis,
+    /// Owner-attested datasets: digest of the owner's plaintext export.
+    pub plaintext_digest: Option<Digest32>,
 }
 
 impl fmt::Debug for SourceDataset {
@@ -103,7 +139,21 @@ impl fmt::Debug for SourceDataset {
         f.debug_struct("SourceDataset")
             .field("target", &self.target)
             .field("records", &self.records.len())
+            .field("trust_basis", &self.trust_basis)
             .finish_non_exhaustive()
+    }
+}
+
+/// The plaintext digest an owner-attested dataset needs (the export itself must be given).
+fn attested_digest(basis: TrustBasis, inputs: &ExtractInputs<'_>) -> Result<Option<Digest32>> {
+    match basis {
+        TrustBasis::LegacyDecryption => Ok(None),
+        TrustBasis::OwnerAttestedPlaintext => inputs.plaintext.map(|p| Some(p.digest())).ok_or_else(|| {
+            err(
+                ErrorCode::PermissionDenied,
+                "owner-attested plaintext needs the plaintext export itself so the certificate can record its digest",
+            )
+        }),
     }
 }
 
@@ -171,8 +221,7 @@ impl Builder<'_> {
                     ),
                 )
             })?;
-            rec.public.insert(pf.path.clone(), v);
-            return Ok(());
+            return rec.put_public(pf.path.clone(), v);
         }
         match self.plan.plain_fields {
             PlainFieldPolicy::Drop => {
@@ -198,11 +247,8 @@ impl Builder<'_> {
                     Value::String(s) => s.clone(),
                     other => serde_json::to_string(other).unwrap_or_default(),
                 };
-                rec.protected.insert(
-                    field_path(path).map_err(|e| at(&rec.legacy_id, e))?,
-                    Zeroizing::new(text),
-                );
-                Ok(())
+                let fp = field_path(path).map_err(|e| at(&rec.legacy_id, e))?;
+                rec.put_protected(fp, Zeroizing::new(text))
             }
         }
     }
@@ -256,6 +302,7 @@ pub fn extract(
         can_protect: target != Profile::TrustedCkks,
     };
     let vector_name = descriptor.vector_name.clone();
+    let mut basis = TrustBasis::LegacyDecryption;
     let mut records = Vec::with_capacity(snapshot.points.len());
     let mut dim: Option<usize> = None;
     for p in &snapshot.points {
@@ -287,10 +334,8 @@ pub fn extract(
                     let pt = w
                         .open_payload(coll, &c.id, path, stored)
                         .map_err(|e| at(&c.id, e))?;
-                    rec.protected.insert(
-                        field_path(path).map_err(|e| at(&c.id, e))?,
-                        utf8(&c.id, pt)?,
-                    );
+                    let fp = field_path(path).map_err(|e| at(&c.id, e))?;
+                    rec.put_protected(fp, utf8(&c.id, pt)?)?;
                 }
                 LegacyField::Client { path, envelope } => {
                     if target != Profile::ClientCkksStorage {
@@ -316,13 +361,12 @@ pub fn extract(
                             "client payloads need the owner's legacy payload keys or plaintext",
                         )
                     })?;
+                    basis = basis.weakest(opener.trust_basis());
                     let pt = opener
                         .open(coll, &c.id, path, envelope)
                         .map_err(|e| at(&c.id, e))?;
-                    rec.protected.insert(
-                        field_path(path).map_err(|e| at(&c.id, e))?,
-                        utf8(&c.id, pt)?,
-                    );
+                    let fp = field_path(path).map_err(|e| at(&c.id, e))?;
+                    rec.put_protected(fp, utf8(&c.id, pt)?)?;
                 }
             }
         }
@@ -346,6 +390,9 @@ pub fn extract(
                 }
             }
             Profile::TrustedCkks | Profile::ClientCkksStorage => {
+                if let Some(d) = inputs.ckks_decryptor {
+                    basis = basis.weakest(d.trust_basis());
+                }
                 rec.vector = Some(ckks_vector(
                     &c,
                     coll,
@@ -383,6 +430,8 @@ pub fn extract(
         records,
         dropped: b.dropped,
         legacy_checkpoint: None,
+        trust_basis: basis,
+        plaintext_digest: attested_digest(basis, &inputs)?,
     })
 }
 
@@ -649,5 +698,9 @@ fn extract_private(
         records,
         dropped: b.dropped,
         legacy_checkpoint: Some(cp.clone()),
+        // The legacy ORAM is not decrypted: the export is pinned to the verified checkpoint
+        // and its record count, and is otherwise attested by the owner.
+        trust_basis: TrustBasis::OwnerAttestedPlaintext,
+        plaintext_digest: Some(source.digest()),
     })
 }

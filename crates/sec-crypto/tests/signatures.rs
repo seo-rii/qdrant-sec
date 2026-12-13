@@ -139,6 +139,7 @@ fn record_signature_binds_identity_and_contents() {
         }),
         client_payload: None,
         signature: None,
+        owner_version: None,
     };
     assert!(sign::verify_record(&keys, scope, &record).is_err());
     record.signature = Some(sign::sign_record(

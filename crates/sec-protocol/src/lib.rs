@@ -19,6 +19,8 @@ pub mod ids;
 pub mod manifest;
 pub mod profile;
 pub mod request;
+pub mod routes;
+pub mod views;
 pub mod wire;
 
 pub use digest::{Digest32, sha256};

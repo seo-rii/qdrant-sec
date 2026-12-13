@@ -1,2 +1,9 @@
 /target
 *.swp
+# dev clusters and binaries written by tools/dev/*.sh
+/.dev/
+# local compose example secrets (deploy/compose/init-secrets.sh)
+/deploy/compose/secrets/
+/deploy/compose/.env
+# bytecode from the tools/tests suite
+__pycache__/

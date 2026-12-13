@@ -16,7 +16,7 @@ use sec_protocol::wire::{PublicFields, PublicValue};
 
 use crate::errors;
 
-pub const RESERVED_PREFIX: &str = "_sec_";
+pub const RESERVED_PREFIX: &str = sec_protocol::manifest::RESERVED_FIELD_PREFIX;
 pub const KEY_REVISION: &str = "_sec_rev";
 pub const KEY_LOGICAL_ID: &str = "_sec_lid";
 

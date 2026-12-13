@@ -27,10 +27,13 @@ use std::fmt;
 use std::path::PathBuf;
 
 use sec_crypto::aead::ClientNonceBudget;
-use sec_crypto::merkle::{full_tree, recompute_root_with_updates, verify_window};
+use sec_crypto::merkle::{
+    children, frontier as frontier_of, full_tree, node_hash, recompute_root_with_updates,
+    union_of_paths,
+};
 use sec_crypto::sign::{
-    sign_head, sign_private_commit, sign_private_open, signed_session_grant_digest, verify_receipt,
-    verify_session_grant, verify_signed_manifest,
+    sign_head, sign_private_abandon, sign_private_commit, sign_private_open,
+    signed_session_grant_digest, verify_receipt, verify_session_grant, verify_signed_manifest,
 };
 use sec_protocol::canonical::CanonicalEncode;
 use sec_protocol::head::{RootEntry, SignedStateHead, StateHead};
@@ -41,22 +44,24 @@ use sec_protocol::manifest::{
 use sec_protocol::profile::Operation;
 use sec_protocol::request::{OperationStatus, SignedReceipt};
 use sec_protocol::wire::{
-    AbortSessionRequest, AckRequest, BucketWire, IndexedBucket, OpenSessionRequest,
-    PrivateCommitBinding, PrivateCommitRequest, ReadWindowRequest, SessionKind, SignedSessionGrant,
-    StageBucketsRequest, read_transcript_digest, window_digest, writeback_digest,
+    AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest, BucketWire,
+    IndexedBucket, OpenSessionRequest, PrivateCommitBinding, PrivateCommitRequest,
+    ReadWindowRequest, SessionKind, SignedSessionGrant, StageBucketsRequest,
+    read_transcript_digest, window_digest, writeback_digest,
 };
 use sec_protocol::{Digest32, ErrorCode, SecError, sha256};
 
 use crate::bucket::BucketCipher;
 use crate::checkpoint::{
-    CheckpointCodec, ClientState, read_optional, remove_durable, write_atomic,
+    CheckpointCodec, ClientState, StateDirLock, read_optional, remove_durable, write_atomic,
 };
 use crate::codec::{NodeBlock, NodeLayout, ResultRecord, Slot, decode_bucket, encode_bucket};
 use crate::error::{Result, code, integrity, internal, invalid};
+use crate::geometry::path;
 use crate::hnsw::{HnswGraph, prepare_vector};
 use crate::journal::{
-    Journal, JournalCodec, JournalHit, JournalOp, JournalWindow, Prepared, decode_query,
-    encode_query,
+    Journal, JournalCodec, JournalHit, JournalOp, JournalWindow, PendingAbandon, Prepared,
+    decode_query, encode_query,
 };
 use crate::keys::{DerivedKeys, OwnerSecrets};
 use crate::oram::{OramGeometry, OramSession, OramState};
@@ -138,15 +143,38 @@ pub enum RecoveryOutcome {
         request_id: RequestId,
         hits: Vec<PrivateHit>,
     },
+    /// The positions revealed by an abandoned operation were re-randomized (a refresh
+    /// committed, RECOVERY §7.2).
+    Refreshed { request_id: RequestId },
+}
+
+/// Errors after which retrying [`PrivateIndexClient::recover`] may succeed (the service is
+/// unreachable, the outcome is not known yet, the original lease still runs, or local storage
+/// failed). Anything else fails the same way on every deterministic retry.
+pub fn recovery_transient(e: &SecError) -> bool {
+    matches!(
+        e.code,
+        ErrorCode::Unavailable
+            | ErrorCode::OutcomePending
+            | ErrorCode::LeaseFenced
+            | ErrorCode::Internal
+    )
 }
 
 /// Counters for tests and diagnostics (no ids, leaves or contents).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientStats {
     pub windows_read: u64,
+    /// Bucket ciphertexts received in read windows (buckets already served earlier in the
+    /// same session are not sent again).
+    pub buckets_received: u64,
     pub buckets_opened: u64,
     pub commits_sent: u64,
     pub searches_completed: u64,
+    /// Owner abandons answered by the service.
+    pub abandons_sent: u64,
+    /// Refreshes of revealed positions committed (RECOVERY §7.2).
+    pub refreshes_completed: u64,
 }
 
 /// Plaintext trace of the last search (client-side only; for behaviour-equality tests).
@@ -217,6 +245,7 @@ pub struct PrivateIndexClient<T> {
     stats: ClientStats,
     last_trace: Option<SearchTrace>,
     next_op_seed: Option<[u8; 32]>,
+    _lock: StateDirLock,
 }
 
 impl<T> fmt::Debug for PrivateIndexClient<T> {
@@ -288,7 +317,10 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         )?;
         let ckpt = CheckpointCodec::new(&manifest, hnsw_geom, result_geom, keys.checkpoint);
         let jcodec = JournalCodec::new(&manifest, keys.journal);
-        fs_err::create_dir_all(&cfg.state_dir).map_err(crate::error::io)?;
+        fs_err::create_dir_all(&cfg.state_dir)
+            .map_err(crate::error::io_at("state directory create"))?;
+        // Exclusive owner of the checkpoint and the journal from here on (held until drop).
+        let lock = StateDirLock::acquire(&cfg.state_dir)?;
         let (state, commitment) = match read_optional(&cfg.state_dir, CHECKPOINT_FILE)? {
             Some(bytes) => {
                 let s = ckpt.open(&bytes)?;
@@ -322,6 +354,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             stats: ClientStats::default(),
             last_trace: None,
             next_op_seed: None,
+            _lock: lock,
         })
     }
 
@@ -352,6 +385,57 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
 
     pub fn needs_recovery(&self) -> bool {
         self.journal.is_some()
+    }
+
+    /// Worst-case AES-GCM seals of one search writeback per tree: every bucket on the read
+    /// paths, `min(2^(h+1) - 1, windows * paths * (h + 1))`.
+    fn worst_case_seals(&self) -> (u64, u64) {
+        let b = &self.pi.budget;
+        let per = |geom: &OramGeometry, windows: u32, paths: u32| {
+            (u64::from(windows) * u64::from(paths) * u64::from(geom.height + 1))
+                .min(geom.bucket_count())
+        };
+        (
+            per(&self.hnsw_geom, b.hnsw_rounds(), b.paths_per_round),
+            per(&self.result_geom, b.result_rounds, b.result_paths_per_round),
+        )
+    }
+
+    /// Refuse an operation whose worst-case writeback does not fit the remaining per-key
+    /// usage budgets of the promoted checkpoint (`BUDGET_EXCEEDED`, before any session).
+    fn check_seal_budget(&self) -> Result<()> {
+        if self.searches_remaining() == Some(0) {
+            return Err(code(
+                ErrorCode::BudgetExceeded,
+                "private index key usage budget exhausted; rebuild the index",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many more searches (worst case) the promoted checkpoint's per-key AES-GCM usage
+    /// budgets allow (`None` before the bulk load). Private indexes have no key rotation: at 0
+    /// every search is refused before it reads, and the index must be rebuilt under a new
+    /// collection (PRIVATE_INDEX §9).
+    pub fn searches_remaining(&self) -> Option<u64> {
+        let s = self.state.as_ref()?;
+        let (h, r) = self.worst_case_seals();
+        let per = |remaining: u64, need: u64| remaining.checked_div(need).unwrap_or(u64::MAX);
+        Some(
+            per(s.hnsw_nonces.remaining(), h)
+                .min(per(s.result_nonces.remaining(), r))
+                .min(s.checkpoint_nonces.remaining()),
+        )
+    }
+
+    /// Spend key usage budget of the in-memory promoted state (tests: exhaustion without
+    /// billions of searches). The checkpoint on disk is not changed.
+    #[cfg(feature = "testing")]
+    pub fn consume_nonce_budget_for_tests(&mut self, leave_hnsw: u64) -> Result<()> {
+        let s = self.state.as_mut().ok_or(internal("no state"))?;
+        let n = s.hnsw_nonces.remaining().saturating_sub(leave_hnsw);
+        s.hnsw_nonces.reserve(n)?;
+        Ok(())
     }
 
     pub fn stats(&self) -> ClientStats {
@@ -574,6 +658,10 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             return Err(invalid("k outside the fixed result budget"));
         }
         prepare_vector(self.manifest.distance, self.manifest.dimension, query)?;
+        // Before anything reaches the server: the writeback of this search must fit the key
+        // usage budgets, or the search would fail after its reads (and so would every
+        // deterministic replay), leaving the collection `recovery_required` for good.
+        self.check_seal_budget()?;
         let seed = self.take_op_seed()?;
         let request_id = new_request_id()?;
         let mut j = Journal::new(
@@ -599,11 +687,21 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
 
     async fn drive_search(&mut self, j: &mut Journal) -> Result<(SignedReceipt, Vec<PrivateHit>)> {
         let sess = self.open_session(j, SessionKind::Search).await?;
-        let prepared = self.execute_search(j, &sess).await?;
+        let prepared = self.execute_op(j, &sess).await?;
         j.set_prepared(prepared);
         self.write_journal(j)?;
         let receipt = self.send_prepared(j).await?;
         self.finish_after_receipt(j, receipt).await
+    }
+
+    /// Run (or deterministically replay) the windows of a search-kind operation (search or
+    /// refresh), then prepare the commit.
+    async fn execute_op(&mut self, j: &mut Journal, sess: &SessionCtx) -> Result<Prepared> {
+        match j.op {
+            JournalOp::Search { .. } => self.execute_search(j, sess).await,
+            JournalOp::Refresh { .. } => self.execute_refresh(j, sess).await,
+            JournalOp::Genesis => Err(internal("genesis has no read windows")),
+        }
     }
 
     /// Run (or deterministically replay) the windows of a search, then prepare the commit.
@@ -684,7 +782,24 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             evaluated: outcome.evaluated.clone(),
             top: outcome.top.iter().map(|s| (s.id, s.score)).collect(),
         });
-        // Writeback over the union of all read paths, from the final overlay.
+        self.prepare_writeback(j, sess, &seed, &state, hs, rs, &digests, hits)
+    }
+
+    /// Writeback over the union of all read paths of a search-kind session (search or
+    /// refresh), from the final overlays: evict, seal, recompute the roots, prepare the
+    /// commit.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_writeback(
+        &self,
+        j: &Journal,
+        sess: &SessionCtx,
+        seed: &OpSeed,
+        state: &ClientState,
+        hs: OramSession,
+        rs: OramSession,
+        digests: &[Digest32],
+        hits: Vec<JournalHit>,
+    ) -> Result<Prepared> {
         let new_rev = state.access_revision + 1;
         let hw = hs.finish()?;
         let rw = rs.finish()?;
@@ -702,7 +817,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             &hw.buckets,
             &hw.frontier,
             new_rev,
-            &seed,
+            seed,
             &mut new_state.hnsw_nonces,
         )?;
         let (rb, rroot) = self.seal_buckets(
@@ -710,7 +825,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             &rw.buckets,
             &rw.frontier,
             new_rev,
-            &seed,
+            seed,
             &mut new_state.result_nonces,
         )?;
         new_state.roots = vec![
@@ -735,10 +850,10 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         self.prepare_commit(
             j,
             sess,
-            &seed,
+            seed,
             new_state,
             buckets,
-            &digests,
+            digests,
             data_generation,
             hits,
         )
@@ -803,15 +918,6 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         }
         let root = state.root(&index).ok_or(internal("missing trusted root"))?;
         let geom = *oram.geometry();
-        verify_window(
-            &index,
-            geom.height,
-            leaves,
-            &resp.buckets,
-            &resp.frontier,
-            &root,
-        )
-        .map_err(|e| integrity(e.0))?;
         let cipher = if hnsw {
             &self.hnsw_cipher
         } else {
@@ -823,8 +929,22 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         }) {
             return Err(integrity("bucket has wrong size or revision"));
         }
+        verify_elided_window(
+            &index,
+            geom.height,
+            leaves,
+            &resp.buckets,
+            &resp.frontier,
+            &root,
+            oram,
+        )?;
         self.stats.windows_read += 1;
-        // Verified: only now decrypt the buckets this session has not drained yet.
+        self.stats.buckets_received += resp.buckets.len() as u64;
+        for b in &resp.buckets {
+            oram.record_served(b.bucket_id, b.write_revision, sha256(&b.ciphertext));
+        }
+        // Verified: only now decrypt the buckets this session has not drained yet (every
+        // bucket the server sends is one, since it elides those already served).
         for b in &resp.buckets {
             if oram.needs_bucket(b.bucket_id) {
                 let pt = cipher.open(b.bucket_id, b.write_revision, &b.ciphertext)?;
@@ -1258,6 +1378,13 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             .ok_or(internal("receipt without a prepared commit"))?;
         if j.receipt.is_none() {
             j.receipt = Some(receipt.clone());
+            // The writeback is applied: the journal no longer needs its ciphertexts (the
+            // receipt, the checkpoint and the hits finish the operation). Dropping them keeps
+            // the two journal writes that follow small instead of rewriting the whole
+            // writeback each time.
+            if let Some(p) = j.prepared.as_mut() {
+                p.commit.buckets = Vec::new();
+            }
             self.write_journal(j)?;
         }
         if !j.promoted {
@@ -1286,7 +1413,17 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             Err(e) if e.code == ErrorCode::NotFound => {}
             Err(e) => return Err(e),
         }
-        remove_durable(&self.cfg.state_dir, JOURNAL_FILE)?;
+        // A refresh that left revealed leaves for the next one hands over to it in the same
+        // atomic journal write that ends this one (a crash before it repeats this tail).
+        let rest = self.refresh_rest(j)?;
+        let successor = if rest.is_empty() {
+            remove_durable(&self.cfg.state_dir, JOURNAL_FILE)?;
+            None
+        } else {
+            let next = self.refresh_journal(rest)?;
+            self.write_journal(&next)?;
+            Some(next)
+        };
         let mut hits = Vec::with_capacity(p.hits.len());
         for h in &p.hits {
             hits.push(PrivateHit {
@@ -1296,8 +1433,13 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
                 payload: h.payload.clone(),
             });
         }
-        if matches!(j.op, JournalOp::Search { .. }) {
-            self.stats.searches_completed += 1;
+        match j.op {
+            JournalOp::Search { .. } => self.stats.searches_completed += 1,
+            JournalOp::Refresh { .. } => self.stats.refreshes_completed += 1,
+            JournalOp::Genesis => {}
+        }
+        if let Some(next) = successor {
+            *j = next;
         }
         Ok((receipt, hits))
     }
@@ -1322,9 +1464,35 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             request_id: request_id.clone(),
             hits,
         };
+        if j.abandon.is_some() {
+            // An abandon was journaled but not answered: resend it, then refresh.
+            self.send_abandon(j).await?;
+            self.drive_refresh(j).await?;
+            return Ok(RecoveryOutcome::Refreshed { request_id });
+        }
+        let refresh = matches!(j.op, JournalOp::Refresh { .. });
         if let Some(r) = j.receipt.clone() {
             let (_, hits) = self.finish_after_receipt(j, r).await?;
-            return Ok(completed(hits));
+            self.continue_refresh(j).await?;
+            return Ok(if refresh {
+                RecoveryOutcome::Refreshed { request_id }
+            } else {
+                completed(hits)
+            });
+        }
+        if refresh && j.prepared.is_none() && !j.has_reads() {
+            // Nothing of the refresh was read yet: start it afresh under a new request id
+            // (a session the old one may have opened expires without reads, which needs no
+            // recovery). The new journal replaces the old one in one atomic write.
+            let JournalOp::Refresh { revealed } = &j.op else {
+                return Err(internal("not a refresh"));
+            };
+            let mut fresh = self.refresh_journal(revealed.clone())?;
+            self.write_journal(&fresh)?;
+            std::mem::swap(j, &mut fresh);
+            let request_id = j.request_id.clone();
+            self.drive_refresh(j).await?;
+            return Ok(RecoveryOutcome::Refreshed { request_id });
         }
         if j.prepared.is_some() {
             let receipt = match self.send_prepared(j).await {
@@ -1333,7 +1501,12 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
                 Err(e) => return Err(e),
             };
             let (_, hits) = self.finish_after_receipt(j, receipt).await?;
-            return Ok(completed(hits));
+            self.continue_refresh(j).await?;
+            return Ok(if refresh {
+                RecoveryOutcome::Refreshed { request_id }
+            } else {
+                completed(hits)
+            });
         }
         if j.has_reads() {
             let origin = j
@@ -1349,12 +1522,17 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
                     },
                 )
                 .await?;
-            let prepared = self.execute_search(j, &sess).await?;
+            let prepared = self.execute_op(j, &sess).await?;
             j.set_prepared(prepared);
             self.write_journal(j)?;
             let receipt = self.send_prepared(j).await?;
             let (_, hits) = self.finish_after_receipt(j, receipt).await?;
-            return Ok(completed(hits));
+            self.continue_refresh(j).await?;
+            return Ok(if refresh {
+                RecoveryOutcome::Refreshed { request_id }
+            } else {
+                completed(hits)
+            });
         }
         self.abort_journal(j).await?;
         Ok(RecoveryOutcome::Aborted { request_id })
@@ -1379,7 +1557,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         }
         let sess = match &j.op {
             JournalOp::Genesis => self.open_session(j, SessionKind::Genesis).await?,
-            JournalOp::Search { .. } => {
+            JournalOp::Search { .. } | JournalOp::Refresh { .. } => {
                 let origin = j
                     .session
                     .as_ref()
@@ -1407,7 +1585,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
                 // The open request may have reached the server; re-open idempotently.
                 let kind = match j.op {
                     JournalOp::Genesis => SessionKind::Genesis,
-                    JournalOp::Search { .. } => SessionKind::Search,
+                    JournalOp::Search { .. } | JournalOp::Refresh { .. } => SessionKind::Search,
                 };
                 let expires = self.open_expiry(j, &kind)?;
                 let req = self.open_request(j, &kind, expires);
@@ -1456,17 +1634,358 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         remove_durable(&self.cfg.state_dir, JOURNAL_FILE)
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Abandon and refresh (RECOVERY §7)
+    // -----------------------------------------------------------------------------------------
+
+    /// Owner-signed abandon of the unresolved operation(s) at the checkpoint's revision, then a
+    /// refresh of every position they revealed.
+    ///
+    /// 1. A journaled operation of this client is recovered first. If that fails with an error
+    ///    that every deterministic retry repeats (not [`recovery_transient`]; for example a
+    ///    writeback over the manifest limit), the operation is abandoned instead: its windows
+    ///    become the refresh's revealed set. An operation the service committed is never
+    ///    abandoned.
+    /// 2. The abandon is journaled (one atomic write that replaces the old journal) and sent;
+    ///    the service answers with every window the abandoned operations recorded (that is how
+    ///    an operation whose journal was lost is covered).
+    /// 3. Refresh: search-shaped sessions read the revealed leaves (as many per session as the
+    ///    writeback limit allows; [`refresh_split`]) and give every block whose position is one
+    ///    of them a fresh uniform leaf, then commit. Until the last one commits, no search may
+    ///    start, so no later access reuses a position the abandoned operation showed (position
+    ///    reuse would link the abandoned query to later ones).
+    ///
+    /// The service refuses the abandon (`LEASE_FENCED`) while a session other than a recovery
+    /// of the abandoned operation is live; the recovery session a replay in step 1 leaves open
+    /// is abandoned with the operation. Once journaled, a retry (or [`Self::recover`]) resends
+    /// the abandon without another replay.
+    pub async fn abandon_unresolved(&mut self) -> Result<AbandonSessionResponse> {
+        let mut carried: Vec<JournalWindow> = Vec::new();
+        if self.journal.as_ref().is_some_and(|j| j.abandon.is_none()) {
+            match self.recover().await {
+                Ok(_) => {}
+                Err(e) if recovery_transient(&e) => return Err(e),
+                Err(e) => {
+                    let j = self.journal.take().ok_or(e.clone())?;
+                    if let Err(refused) = self.check_abandonable(&j).await {
+                        self.journal = Some(j);
+                        return Err(refused);
+                    }
+                    carried = revealed_by(&j);
+                    // Kept in memory until the refresh journal below replaces it on disk.
+                    self.journal = Some(j);
+                }
+            }
+        }
+        let mut j = match self.journal.take() {
+            Some(j) if j.abandon.is_some() => j,
+            old => {
+                let mut fresh = self.refresh_journal(carried)?;
+                fresh.abandon = Some(PendingAbandon {
+                    request_id: new_request_id()?,
+                    expires_at_unix_ms: self
+                        .transport
+                        .now_unix_ms()
+                        .saturating_add(OPEN_AUTHORIZATION_TTL_MS),
+                });
+                if let Err(e) = self.write_journal(&fresh) {
+                    self.journal = old;
+                    return Err(e);
+                }
+                fresh
+            }
+        };
+        let res = async {
+            let resp = self.send_abandon(&mut j).await?;
+            self.drive_refresh(&mut j).await?;
+            Ok(resp)
+        }
+        .await;
+        self.settle(j, res)
+    }
+
+    /// An operation may be abandoned unless the service may have applied it.
+    async fn check_abandonable(&self, j: &Journal) -> Result<()> {
+        if j.receipt.is_some() {
+            return Err(code(
+                ErrorCode::RecoveryRequired,
+                "the operation was committed; finish it with recover",
+            ));
+        }
+        if matches!(j.op, JournalOp::Genesis) {
+            return Err(code(
+                ErrorCode::RecoveryRequired,
+                "a bulk load cannot be abandoned",
+            ));
+        }
+        if j.prepared.is_some() {
+            match self.transport.get_operation(&j.request_id).await {
+                Ok(v) if v.status == OperationStatus::Committed => {
+                    return Err(integrity(
+                        "the service committed the operation; it cannot be abandoned",
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// A refresh journal at the promoted checkpoint.
+    fn refresh_journal(&mut self, revealed: Vec<JournalWindow>) -> Result<Journal> {
+        let (revision, roots) = match &self.state {
+            Some(s) => (s.access_revision, s.roots.clone()),
+            None => return Err(code(ErrorCode::NotFound, "collection not loaded")),
+        };
+        let seed = self.take_op_seed()?;
+        Ok(Journal::new(
+            new_request_id()?,
+            JournalOp::Refresh { revealed },
+            *seed.expose(),
+            revision,
+            roots,
+            self.commitment,
+        ))
+    }
+
+    /// Send the journaled abandon (re-signed under a new request id once its authorization
+    /// is about to expire), merge the windows the service reports into the refresh, and
+    /// journal that the abandon was answered.
+    async fn send_abandon(&mut self, j: &mut Journal) -> Result<AbandonSessionResponse> {
+        let mut pa = j.abandon.clone().ok_or(internal("no abandon pending"))?;
+        let now = self.transport.now_unix_ms();
+        if pa.expires_at_unix_ms <= now.saturating_add(OPEN_AUTHORIZATION_MARGIN_MS) {
+            pa = PendingAbandon {
+                request_id: new_request_id()?,
+                expires_at_unix_ms: now.saturating_add(OPEN_AUTHORIZATION_TTL_MS),
+            };
+            j.abandon = Some(pa.clone());
+            self.write_journal(j)?;
+        }
+        let owner_signature = sign_private_abandon(
+            self.secrets.signing_key(),
+            self.secrets.signing_key_id(),
+            &self.cfg.tenant_id,
+            &self.manifest.collection_id,
+            &self.manifest.incarnation_id,
+            &pa.request_id,
+            j.baseline_revision,
+            pa.expires_at_unix_ms,
+        );
+        let req = AbandonSessionRequest {
+            tenant_id: self.cfg.tenant_id.clone(),
+            request_id: pa.request_id.clone(),
+            baseline_revision: j.baseline_revision,
+            expires_at_unix_ms: pa.expires_at_unix_ms,
+            owner_signature,
+        };
+        let resp = self.transport.abandon(&req).await?;
+        let JournalOp::Refresh { revealed } = &mut j.op else {
+            return Err(internal("abandon outside a refresh"));
+        };
+        for w in &resp.revealed_windows {
+            let geom = if w.index == self.hnsw_idx {
+                &self.hnsw_geom
+            } else if w.index == self.result_idx {
+                &self.result_geom
+            } else {
+                return Err(integrity("abandon response names an unknown index"));
+            };
+            if w.leaves.iter().any(|l| *l >= geom.leaf_count()) {
+                return Err(integrity("abandon response leaf out of range"));
+            }
+            revealed.push(JournalWindow {
+                seq: w.seq,
+                index: w.index.clone(),
+                leaves: w.leaves.clone(),
+            });
+        }
+        j.abandon = None;
+        self.write_journal(j)?;
+        self.stats.abandons_sent += 1;
+        Ok(resp)
+    }
+
+    /// Run the refresh of a journal whose abandon was answered, and every refresh it hands
+    /// over to (nothing to do, and the journal is removed, when no position was revealed).
+    async fn drive_refresh(&mut self, j: &mut Journal) -> Result<()> {
+        let JournalOp::Refresh { revealed } = &j.op else {
+            return Err(internal("not a refresh"));
+        };
+        if revealed.is_empty() {
+            return remove_durable(&self.cfg.state_dir, JOURNAL_FILE);
+        }
+        loop {
+            let sess = self.open_session(j, SessionKind::Search).await?;
+            let prepared = self.execute_op(j, &sess).await?;
+            j.set_prepared(prepared);
+            self.write_journal(j)?;
+            let receipt = self.send_prepared(j).await?;
+            self.finish_after_receipt(j, receipt).await?;
+            if j.receipt.is_some() {
+                return Ok(());
+            }
+            // `finish_after_receipt` installed the next refresh: run it.
+        }
+    }
+
+    /// After a refresh finished during recovery: run the refresh it handed over to, if any.
+    async fn continue_refresh(&mut self, j: &mut Journal) -> Result<()> {
+        if matches!(j.op, JournalOp::Refresh { .. }) && j.receipt.is_none() {
+            self.drive_refresh(j).await?;
+        }
+        Ok(())
+    }
+
+    /// Distinct revealed leaves per index (hnsw, result).
+    fn revealed_leaves(
+        &self,
+        revealed: &[JournalWindow],
+    ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
+        let (mut h, mut r) = (BTreeSet::new(), BTreeSet::new());
+        for w in revealed {
+            let (set, geom) = if w.index == self.hnsw_idx {
+                (&mut h, &self.hnsw_geom)
+            } else if w.index == self.result_idx {
+                (&mut r, &self.result_geom)
+            } else {
+                return Err(integrity("revealed window names an unknown index"));
+            };
+            for l in &w.leaves {
+                if *l >= geom.leaf_count() {
+                    return Err(integrity("revealed leaf out of range"));
+                }
+                set.insert(*l);
+            }
+        }
+        Ok((h, r))
+    }
+
+    /// This refresh's share of the revealed leaves (hnsw, result) and what is left for the
+    /// next one; see [`refresh_split`].
+    fn refresh_chunks(&self, revealed: &[JournalWindow]) -> Result<(RefreshChunk, RefreshChunk)> {
+        let (rh, rr) = self.revealed_leaves(revealed)?;
+        let b = &self.pi.budget;
+        let caps = (
+            b.hnsw_rounds() as usize * b.paths_per_round as usize,
+            b.result_rounds as usize * b.result_paths_per_round as usize,
+        );
+        refresh_split(
+            &rh,
+            &rr,
+            (self.hnsw_geom.height, self.result_geom.height),
+            caps,
+            (
+                self.hnsw_cipher.ciphertext_len(),
+                self.result_cipher.ciphertext_len(),
+            ),
+            self.manifest.limits.private_writeback_bytes as usize,
+        )
+    }
+
+    /// The revealed windows a refresh leaves for the next one (empty: none needed).
+    fn refresh_rest(&self, j: &Journal) -> Result<Vec<JournalWindow>> {
+        let JournalOp::Refresh { revealed } = &j.op else {
+            return Ok(Vec::new());
+        };
+        let (h, r) = self.refresh_chunks(revealed)?;
+        let mut rest = Vec::new();
+        for (index, chunk) in [(&self.hnsw_idx, h), (&self.result_idx, r)] {
+            if !chunk.rest.is_empty() {
+                rest.push(JournalWindow {
+                    seq: 0,
+                    index: index.clone(),
+                    leaves: chunk.rest,
+                });
+            }
+        }
+        Ok(rest)
+    }
+
+    /// The refresh's windows: its share of the revealed leaves (ascending, so the order says
+    /// nothing), padded to the search shape by repeating them (so the writeback is exactly the
+    /// union of the revealed paths and fits the manifest limit whenever one revealed path
+    /// does; a refresh with no leaf left in one index reads one uniform dummy path there).
+    /// Every block whose position is one of these leaves gets a fresh uniform leaf, and the
+    /// union of the read paths is written back like after a search. The server learns nothing
+    /// it did not know: it already saw every revealed leaf, and the dummies and the new
+    /// positions are fresh uniform values.
+    async fn execute_refresh(&mut self, j: &mut Journal, sess: &SessionCtx) -> Result<Prepared> {
+        let state = self
+            .state
+            .clone()
+            .ok_or(internal("no checkpoint for refresh"))?;
+        if state.access_revision != j.baseline_revision || state.roots != j.baseline_roots {
+            return Err(internal("journal does not match the checkpoint"));
+        }
+        let JournalOp::Refresh { revealed } = &j.op else {
+            return Err(internal("journal is not a refresh"));
+        };
+        let (ch, cr) = self.refresh_chunks(revealed)?;
+        let seed = OpSeed::from_bytes(j.op_seed()?);
+        let b = &self.pi.budget;
+        let (p, pr) = (
+            b.paths_per_round as usize,
+            b.result_paths_per_round as usize,
+        );
+        let (hnsw_rounds, result_rounds) = (b.hnsw_rounds(), b.result_rounds);
+        let mut hs = OramSession::new(
+            self.hnsw_geom,
+            state.hnsw.clone(),
+            seed.rng(&self.manifest, purpose::HNSW_ACCESS)?,
+        );
+        let mut rs = OramSession::new(
+            self.result_geom,
+            state.result.clone(),
+            seed.rng(&self.manifest, purpose::RESULT_ACCESS)?,
+        );
+        let hl = refresh_slots(&ch.now, hnsw_rounds as usize * p, &mut hs)?;
+        let rl = refresh_slots(&cr.now, result_rounds as usize * pr, &mut rs)?;
+        let mut digests = Vec::with_capacity(b.total_windows() as usize);
+        for seq in 0..hnsw_rounds {
+            let s = seq as usize * p;
+            let leaves = hl[s..s + p].to_vec();
+            self.window(j, sess, &state, seq, true, &leaves, &mut hs, &mut digests)
+                .await?;
+        }
+        for r in 0..result_rounds {
+            let s = r as usize * pr;
+            let leaves = rl[s..s + pr].to_vec();
+            self.window(
+                j,
+                sess,
+                &state,
+                hnsw_rounds + r,
+                false,
+                &leaves,
+                &mut rs,
+                &mut digests,
+            )
+            .await?;
+        }
+        hs.remap_revealed(&ch.now.iter().copied().collect())?;
+        rs.remap_revealed(&cr.now.iter().copied().collect())?;
+        self.prepare_writeback(j, sess, &seed, &state, hs, rs, &digests, Vec::new())
+    }
+
     /// Abandon the pending operation. Allowed only before its first read; after a read the
     /// operation must be completed with [`Self::recover`] (spec §15).
     pub async fn abort_pending(&mut self) -> Result<()> {
         let Some(mut j) = self.journal.take() else {
             return Ok(());
         };
-        if j.has_reads() || j.prepared.is_some() || j.receipt.is_some() {
+        if j.has_reads()
+            || j.prepared.is_some()
+            || j.receipt.is_some()
+            || matches!(j.op, JournalOp::Refresh { .. })
+        {
             self.journal = Some(j);
             return Err(code(
                 ErrorCode::RecoveryRequired,
-                "a read was sent; the operation must be recovered",
+                "a read was sent (or revealed positions await a refresh); the operation must be \
+                 recovered",
             ));
         }
         let res = self.abort_journal(&mut j).await;
@@ -1539,6 +2058,169 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
 
 /// Split buckets into consecutive chunks of at most `max_count` buckets and `max_bytes`
 /// ciphertext bytes (a single larger bucket forms its own chunk).
+/// One index's revealed leaves, split into this refresh's share and the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RefreshChunk {
+    now: Vec<u64>,
+    rest: Vec<u64>,
+}
+
+/// Split the revealed leaves (ascending) into what one refresh reads and what is left for
+/// the next: as many leaves as the window shape holds, in ascending order (hnsw first), while
+/// the union of their paths (an index with no leaf counts one dummy path) stays within the
+/// manifest writeback limit. Deterministic, so a replayed refresh reads the same leaves. A
+/// refresh that cannot take a single leaf is refused with `LIMIT_EXCEEDED` (a manifest whose
+/// limit is below one path per index; rebuild the index).
+fn refresh_split(
+    rh: &BTreeSet<u64>,
+    rr: &BTreeSet<u64>,
+    heights: (u32, u32),
+    caps: (usize, usize),
+    ciphertext_lens: (usize, usize),
+    limit: usize,
+) -> Result<(RefreshChunk, RefreshChunk)> {
+    let mut sets: [BTreeSet<u64>; 2] = [BTreeSet::new(), BTreeSet::new()];
+    let mut now: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+    let hs = [heights.0, heights.1];
+    let lens = [ciphertext_lens.0, ciphertext_lens.1];
+    let cost = |sets: &[BTreeSet<u64>; 2]| -> usize {
+        (0..2)
+            .map(|i| {
+                let n = if sets[i].is_empty() {
+                    hs[i] as usize + 1
+                } else {
+                    sets[i].len()
+                };
+                n.saturating_mul(lens[i])
+            })
+            .sum()
+    };
+    'outer: for (i, (leaves, cap)) in [(rh, caps.0), (rr, caps.1)].into_iter().enumerate() {
+        for &leaf in leaves {
+            if now[i].len() == cap {
+                break;
+            }
+            let mut next = sets.clone();
+            next[i].extend(path(leaf, hs[i])?);
+            if cost(&next) > limit {
+                break 'outer;
+            }
+            sets = next;
+            now[i].push(leaf);
+        }
+    }
+    if now[0].is_empty() && now[1].is_empty() && !(rh.is_empty() && rr.is_empty()) {
+        return Err(code(
+            ErrorCode::LimitExceeded,
+            "the writeback limit is below one refresh path; rebuild the index",
+        ));
+    }
+    let split = |all: &BTreeSet<u64>, now: Vec<u64>| RefreshChunk {
+        rest: all.iter().copied().filter(|l| !now.contains(l)).collect(),
+        now,
+    };
+    let [nh, nr] = now;
+    Ok((split(rh, nh), split(rr, nr)))
+}
+
+/// `width` window slots for a refresh: `leaves` repeated in order, or one uniform dummy leaf
+/// (repeated) when there is none.
+fn refresh_slots(leaves: &[u64], width: usize, oram: &mut OramSession) -> Result<Vec<u64>> {
+    let base = if leaves.is_empty() {
+        oram.plan(&[], 1)?
+    } else {
+        leaves.to_vec()
+    };
+    Ok(base.iter().copied().cycle().take(width).collect())
+}
+
+/// Every window an operation journal shows was (or may have been) sent, including the
+/// revealed set of a refresh that is itself being abandoned.
+fn revealed_by(j: &Journal) -> Vec<JournalWindow> {
+    let mut out = match &j.op {
+        JournalOp::Refresh { revealed } => revealed.clone(),
+        _ => Vec::new(),
+    };
+    out.extend(j.windows.iter().cloned());
+    out
+}
+
+/// Verify one read window against the trusted root when the server elides the buckets it
+/// already served earlier in the session (spec §14.1). `buckets` must be exactly the buckets of
+/// the union of the requested paths that this session has not received yet (ascending id);
+/// the others are taken from the session's record of verified ciphertext hashes. The frontier
+/// is unchanged (children of union buckets outside the union). Everything is recomputed up to
+/// the root, so a substituted, missing or extra bucket is detected.
+fn verify_elided_window(
+    index: &IndexName,
+    height: u32,
+    leaves: &[u64],
+    buckets: &[BucketWire],
+    frontier_hashes: &[sec_protocol::wire::FrontierHash],
+    expected_root: &Digest32,
+    oram: &OramSession,
+) -> Result<()> {
+    if leaves.is_empty() {
+        return Err(integrity("empty read window"));
+    }
+    let union = union_of_paths(leaves, height).map_err(|e| integrity(e.0))?;
+    let expected: Vec<u64> = union
+        .iter()
+        .copied()
+        .filter(|b| oram.served(*b).is_none())
+        .collect();
+    if buckets.len() != expected.len()
+        || buckets
+            .iter()
+            .zip(&expected)
+            .any(|(b, id)| b.bucket_id != *id)
+    {
+        return Err(integrity(
+            "window bucket set does not match the requested paths",
+        ));
+    }
+    let expected_frontier = frontier_of(&union, height);
+    if frontier_hashes.len() != expected_frontier.len()
+        || frontier_hashes
+            .iter()
+            .zip(&expected_frontier)
+            .any(|(f, id)| f.bucket_id != *id)
+    {
+        return Err(integrity(
+            "window frontier does not match the requested paths",
+        ));
+    }
+    let sent: BTreeMap<u64, (u64, Digest32)> = buckets
+        .iter()
+        .map(|b| (b.bucket_id, (b.write_revision, sha256(&b.ciphertext))))
+        .collect();
+    let mut hashes: BTreeMap<u64, Digest32> = frontier_hashes
+        .iter()
+        .map(|f| (f.bucket_id, f.hash))
+        .collect();
+    // Descending ids: children (larger ids) before their parent.
+    for id in union.iter().rev() {
+        let (rev, ct_hash) = match sent.get(id) {
+            Some(x) => *x,
+            None => oram
+                .served(*id)
+                .ok_or(internal("elided bucket not served"))?,
+        };
+        let (left, right) = match children(*id, height) {
+            None => (Digest32::ZERO, Digest32::ZERO),
+            Some((l, r)) => (
+                *hashes.get(&l).ok_or(integrity("missing child hash"))?,
+                *hashes.get(&r).ok_or(integrity("missing child hash"))?,
+            ),
+        };
+        hashes.insert(*id, node_hash(index, *id, rev, &ct_hash, &left, &right));
+    }
+    if hashes.get(&0) != Some(expected_root) {
+        return Err(integrity("window does not match trusted root"));
+    }
+    Ok(())
+}
+
 fn byte_chunks(buckets: &[BucketWire], max_count: usize, max_bytes: usize) -> Vec<&[BucketWire]> {
     let mut out = Vec::new();
     let mut start = 0;

@@ -87,12 +87,28 @@ fn ids(c: &CollectionView) -> (sec_protocol::ids::TenantId, CollectionId) {
     )
 }
 
+/// Every generation row, dropped ones included (`list_projection_generations` returns live
+/// generations only; dropped rows are found by key).
 async fn gens(s: &AppState, c: &CollectionView) -> Vec<ProjectionGeneration> {
     let (t, id) = ids(c);
-    s.store
+    let live = s
+        .store
         .list_projection_generations(&t, &id)
         .await
-        .expect("generations")
+        .expect("generations");
+    let top = live.last().map_or(0, |g| g.generation) + 8;
+    let mut out = Vec::new();
+    for g in 1..=top {
+        if let Some(row) = s
+            .store
+            .get_projection_generation(&t, &id, g)
+            .await
+            .expect("generation")
+        {
+            out.push(row);
+        }
+    }
+    out
 }
 
 async fn active(s: &AppState, c: &CollectionView) -> Option<ProjectionGeneration> {
@@ -401,10 +417,15 @@ async fn activation_cas_conflict_keeps_the_winner() {
             }
             Err(e) => {
                 // The projector won before the competitor's CAS: the competitor's activation is
-                // refused (stale expected pointer), and it cannot be activated over the newer
-                // winner either.
+                // refused (stale expected pointer). Its ready generation lost (below the
+                // active one): the projector's pass already dropped it from Qdrant like a
+                // retired generation, so it can never be activated over the winner.
                 projector_won = true;
-                assert_eq!(e.code, ErrorCode::StaleRevision, "{e:?}");
+                // NOT_FOUND: the pass dropped the losing generation before this CAS.
+                assert!(
+                    matches!(e.code, ErrorCode::StaleRevision | ErrorCode::NotFound),
+                    "{e:?}"
+                );
                 assert_eq!(completed, 1);
                 assert!(now.generation > comp.generation);
                 let again = h
@@ -419,11 +440,21 @@ async fn activation_cas_conflict_keeps_the_winner() {
                     )
                     .await
                     .expect_err("older generation");
-                assert_eq!(again.code, ErrorCode::StaleRevision);
                 assert!(
-                    qd.drop_generation(&GenerationName::new(&t, id, comp.generation))
+                    matches!(again.code, ErrorCode::StaleRevision | ErrorCode::NotFound),
+                    "{again:?}"
+                );
+                let lost = gens(&h.state, &c)
+                    .await
+                    .into_iter()
+                    .find(|x| x.generation == comp.generation)
+                    .expect("loser");
+                assert_eq!(lost.status, ProjectionStatus::Dropped);
+                assert!(
+                    !qd.drop_generation(&GenerationName::new(&t, id, comp.generation))
                         .await
-                        .expect("drop loser")
+                        .expect("drop loser"),
+                    "the losing build was left in Qdrant"
                 );
             }
         }

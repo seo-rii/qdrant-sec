@@ -11,14 +11,11 @@
 //! once its lease expires and lifts the freeze.
 
 use sec_policy::{CollectionContext, ExportContent, ImportPlan, ImportRecords};
-use sec_protocol::ids::{CollectionId, ExportId, IncarnationId, LogicalId};
+use sec_protocol::ids::{CollectionId, ExportId, LogicalId};
 use sec_protocol::profile::{Operation, Profile};
-use sec_protocol::wire::{
-    CollectionView, ExportItem, ExportManifest, ExportResponse, IndexedBucket,
-};
+use sec_protocol::wire::{ExportItem, ExportManifest, ExportResponse, IndexedBucket};
 use sec_protocol::{Digest32, ErrorCode, SecError};
 use sec_state::{CreateExportInput, ExportStatus, RecordMutation, WriteOp};
-use serde::Serialize;
 
 use super::collections::{signed_manifest, store_collection};
 use super::records::{client_mutations, managed_mutations, record_view, trusted_mutations};
@@ -26,26 +23,7 @@ use super::{CommandOutput, Exec, sub_request_digest, sub_request_id};
 
 const PAGE: u32 = 512;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ExportStatusView {
-    pub export_id: ExportId,
-    pub collection_id: CollectionId,
-    pub status: ExportStatus,
-    pub data_generation: u64,
-    pub access_revision: u64,
-    pub created_at_unix_ms: u64,
-}
-
-/// Import result with lineage of the source export (if one was given).
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportView {
-    pub collection: CollectionView,
-    pub imported_records: u64,
-    pub source_export_id: Option<ExportId>,
-    pub source_collection_id: Option<CollectionId>,
-    pub source_incarnation_id: Option<IncarnationId>,
-    pub source_content_digest: Option<Digest32>,
-}
+pub use sec_protocol::views::{ExportState, ExportStatusView, ImportView};
 
 pub fn content_digest(item_digests: &[Digest32]) -> Digest32 {
     sec_protocol::wire::export_content_digest(item_digests)
@@ -293,7 +271,11 @@ pub(super) async fn get_export(
     Ok(CommandOutput::ExportStatus(ExportStatusView {
         export_id: pin.export_id,
         collection_id: pin.collection_id,
-        status: pin.status,
+        status: match pin.status {
+            ExportStatus::Producing => ExportState::Producing,
+            ExportStatus::Completed => ExportState::Completed,
+            ExportStatus::Aborted => ExportState::Aborted,
+        },
         data_generation: pin.data_generation,
         access_revision: pin.access_revision,
         created_at_unix_ms: pin.created_at_ms,

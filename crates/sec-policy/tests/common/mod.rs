@@ -39,6 +39,8 @@ pub const NOW: u64 = 1_700_000_000_000;
 pub const OWNER_EXPIRY: u64 = NOW + 60_000;
 pub const CKKS_NAME: &str = "ckks-v2-n8192-d2-s50";
 pub const CTX: Digest32 = Digest32([0x42; 32]);
+/// The owner's own context of client_ckks_storage fixtures (no configured worker has it).
+pub const CLIENT_CTX: Digest32 = Digest32([0x45; 32]);
 pub const COLLECTION: u128 = 0x1000;
 pub const NEW_COLLECTION: u128 = 0x2000;
 pub const SESSION: u128 = 0x5000;
@@ -169,9 +171,9 @@ pub fn public_fields() -> Vec<PublicField> {
 }
 
 pub fn manifest_for(profile: Profile, collection: u128) -> SecurityManifest {
-    let ckks = |trusted: bool| CkksProfileRef {
+    let ckks = |trusted: bool, digest: Digest32| CkksProfileRef {
         profile_name: CKKS_NAME.into(),
-        context_digest: CTX,
+        context_digest: digest,
         packing: CkksPacking::OneVectorPerCiphertext,
         result_mask: true,
         trusted_plaintext_ingest: trusted,
@@ -211,13 +213,13 @@ pub fn manifest_for(profile: Profile, collection: u128) -> SecurityManifest {
             m.authority = service;
             m.payload_protection = PayloadProtection::None;
             m.public_fields = public_fields();
-            m.ckks = Some(ckks(true));
+            m.ckks = Some(ckks(true, CTX));
             m.context_digest = Some(CTX);
         }
         Profile::ClientCkksStorage => {
             m.public_fields = public_fields();
-            m.ckks = Some(ckks(false));
-            m.context_digest = Some(CTX);
+            m.ckks = Some(ckks(false, CLIENT_CTX));
+            m.context_digest = Some(CLIENT_CTX);
         }
         Profile::PrivateAnnIdsVisible => {
             m.private_index = Some(private_params());
@@ -381,6 +383,7 @@ pub fn empty_record(id: &str) -> RecordWrite {
         ckks: None,
         client_payload: None,
         signature: None,
+        owner_version: None,
     }
 }
 
@@ -400,8 +403,12 @@ pub fn record_for(m: &SecurityManifest, id: &str) -> RecordWrite {
             r
         }
         Profile::ClientCkksStorage => {
-            r.ckks = Some(ckks_ct(64));
+            r.ckks = Some(CkksCiphertextWire {
+                context_digest: CLIENT_CTX,
+                ciphertext: vec![0xC7; 64],
+            });
             r.client_payload = Some(client_envelope(m));
+            r.owner_version = Some(1);
             sign_rec(m, r)
         }
         _ => panic!("no records in private profiles"),

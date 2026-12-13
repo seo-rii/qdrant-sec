@@ -73,6 +73,24 @@ pub enum JournalOp {
         query: Vec<u8>,
         k: u32,
     },
+    /// Re-randomize the positions an abandoned operation revealed (RECOVERY §7.2): read
+    /// exactly the `revealed` leaves (plus uniform dummies to the fixed shape) and give every
+    /// block whose position is one of them a fresh, never revealed leaf. Runs as a search
+    /// session with no results.
+    Refresh {
+        /// Windows the abandoned operation(s) showed the server, from the local journal and
+        /// the service's abandon response.
+        revealed: Vec<JournalWindow>,
+    },
+}
+
+/// An owner-signed abandon that has to reach the service before the refresh may start
+/// (journaled first, so a resend after a crash is byte-identical).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAbandon {
+    pub request_id: RequestId,
+    pub expires_at_unix_ms: u64,
 }
 
 /// One window, journaled before it is sent.
@@ -137,6 +155,9 @@ pub struct Journal {
     /// once (absent in older journals).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_expires_at_unix_ms: Option<u64>,
+    /// `Refresh` only: the abandon that precedes it, until the service answered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandon: Option<PendingAbandon>,
 }
 
 impl fmt::Debug for Journal {
@@ -185,6 +206,7 @@ impl Journal {
             receipt: None,
             promoted: false,
             open_expires_at_unix_ms: None,
+            abandon: None,
         }
     }
 

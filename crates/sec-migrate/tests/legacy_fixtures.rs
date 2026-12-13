@@ -150,6 +150,35 @@ fn keyring_files_must_be_private_and_worker_needs_ack() {
         LegacyKeyring::load(&p).expect_err("world readable").code,
         ErrorCode::PermissionDenied
     );
+    // Read once through the checked descriptor: a symlink to a private file and a private
+    // file in a directory others can write (swappable after a check) are refused as well.
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let link = dir.path().join("keyring-link.json");
+    std::os::unix::fs::symlink(&p, &link).expect("symlink");
+    assert_eq!(
+        LegacyKeyring::load(&link).expect_err("symlink").code,
+        ErrorCode::PermissionDenied
+    );
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).expect("dir");
+    let q = shared.join("keyring.json");
+    std::fs::copy(&p, &q).expect("copy");
+    std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    LegacyKeyring::load(&q).expect("private directory");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    assert_eq!(
+        LegacyKeyring::load(&q)
+            .expect_err("writable directory")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        sec_migrate::owner::PlaintextSource::load(&q)
+            .expect_err("writable directory")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let mut a = auth("docs");
     a.ack = "yes".into();
     assert_eq!(

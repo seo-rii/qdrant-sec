@@ -21,8 +21,8 @@ use sec_client::records::{
 };
 use sec_client::views::CapabilitiesView;
 use sec_client::{
-    ManifestBuilder, NonceBudgetStore, OwnerKeys, PayloadSealer, PrivateParamsBuilder, SecClient,
-    new_request_id,
+    ClientCkksContext, ManifestBuilder, NonceBudgetStore, OwnerKeys, PayloadSealer,
+    PrivateParamsBuilder, SecClient, new_request_id, owner_version_now,
 };
 use sec_protocol::ErrorCode;
 use sec_protocol::manifest::{SecurityManifest, SignedManifest};
@@ -46,6 +46,9 @@ pub struct ImportContext<'a> {
     pub owner: Option<Arc<OwnerKeys>>,
     /// Encryption under the destination CKKS context (client_ckks_storage).
     pub ckks_encryptor: Option<&'a dyn CkksEncrypt>,
+    /// The owner's own CKKS context (client_ckks_storage): public material only; the
+    /// service never holds its secret key.
+    pub client_ckks_context: Option<&'a ClientCkksContext>,
 }
 
 /// The destination after the import.
@@ -196,14 +199,39 @@ pub async fn destination_manifest(
         }
         Profile::ClientCkksStorage => {
             let owner = need_owner(ctx)?;
-            let info = ckks_info()?;
-            if ds.dimension > info.max_dimension {
+            // The owner's own context: a service context (whose secret key the service
+            // holds) is never used for client-side storage.
+            let cc = ctx.client_ckks_context.ok_or_else(|| {
+                err(
+                    ErrorCode::PermissionDenied,
+                    "client_ckks_storage needs the owner's own CKKS context",
+                )
+            })?;
+            if let Some(name) = plan.ckks_profile.as_deref()
+                && name != cc.profile_name()
+            {
+                return fail(
+                    ErrorCode::ContextMismatch,
+                    "the plan names another CKKS profile than the owner's context",
+                );
+            }
+            if caps
+                .ckks_profiles
+                .iter()
+                .any(|p| p.context_digest == cc.context_digest())
+            {
+                return fail(
+                    ErrorCode::ContextMismatch,
+                    "the owner's CKKS context is a service context; client_ckks_storage needs a client-owned one",
+                );
+            }
+            if ds.dimension > cc.max_dimension() {
                 return fail(
                     ErrorCode::LimitExceeded,
                     "vectors are larger than the destination CKKS context",
                 );
             }
-            let s = builder(plan, ds).client_ckks_storage(&owner, &info)?;
+            let s = builder(plan, ds).client_ckks_storage(&owner, cc)?;
             Ok((s.manifest.clone(), Some(s)))
         }
         Profile::PrivateAnnIdsVisible | Profile::PrivateAnnIdsHidden => {
@@ -295,20 +323,19 @@ pub(crate) async fn abandon(
     step: &str,
     cause: sec_protocol::SecError,
 ) -> sec_protocol::SecError {
-    let deleted = match new_request_id("migrate-cleanup") {
-        Ok(rid) => client.delete_collection(cid, &rid).await.is_ok(),
-        Err(_) => false,
+    let outcome = match new_request_id("migrate-cleanup") {
+        Ok(rid) => match client.delete_collection(cid, &rid).await {
+            Ok(_) => "was deleted",
+            Err(e) if e.code == ErrorCode::NotFound => "was not created",
+            Err(_) => "could NOT be deleted; delete it manually",
+        },
+        Err(_) => "could NOT be deleted; delete it manually",
     };
     err(
         cause.code,
         format!(
-            "{step} into {cid} failed: {} (destination {})",
-            cause.message,
-            if deleted {
-                "was deleted"
-            } else {
-                "could NOT be deleted; delete it manually"
-            }
+            "{step} into {cid} failed: {} (destination {outcome})",
+            cause.message
         ),
     )
 }
@@ -347,16 +374,20 @@ pub async fn import(
             "the service stored another manifest",
         );
     }
-    let receipts = match write_all(ctx, &signed.manifest, ds).await {
+    let written = async {
+        let receipts = write_all(ctx, &signed.manifest, ds).await?;
+        let view = ctx
+            .client
+            .get_collection(&signed.manifest.collection_id)
+            .await?;
+        Ok::<_, sec_protocol::SecError>((receipts, view))
+    };
+    let (receipts, view) = match written.await {
         Ok(r) => r,
         Err(e) => {
             return Err(abandon(ctx.client, &signed.manifest.collection_id, "import", e).await);
         }
     };
-    let view = ctx
-        .client
-        .get_collection(&signed.manifest.collection_id)
-        .await?;
     Ok(Imported {
         manifest: signed,
         view,
@@ -380,6 +411,7 @@ async fn write_all(
     let cid = m.collection_id;
     let max = m.limits.max_batch_records as usize;
     let mut receipts = Vec::new();
+    let mut last_version = 0u64;
     let mut seen = BTreeSet::new();
     for r in &ds.records {
         if !seen.insert(r.logical_id.clone()) {
@@ -488,6 +520,9 @@ async fn write_all(
                     .filter_map(|(r, p)| p.as_ref().map(|p| (&r.logical_id, p.as_slice())))
                     .collect();
                 let mut sealed = sealer.seal_many(&items)?.into_iter();
+                // One owner record version per batch; versions only grow (microseconds).
+                let version = owner_version_now().max(last_version.saturating_add(1));
+                last_version = version;
                 let mut out = Vec::with_capacity(batch.len());
                 for ((r, ct), p) in batch.iter().zip(cts).zip(&payloads) {
                     let env = match p {
@@ -506,6 +541,7 @@ async fn write_all(
                         ct,
                         env,
                         r.public.clone(),
+                        Some(version),
                     )?);
                 }
                 out
@@ -554,7 +590,6 @@ async fn import_private(
     if let Some(ttl) = pp.session_ttl_ms {
         cfg.session_ttl_ms = ttl;
     }
-    let mut pc = PrivateCollection::create(ctx.client.clone(), owner, signed.clone(), cfg).await?;
     let records: Vec<PrivateRecord> = ds
         .records
         .iter()
@@ -571,24 +606,112 @@ async fn import_private(
             })
         })
         .collect::<Result<_>>()?;
-    let receipt = match pc.bulk_build(records).await {
+    // Every failure after this point deletes the destination and the fresh state directory
+    // (the handle, and with it the directory lock, is dropped before the removal).
+    let built = async {
+        let mut pc =
+            PrivateCollection::create(ctx.client.clone(), owner, signed.clone(), cfg).await?;
+        let receipt = pc.bulk_build(records).await?;
+        let view = ctx.client.get_collection(pc.collection_id()).await?;
+        pc.check_head(Some(view.clone())).await?;
+        Ok::<_, sec_protocol::SecError>((pc, receipt, view))
+    };
+    let (pc, receipt, view) = match built.await {
         Ok(r) => r,
         Err(e) => {
-            return Err(abandon(
+            let e = abandon(
                 ctx.client,
                 &signed.manifest.collection_id,
                 "private rebuild",
                 e,
             )
-            .await);
+            .await;
+            return Err(remove_fresh_state_dir(&pp.state_dir, e));
         }
     };
-    let view = ctx.client.get_collection(pc.collection_id()).await?;
-    pc.check_head(Some(view.clone())).await?;
     Ok(Imported {
         manifest: signed,
         view,
         receipts: vec![receipt],
         private: Some(pc),
     })
+}
+
+/// The state directory of a private rebuild's validation replica (a sibling of the
+/// production state directory).
+pub fn replica_state_dir(production: &std::path::Path) -> std::path::PathBuf {
+    let mut p = production.as_os_str().to_owned();
+    p.push(".validation-replica");
+    std::path::PathBuf::from(p)
+}
+
+/// Private rebuilds (spec §21.2): build a validation replica — a second collection with its
+/// own collection and incarnation ids, layout, position maps and checkpoint, from the same
+/// dataset — so validation searches never run on (and never advance) the production
+/// checkpoint. Drop it with [`drop_validation_replica`].
+pub async fn import_validation_replica(
+    ctx: &ImportContext<'_>,
+    plan: &DestinationPlan,
+    ds: &SourceDataset,
+) -> Result<Imported> {
+    let pp = plan
+        .private
+        .as_ref()
+        .ok_or_else(|| err(ErrorCode::InvalidArgument, "private plan missing"))?;
+    let mut rplan = plan.clone();
+    if let Some(rp) = rplan.private.as_mut() {
+        rp.state_dir = replica_state_dir(&pp.state_dir);
+    }
+    let (_, signed) = destination_manifest(ctx, &rplan, ds).await?;
+    let signed = signed.ok_or_else(|| err(ErrorCode::Internal, "unsigned manifest"))?;
+    import_private(ctx, &rplan, ds, signed).await
+}
+
+/// Delete a validation replica and its state directory.
+pub async fn drop_validation_replica(
+    client: &SecClient,
+    replica: Imported,
+    production_state_dir: &std::path::Path,
+) -> Result<()> {
+    let cid = replica.manifest.manifest.collection_id;
+    drop(replica);
+    let rid = new_request_id("migrate-replica-drop")?;
+    let deleted = client.delete_collection(&cid, &rid).await;
+    let dir = replica_state_dir(production_state_dir);
+    let removed = match std::fs::symlink_metadata(&dir) {
+        Err(_) => true,
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dir).is_ok(),
+        Ok(_) => false,
+    };
+    deleted?;
+    if !removed {
+        return fail(
+            ErrorCode::Internal,
+            "the validation replica's state directory could not be removed",
+        );
+    }
+    Ok(())
+}
+
+/// Remove a state directory this import created (best effort) and say so in the error.
+fn remove_fresh_state_dir(
+    dir: &std::path::Path,
+    cause: sec_protocol::SecError,
+) -> sec_protocol::SecError {
+    let removed = match std::fs::symlink_metadata(dir) {
+        Err(_) => true,
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(dir).is_ok(),
+        Ok(_) => false,
+    };
+    if removed {
+        cause
+    } else {
+        err(
+            cause.code,
+            format!(
+                "{}; the new private state directory could NOT be removed; remove it manually",
+                cause.message
+            ),
+        )
+    }
 }

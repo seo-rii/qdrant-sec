@@ -147,8 +147,7 @@ impl OwnerKeys {
     /// Load a key file written by [`Self::save`]. Refuses files that group/other can access.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        check_private_file(path)?;
-        let text = Zeroizing::new(read_bounded(path, MAX_KEY_FILE)?);
+        let text = read_private_file(path, MAX_KEY_FILE)?;
         let kf: KeyFile =
             serde_json::from_slice(&text).map_err(|_| invalid("malformed owner key file"))?;
         if kf.format != FORMAT {
@@ -333,9 +332,32 @@ impl OwnerKeys {
     }
 }
 
-/// Refuse anything but a regular file without group/other permissions.
-pub(crate) fn check_private_file(path: &Path) -> Result<()> {
-    let md = fs_err::symlink_metadata(path).map_err(io)?;
+/// Read a private file (key file, budget file): opened once without following a symlink
+/// (`O_NOFOLLOW`, `O_NONBLOCK`), then the open descriptor must be a regular file without
+/// group/other permissions, owned by the effective user (or root), at most `max` bytes. The
+/// content comes from that descriptor, so the checked file is the file read. The parent
+/// directory is checked too ([`check_parent_dir`]): nobody else can swap the file.
+pub fn read_private_file(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    check_parent_dir(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return err(
+                ErrorCode::PermissionDenied,
+                "key file must be a regular file (not a symbolic link)",
+            );
+        }
+        io(e)
+    })?;
+    let md = f.metadata().map_err(io)?;
     if !md.file_type().is_file() {
         return Err(err(
             ErrorCode::PermissionDenied,
@@ -344,15 +366,30 @@ pub(crate) fn check_private_file(path: &Path) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if md.permissions().mode() & 0o077 != 0 {
             return Err(err(
                 ErrorCode::PermissionDenied,
                 "key file must not be accessible by group or others (use mode 0600)",
             ));
         }
+        let euid = rustix::process::geteuid().as_raw();
+        if md.uid() != euid && md.uid() != 0 {
+            return Err(err(
+                ErrorCode::PermissionDenied,
+                "key file must be owned by the current user",
+            ));
+        }
     }
-    Ok(())
+    if md.len() > max {
+        return Err(err(ErrorCode::LimitExceeded, "local file too large"));
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(md.len() as usize + 1));
+    f.take(max + 1).read_to_end(&mut out).map_err(io)?;
+    if out.len() as u64 > max {
+        return Err(err(ErrorCode::LimitExceeded, "local file too large"));
+    }
+    Ok(out)
 }
 
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -446,6 +483,43 @@ impl CkksSearch {
     }
 }
 
+/// The parent directory of a secret file: owned by the current user (or root) and not
+/// writable by group/other unless sticky (as `/tmp`).
+pub fn check_parent_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let md = std::fs::metadata(&parent).map_err(io)?;
+        if !md.is_dir() {
+            return Err(err(
+                ErrorCode::PermissionDenied,
+                "the parent of a key file must be a directory",
+            ));
+        }
+        let euid = rustix::process::geteuid().as_raw();
+        if md.uid() != euid && md.uid() != 0 {
+            return Err(err(
+                ErrorCode::PermissionDenied,
+                "the directory of a key file must be owned by the current user",
+            ));
+        }
+        let mode = md.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(err(
+                ErrorCode::PermissionDenied,
+                "the directory of a key file must not be writable by group or others",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +557,29 @@ mod tests {
         );
     }
 
+    /// A key file in a directory others can write could be swapped after the check: the
+    /// directory must belong to the user and be closed to group/other writes (or sticky).
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_a_key_file_in_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("keys");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("owner.keys");
+        let mut k = OwnerKeys::generate(kid("owner-1"), kid("data-1"), KeyEpoch(1)).unwrap();
+        k.save(&path).unwrap();
+        OwnerKeys::load(&path).expect("private directory");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = OwnerKeys::load(&path).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+        assert!(e.message.contains("directory"), "{}", e.message);
+        // Sticky like /tmp: others cannot rename or replace the user's file.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        OwnerKeys::load(&path).expect("sticky directory");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn load_refuses_group_or_world_readable_files() {
@@ -502,6 +599,29 @@ mod tests {
             OwnerKeys::load(&link).unwrap_err().code,
             ErrorCode::PermissionDenied
         );
+        // A symlink to a correctly protected file is refused too (no check-then-reopen).
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(OwnerKeys::load(&path).is_ok());
+        assert_eq!(
+            OwnerKeys::load(&link).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        // Bounded read.
+        let big = dir.path().join("big.keys");
+        std::fs::write(&big, vec![b' '; MAX_KEY_FILE as usize + 1]).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            OwnerKeys::load(&big).unwrap_err().code,
+            ErrorCode::LimitExceeded
+        );
+        // Owned by another user (checkable only as root).
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+            assert_eq!(
+                OwnerKeys::load(&path).unwrap_err().code,
+                ErrorCode::PermissionDenied
+            );
+        }
     }
 
     #[test]

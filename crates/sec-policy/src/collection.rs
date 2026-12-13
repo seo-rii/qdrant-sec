@@ -2,18 +2,22 @@
 
 use sec_crypto::sign::{manifest_message, verify_export_manifest, verify_with_any};
 use sec_protocol::manifest::{AuthorityRef, SecurityManifest, Signature, SignedManifest};
+use sec_protocol::profile::Profile;
 use sec_protocol::wire::SignedExportManifest;
 use sec_protocol::{ErrorCode, SecError};
 
-use crate::checks::{check_ckks_worker, fail};
+use crate::checks::{check_ckks_worker, check_client_ckks_context, fail};
 use crate::context::PolicyConfig;
 use crate::plan::ManifestToStore;
 
 /// Validate a new manifest and decide who signs it.
 ///
 /// - `SecurityManifest::validate()` (structure, limits, profile/authority/payload rules).
-/// - CKKS profiles: the context digest and profile name must be those of a configured worker
+/// - trusted_ckks: the context digest and profile name must be those of a configured worker
 ///   (`CONTEXT_MISMATCH`), the fake backend only with `allow_fake_ckks`.
+/// - client_ckks_storage: the context must be the **owner's own**: a known CKKS profile, and
+///   never a context a configured worker serves (the service holds that secret key;
+///   `CONTEXT_MISMATCH`). No worker is needed (storage only).
 /// - Client-keyed profiles: an owner signature from a key listed in the manifest is required
 ///   and verified (`SIGNATURE_INVALID`).
 /// - Managed profiles: no owner signature (`INVALID_ARGUMENT`); authority must be
@@ -24,7 +28,9 @@ pub(crate) fn plan_manifest(
     cfg: &PolicyConfig,
 ) -> Result<ManifestToStore, SecError> {
     manifest.validate()?;
-    if manifest.ckks.is_some() {
+    if manifest.profile == Profile::ClientCkksStorage {
+        check_client_ckks_context(&manifest, cfg)?;
+    } else if manifest.ckks.is_some() {
         check_ckks_worker(&manifest, cfg)?;
     }
     if manifest.profile.is_client_keyed() {

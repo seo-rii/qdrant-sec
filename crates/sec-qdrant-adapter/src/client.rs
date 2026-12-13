@@ -48,6 +48,10 @@ pub struct QdrantConfig {
     pub request_timeout: Duration,
     /// Points per upsert request.
     pub upsert_batch_size: usize,
+    /// PEM CA certificates trusted in addition to the web PKI roots (internal PKI).
+    pub ca_pem: Option<Vec<u8>>,
+    /// Accept `http://` to a non-loopback host ([`crate::transport::check_transport`]).
+    pub allow_insecure_http: bool,
 }
 
 impl QdrantConfig {
@@ -58,6 +62,8 @@ impl QdrantConfig {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(60),
             upsert_batch_size: 256,
+            ca_pem: None,
+            allow_insecure_http: false,
         }
     }
 }
@@ -70,6 +76,8 @@ impl fmt::Debug for QdrantConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("upsert_batch_size", &self.upsert_batch_size)
+            .field("ca_pem", &self.ca_pem.is_some())
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -272,6 +280,7 @@ impl QdrantClient {
         {
             return Err(errors::invalid("invalid qdrant url"));
         }
+        crate::transport::check_transport(&base_url, config.allow_insecure_http)?;
         if config.upsert_batch_size == 0 {
             return Err(errors::invalid("upsert batch size must be positive"));
         }
@@ -282,8 +291,7 @@ impl QdrantClient {
             v.set_sensitive(true);
             headers.insert("api-key", v);
         }
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
+        let http = crate::transport::client_builder(config.ca_pem.as_deref())?
             .default_headers(headers)
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)

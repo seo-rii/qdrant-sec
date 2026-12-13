@@ -280,12 +280,7 @@ impl LegacyKeyring {
 
     /// Load a keyring file; refuses files that group/other can access.
     pub fn load(path: &Path) -> Result<Self> {
-        check_private_file(path)?;
-        let meta = fs_err::metadata(path).map_err(io)?;
-        if meta.len() > MAX_KEY_FILE {
-            return fail(ErrorCode::LimitExceeded, "legacy keyring file too large");
-        }
-        let bytes = Zeroizing::new(fs_err::read(path).map_err(io)?);
+        let bytes = read_private_file(path, MAX_KEY_FILE)?;
         Self::from_json(&bytes)
     }
 
@@ -309,26 +304,12 @@ impl Default for LegacyKeyring {
     }
 }
 
-/// Refuse anything but a regular file without group/other permissions.
-pub fn check_private_file(path: &Path) -> Result<()> {
-    let md = fs_err::symlink_metadata(path).map_err(io)?;
-    if !md.file_type().is_file() {
-        return fail(
-            ErrorCode::PermissionDenied,
-            "key file must be a regular file",
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if md.permissions().mode() & 0o077 != 0 {
-            return fail(
-                ErrorCode::PermissionDenied,
-                "key file must not be accessible by group or others (use mode 0600)",
-            );
-        }
-    }
-    Ok(())
+/// Read a secret local file (keyring, legacy API key, plaintext export) without a
+/// check-then-read race: opened with `O_NOFOLLOW`, then the opened descriptor must be a
+/// regular file of the current user (or root) without group/other permissions, at most `max`
+/// bytes, in a directory of the current user that group/other cannot write.
+pub fn read_private_file(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>> {
+    sec_client::keys::read_private_file(path, max)
 }
 
 // ---------------------------------------------------------------------------------------------

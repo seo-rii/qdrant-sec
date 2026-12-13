@@ -272,6 +272,7 @@ fn vectors() -> BTreeMap<String, String> {
         ckks: None,
         client_payload: None,
         signature: None,
+        owner_version: None,
     });
     let items = [
         export_item_digest(&record_item),
@@ -283,10 +284,119 @@ fn vectors() -> BTreeMap<String, String> {
         "export_content_digest".into(),
         export_content_digest(&items).to_b64(),
     ));
+    // Versioned export record (owner record version, tag 3).
+    let mut versioned_view = match &record_item {
+        ExportItem::Record(r) => r.clone(),
+        ExportItem::Bucket(_) => unreachable!(),
+    };
+    versioned_view.owner_version = Some(0x0102_0304_0506_0708);
+    extra.push((
+        "export_item.record_v2".into(),
+        export_item_digest(&ExportItem::Record(versioned_view)).to_b64(),
+    ));
+    // Long-lived signed and hashed messages that were not pinned before (review): the owner
+    // record signature, the write/delete request body digests and the domain-separated
+    // signature wrappers. tools/check-v2-vectors.py recomputes these from the documented
+    // layout with an independent implementation.
+    let record = signed_record();
+    put_extra(
+        &mut extra,
+        "record_signature",
+        record_signing_message(&m.tenant_id, &m.collection_id, &m.incarnation_id, &record),
+    );
+    let mut versioned = record.clone();
+    versioned.owner_version = Some(0x0102_0304_0506_0708);
+    put_extra(
+        &mut extra,
+        "record_signature_v2",
+        record_signing_message(
+            &m.tenant_id,
+            &m.collection_id,
+            &m.incarnation_id,
+            &versioned,
+        ),
+    );
+    let write = WriteRecordsRequest {
+        meta: meta.clone(),
+        records: vec![record],
+    };
+    extra.push((
+        "write_body_digest".into(),
+        write.body_digest().unwrap().to_b64(),
+    ));
+    let write_v2 = WriteRecordsRequest {
+        meta: meta.clone(),
+        records: vec![versioned, write.records[0].clone()],
+    };
+    extra.push((
+        "write_body_digest_v2".into(),
+        write_v2.body_digest().unwrap().to_b64(),
+    ));
+    let delete = DeleteRecordsRequest {
+        meta: meta.clone(),
+        ids: vec![
+            LogicalId::new("doc-1").unwrap(),
+            LogicalId::new("doc-2").unwrap(),
+        ],
+    };
+    extra.push(("delete_body_digest".into(), delete.body_digest().to_b64()));
+    put_extra(
+        &mut extra,
+        "manifest_signature",
+        manifest_signing_message(&m.manifest_digest()),
+    );
+    put_extra(
+        &mut extra,
+        "state_head_signature",
+        sec_protocol::head::head_signing_message(&h.canonical_digest()),
+    );
+    put_extra(
+        &mut extra,
+        "private_commit_signature",
+        private_commit_signing_message(&commit.canonical_digest()),
+    );
     for (k, v) in extra {
         out.insert(k, v);
     }
     out
+}
+
+/// A client-produced record with every optional part (owner signature input, write body).
+fn signed_record() -> RecordWrite {
+    let mut public = PublicFields::new();
+    public.insert(
+        FieldPath::new("category").unwrap(),
+        PublicValue::Keyword("x".into()),
+    );
+    public.insert(FieldPath::new("year").unwrap(), PublicValue::Integer(-7));
+    public.insert(FieldPath::new("score").unwrap(), PublicValue::Float(0.5));
+    public.insert(FieldPath::new("flag").unwrap(), PublicValue::Bool(true));
+    let mut protected = BTreeMap::new();
+    protected.insert(FieldPath::new("body").unwrap(), "hello".to_owned());
+    RecordWrite {
+        logical_id: LogicalId::new("doc-1").unwrap(),
+        vector: Some(vec![0.25, -1.5]),
+        protected: Some(protected),
+        public,
+        ckks: Some(CkksCiphertextWire {
+            context_digest: d(15),
+            ciphertext: vec![1, 2, 3, 4],
+        }),
+        client_payload: Some(SealedEnvelopeWire {
+            version: 2,
+            key_id: KeyId::new("tenant-a/payload").unwrap(),
+            key_epoch: KeyEpoch(3),
+            writer_epoch: 0,
+            nonce: vec![7; 12],
+            ciphertext: vec![8; 20],
+        }),
+        signature: Some(Signature {
+            key_id: KeyId::new("tenant-a/owner-v1").unwrap(),
+            alg: SignatureAlgorithm::Ed25519,
+            bytes: vec![9; 64],
+        }),
+        owner_version: None,
+    }
 }
 
 #[test]
@@ -299,6 +409,31 @@ fn v2_canonical_vectors_are_stable() {
     let want: BTreeMap<String, String> =
         serde_json::from_str(&std::fs::read_to_string(path).expect("vector file")).unwrap();
     assert_eq!(got, want);
+}
+
+/// The pinned messages are recomputed by an implementation that shares no code with this
+/// crate (`tools/check-v2-vectors.py`, stdlib Python); CI runs it unconditionally, this test
+/// whenever a `python3` is available.
+#[test]
+fn vectors_match_the_independent_implementation() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/check-v2-vectors.py"
+    );
+    let out = match std::process::Command::new("python3")
+        .arg("-I")
+        .arg(script)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => {
+            eprintln!("python3 not available; tools/check-v2-vectors.py runs in CI");
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains(" 0 mismatches"), "{text}");
 }
 
 #[test]

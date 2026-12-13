@@ -11,7 +11,7 @@ use common::*;
 use sec_migrate::descriptor::{LegacyApi, LegacyCollectionDescriptor, LegacyPrivateDescriptor};
 use sec_migrate::extract::{ExtractInputs, extract};
 use sec_migrate::inventory::{MigrationPath, Verdict, inventory};
-use sec_migrate::owner::{LegacyCheckpointRef, PlaintextRecord, PlaintextSource};
+use sec_migrate::owner::{LegacyCheckpointRef, PlaintextRecord, PlaintextSource, TrustBasis};
 use sec_migrate::plan::{DestinationPlan, PlainFieldPolicy};
 use sec_migrate::run::verify_source;
 use sec_migrate::scroll::{FileScrollSource, LegacySnapshot, read_snapshot};
@@ -71,7 +71,15 @@ fn client_points(coll: &str, n: usize) -> Vec<Value> {
             json!({
                 "id": i + 1,
                 "payload": {
-                    "secret": client_payload_marker(coll, &id, "secret", &signer),
+                    // AES-GCM: the legacy ciphertext is the plaintext (`client secret N`)
+                    // plus the 16-byte tag.
+                    "secret": client_payload_marker_for(
+                        coll,
+                        &id,
+                        "secret",
+                        &signer,
+                        format!("client secret {id}").len(),
+                    ),
                     "lang": "en",
                     "$qdrant_sec_vectors": {
                         "embedding": client_ckks_marker(coll, &id, "embedding", DIM as u64, &signer)
@@ -605,6 +613,41 @@ async fn extraction_rebinds_only_verified_data() {
     let ds = extract(&snap, &cd, &inv, &plan(json!({})), inputs).expect("client");
     assert_eq!(ds.target, Profile::ClientCkksStorage);
     assert_eq!(ds.records[0].vector.as_ref().map(Vec::len), Some(DIM));
+    assert_eq!(ds.trust_basis, TrustBasis::OwnerAttestedPlaintext);
+    assert_eq!(ds.plaintext_digest, Some(src.digest()));
+    // Owner-attested data needs the export itself (its digest goes into the certificate).
+    let e = extract(
+        &snap,
+        &cd,
+        &inv,
+        &plan(json!({})),
+        ExtractInputs {
+            plaintext: None,
+            ..inputs
+        },
+    )
+    .expect_err("no export digest");
+    assert_eq!(e.code, ErrorCode::PermissionDenied);
+    // A payload whose length differs from the legacy ciphertext is not the legacy plaintext.
+    let mut edited = src.records.clone();
+    edited[1]
+        .payload
+        .insert("secret".into(), "client secret 2!".into());
+    let edited = PlaintextSource::new(COLL, None, edited).expect("src");
+    let e = extract(
+        &snap,
+        &cd,
+        &inv,
+        &plan(json!({})),
+        ExtractInputs {
+            client_payload_opener: Some(&edited),
+            ckks_decryptor: Some(&edited),
+            plaintext: Some(&edited),
+            ..inputs
+        },
+    )
+    .expect_err("length mismatch");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{}", e.message);
     // Without the owner's legacy keys / plaintext: refused.
     let e = extract(
         &snap,
@@ -651,6 +694,7 @@ async fn extraction_rebinds_only_verified_data() {
             trust: Some(&t),
             worker: Some(&worker),
             ckks_decryptor: Some(&src),
+            plaintext: Some(&src),
             ..ExtractInputs::default()
         },
     )
