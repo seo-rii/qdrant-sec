@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sec-protocol",
+    "crates/sec-crypto",
+    "crates/sec-policy",
+    "crates/sec-state",
+    "crates/sec-ckks",
+    "crates/sec-private-index",
+    "crates/sec-qdrant-adapter",
+    "crates/sec-service",
+    "crates/sec-client",
+    "crates/sec-migrate",
+    "crates/sec-client-py",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/seo-rii/qdrant-sec"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+# internal
+sec-protocol = { path = "crates/sec-protocol" }
+sec-crypto = { path = "crates/sec-crypto" }
+sec-policy = { path = "crates/sec-policy" }
+sec-state = { path = "crates/sec-state" }
+sec-ckks = { path = "crates/sec-ckks" }
+sec-private-index = { path = "crates/sec-private-index" }
+sec-qdrant-adapter = { path = "crates/sec-qdrant-adapter" }
+sec-client = { path = "crates/sec-client" }
+
+# external
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+data-encoding = "2"
+deadpool-postgres = "0.14"
+fs-err = "3"
+futures = "0.3"
+hex = "0.4"
+libc = "0.2"
+parking_lot = "0.12"
+proptest = "1"
+prost = "0.13"
+protox = "0.8"
+rand = "0.9"
+rand_chacha = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }
+toml = "0.9"
+tonic = "0.13"
+tonic-build = "0.13"
+tower = { version = "0.5", features = ["limit", "util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+
+# The leakage tests search GBs (Qdrant storage, WAL) with memchr; keep it fast in test builds.
+[profile.dev.package.memchr]
+opt-level = 3

@@ -1,0 +1,51 @@
+// qdrant-sec v1 gRPC surface.
+//
+// Every RPC maps 1:1 to a REST route under /sec/v1 and is served by the same command handler,
+// permission checks and error codes (spec §11). In this first version each message carries the
+// exact JSON DTO of the corresponding REST body (sec-protocol::wire), so both transports share
+// one schema, one validator (`deny_unknown_fields`) and one canonical request digest. Errors use
+// gRPC status codes plus the `x-sec-error-code` trailer with the stable ErrorCode name.
+syntax = "proto3";
+
+package qdrant_sec.v1;
+
+// JSON-encoded sec-protocol DTO plus the path parameters of the REST route.
+message JsonRequest {
+  // Path parameters, e.g. {"collection_id": "...", "session_id": "...", "request_id": "..."}.
+  map<string, string> path = 1;
+  // UTF-8 JSON body exactly as accepted by the REST route (may be empty for GET routes).
+  bytes body = 2;
+}
+
+message JsonResponse {
+  // UTF-8 JSON body exactly as returned by the REST route on success.
+  bytes body = 1;
+}
+
+service SecService {
+  rpc GetCapabilities(JsonRequest) returns (JsonResponse);
+  rpc CreateCollection(JsonRequest) returns (JsonResponse);
+  rpc GetManifest(JsonRequest) returns (JsonResponse);
+  rpc DeleteCollection(JsonRequest) returns (JsonResponse);
+  rpc WriteRecords(JsonRequest) returns (JsonResponse);
+  rpc DeleteRecords(JsonRequest) returns (JsonResponse);
+  rpc GetRecords(JsonRequest) returns (JsonResponse);
+  rpc Search(JsonRequest) returns (JsonResponse);
+  rpc OpenPrivateSession(JsonRequest) returns (JsonResponse);
+  rpc ReadPrivateWindow(JsonRequest) returns (JsonResponse);
+  rpc StagePrivateBuckets(JsonRequest) returns (JsonResponse);
+  rpc CommitPrivateSession(JsonRequest) returns (JsonResponse);
+  rpc AbortPrivateSession(JsonRequest) returns (JsonResponse);
+  // path: {collection_id}; owner-signed abandon of the unresolved private operations.
+  rpc AbandonPrivateOperations(JsonRequest) returns (JsonResponse);
+  // path: {collection_id, operation}; recommend/discover/group/mmr/fusion/matrix/facet/
+  // order_by/search_by_stored_point. Always UNSUPPORTED_CAPABILITY.
+  rpc AdvancedQuery(JsonRequest) returns (JsonResponse);
+  rpc GetOperation(JsonRequest) returns (JsonResponse);
+  rpc AckOperation(JsonRequest) returns (JsonResponse);
+  rpc CreateExport(JsonRequest) returns (JsonResponse);
+  rpc Import(JsonRequest) returns (JsonResponse);
+  rpc GetExport(JsonRequest) returns (JsonResponse);
+  rpc RotateKey(JsonRequest) returns (JsonResponse);
+  rpc GetCkksPublic(JsonRequest) returns (JsonResponse);
+}

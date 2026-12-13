@@ -1,0 +1,204 @@
+# qdrant-sec v2 서비스 설정 예시 (운영 형태)
+#
+# `qdrant-sec serve --config <이 파일>` / `qdrant-sec db migrate --config <이 파일>`이 읽는다.
+# 형식과 검증 규칙은 crates/sec-service/src/config.rs가 정의한다. 모든 표(table)는
+# `deny_unknown_fields`이므로 철자가 틀린 키나 없는 키는 시작 시 "invalid configuration" 오류다.
+#
+# 이 파일은 config.rs의 모든 설정 키를 적었다. 기본값이 있는 키에는 기본값을 적었으므로 그 줄은 지워도 동작이 같다.
+# crates/sec-service/tests/example_config.rs가 이 파일을 그대로 파싱하고 `Config::validate`를 통과하는지 시험한다.
+#
+# 비밀 값은 설정에 직접 쓰지 않는다. 서명 키·관리형 데이터 키·Qdrant API 키·DB 비밀번호는 모두 파일 경로로만
+# 참조하고, 각 파일은 일반 파일이며 권한이 0600 또는 0400이어야 한다(그 외 권한·심볼릭 링크는 시작 시 거부).
+# bearer token은 SHA-256 hex로만 적는다.
+#
+# 아래 경로·key id·tenant id·hash는 자리표시자다. 배포에 맞게 바꾼다.
+
+# 개발 모드. true일 때만 다음이 허용된다:
+#   - database.backend = "mem" (프로세스 메모리 저장소, 재시작 시 모두 사라짐)
+#   - 관리형 키가 있는데 nonce_floor_path가 없는 설정
+#   - ckks.allow_fake = true (평문 fake CKKS backend)
+# 운영에서는 반드시 false.
+dev_mode = false
+
+# DB 밖에 두는 append-only 관리형 nonce floor 파일(JSON lines, 0600, 매 append fsync).
+# DB 백업 복원으로 writer epoch가 되돌아간 것을 감지한다(docs/RECOVERY.md §8, §9).
+# [[managed_keys]]가 하나라도 있으면 dev_mode가 아닌 한 필수다. DB와 같은 백업에 넣지 않는다.
+# 여러 인스턴스가 같은 DB에 관리형 쓰기를 하면 모든 인스턴스가 같은 floor 파일을 관찰해야 한다
+# (docs/SECURITY_MODEL.md §8.2).
+nonce_floor_path = "/var/lib/qdrant-sec/nonce-floor.jsonl"
+
+[listen]
+# REST 리스너(`/sec/v1/...`, `/compat/qdrant/...`, `/healthz`, `/readyz`). 서비스는 TLS를 하지 않으므로
+# 외부에 노출할 때는 앞단 프록시에서 TLS를 종료한다.
+rest = "127.0.0.1:8080"
+# gRPC 리스너(`qdrant_sec.v1.SecService`). 생략하면 gRPC를 열지 않는다.
+grpc = "127.0.0.1:8081"
+
+[database]
+# "postgres"(운영, PostgreSQL 18) 또는 "mem"(dev_mode 전용).
+backend = "postgres"
+# 비밀번호 없는 PostgreSQL URL. URL에 비밀번호가 있으면 시작이 거부된다.
+url = "postgres://qdrant_sec@127.0.0.1:5432/qdrant_sec"
+# DB 비밀번호 파일(0600/0400). 끝의 개행은 무시한다. 생략하면 비밀번호 없이 접속한다.
+password_file = "/etc/qdrant-sec/db-password"
+# 연결 풀 크기(1..=1024).
+pool_size = 16
+
+# Qdrant v1.20.2 (수정하지 않은 공식 릴리스). `managed_payload` 공개 projection과 compat 경로에 쓴다.
+# 이 표를 생략하거나 enabled = false이면 projector가 돌지 않아 projection이 만들어지지 않으므로 `managed_payload`
+# 검색은 빈 결과(활성 projection이 이미 기록돼 있으면 UNAVAILABLE)를 돌려준다(commands/search.rs).
+[qdrant]
+enabled = true
+# 자격 증명이 들어간 URL(`user:pass@`)은 거부된다.
+url = "http://127.0.0.1:6333"
+# Qdrant API 키 파일(0600/0400). 끝의 개행은 무시한다.
+api_key_file = "/etc/qdrant-sec/qdrant-api-key"
+# Qdrant 요청 하나의 timeout(ms).
+request_timeout_ms = 30000
+
+[authority]
+# 서비스 authority Ed25519 키. 관리형 프로파일의 매니페스트, state head(private 프로파일은 genesis head만), receipt,
+# private session grant, export 매니페스트를 서명한다(crates/sec-service/src/signer.rs).
+# 키 파일은 `qdrant-sec admin gen-authority-key --out <파일> --key-id <id>`로 만든다(0600으로 생성되고
+# 공개 키 JSON이 stdout에 출력된다. 그 JSON을 클라이언트에 배포해 고정(pin)한다).
+key_id = "svc-authority-1"
+signing_key_file = "/etc/qdrant-sec/authority.key"
+# 이전 authority 공개 키. 저장된 매니페스트 검증에 계속 받아들인다(키 교체 후).
+# 각 항목은 gen-authority-key가 출력한 JSON과 같은 필드다(public_key는 base64url, padding 없음).
+# 예: retired = [{ key_id = "svc-authority-0", alg = "ed25519", public_key = "<43자 base64url>" }]
+retired = []
+# 다른 배포의 authority 공개 키. 그 배포가 서명한 export를 import할 때만 받아들인다.
+trusted_export_authorities = []
+
+# `managed_payload` 보호 필드용 관리형 AEAD master 키. 항목마다 (key_id, key_epoch)가 유일해야 하고 epoch는 1부터다.
+# 키 파일은 `qdrant-sec admin gen-managed-key --out <파일>`로 만든다(32바이트 hex, 0600).
+# 회전: 새 epoch 항목을 추가하고 `POST /sec/v1/collections/{id}/keys:rotate`로 재봉인한다.
+# 이전 epoch로 봉인된 레코드를 열려면 그 epoch 항목이 필요하므로, 재봉인이 끝나기 전에는 지우지 않는다.
+[[managed_keys]]
+key_id = "svc/data"
+key_epoch = 1
+file = "/etc/qdrant-sec/data-1.key"
+
+[[managed_keys]]
+key_id = "svc/data"
+key_epoch = 2
+file = "/etc/qdrant-sec/data-2.key"
+
+# `trusted_ckks`용 OpenFHE worker (workers/openfhe-ckks, tools/build-openfhe-worker.sh로 빌드).
+# 이 표를 생략하면 CKKS context가 없고 `trusted_ckks`·`client_ckks_storage` 컬렉션을 만들 수 없다.
+[ckks]
+# worker 실행 파일의 절대 경로. contexts가 있으면 필수.
+worker_path = "/opt/qdrant-sec/openfhe-ckks-worker"
+# worker 실행 파일 SHA-256(hex 64자). spawn마다 검사한다. build-openfhe-worker.sh가 "sha256 (hex)"로 출력한다.
+# 아래 값은 deploy/lock.toml의 참조 빌드 값이며, 직접 빌드한 바이너리는 툴체인에 따라 다르므로 그 값으로 바꾼다.
+worker_sha256 = "1138eadf2a7196db29fbafe466e3d8d56f8e882a700b45a7ef31c378c00cfdc6"
+# context당 worker 프로세스 수.
+workers = 2
+# worker를 기다릴 수 있는 요청 수. 넘으면 BUDGET_EXCEEDED.
+queue_capacity = 64
+# worker 요청 하나의 timeout(ms). 넘으면 worker를 죽이고 UNAVAILABLE.
+request_timeout_ms = 120000
+# worker 시작 handshake(Hello/ContextInfo)의 timeout(ms).
+startup_timeout_ms = 120000
+# worker frame 최대 크기(바이트, 1024..=2^30). 생략 시 64 MiB.
+max_frame_bytes = 67108864
+# worker rlimit. 생략 시 각각 4 GiB, 3600초(worker 수명 전체 CPU 시간), 64.
+address_space_bytes = 4294967296
+cpu_seconds = 3600
+open_files = 64
+# 평문 fake backend 허용. 시험 전용이며 dev_mode = true가 아니면 시작이 거부된다.
+allow_fake = false
+# trusted CKKS 전체 스캔이 revision을 고정하는 read lease의 TTL(ms). 쪽마다 갱신된다. 0은 거부.
+scan_lease_ttl_ms = 60000
+
+# CKKS context(= worker 키 하나). key_dir은 `openfhe-ckks-worker keygen --profile <이름> --key-dir <dir>`로 만든다.
+# 같은 context를 쓰는 tenant는 worker 키를 공유하고, 그 중 create·write_data·search 권한을 가진 principal은
+# 그 키로 만든 암호문의 벡터를 복원할 수 있다(docs/SECURITY_MODEL.md §2.6). tenant마다 context를 따로 둔다.
+[[ckks.contexts]]
+key_dir = "/var/lib/qdrant-sec/ckks/tenant-a-n8192"
+# 이 context를 쓸 수 있는 tenant. 생략하면 모든 tenant가 공유한다. 빈 목록은 거부된다.
+# 범위 밖 tenant의 CKKS 요청은 CONTEXT_MISMATCH이고 capabilities에도 보이지 않는다.
+tenants = ["tenant-a"]
+
+[[ckks.contexts]]
+key_dir = "/var/lib/qdrant-sec/ckks/tenant-b-n16384"
+tenants = ["tenant-b"]
+
+# bearer token 표. token → principal(tenant + 권한). 평문 token은 적지 않는다.
+# hash는 `printf '%s' "$TOKEN" | qdrant-sec admin token-hash`로 만든다.
+# 권한: create, write_data, search, read_ciphertext, managed_decrypt, rotate_key, export, restore, delete
+# (연산별 필요 권한은 docs/SPEC.md capability 표).
+[[auth.tokens]]
+# 자리표시자(아무 token과도 맞지 않는 값). 반드시 실제 hash로 바꾼다.
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+tenant_id = "tenant-a"
+# 감사 로그에 남는 호출자 이름(영숫자와 `._:@/-`, 1..=128자).
+subject = "app-a"
+permissions = ["create", "write_data", "search", "read_ciphertext"]
+
+[[auth.tokens]]
+token_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+tenant_id = "tenant-a"
+subject = "ops-a"
+permissions = ["managed_decrypt", "rotate_key", "export", "restore", "delete"]
+
+[limits]
+# 요청 본문 최대 크기(decode 전에 검사). gRPC frame 초과는 OUT_OF_RANGE + LIMIT_EXCEEDED.
+max_request_bytes = 67108864
+# bulk 데이터가 없는 라우트(매니페스트 조회, ack, operation 조회 등)의 본문 한도. 1024 이상, max_request_bytes 이하.
+small_request_bytes = 65536
+# 동시에 처리하는 요청 수. 넘으면 UNAVAILABLE.
+global_concurrency = 256
+# DB에서 한 번에 예약하는 관리형 nonce 수.
+nonce_lease_size = 4096
+# export pin(read lease와 private 동결)의 TTL(ms). 끝나지 않은 export는 이 시간 뒤 aborted되고 동결이 풀린다.
+export_ttl_ms = 600000
+# 메모리에 두는 단일 사용 키(요청 nonce, 서명된 CKKS 질의) 수. 넘으면 오래된 키가 만료될 때까지 UNAVAILABLE.
+# 인스턴스(프로세스) 단위다(docs/SECURITY_MODEL.md §4).
+max_replay_entries = 1048576
+
+[audit]
+# append-only JSON-lines 감사 로그. 생략하면 감사 이벤트는 tracing 로그(stderr)에만 남는다.
+path = "/var/log/qdrant-sec/audit.jsonl"
+
+[policy]
+# 클라이언트–서버 시계 차이 허용(ms).
+max_clock_skew_ms = 30000
+# 요청 만료 시각의 최대 미래 거리(ms). private 클라이언트의 owner open·abandon 서명 수명(5분, 300000)
+# 이상이어야 한다. 더 짧으면 시작이 거부된다.
+max_request_ttl_ms = 900000
+# private 세션 TTL 범위(ms).
+min_session_ttl_ms = 1000
+max_session_ttl_ms = 600000
+
+[projector]
+# Qdrant projection 재생성 worker. [qdrant]가 켜져 있을 때만 실제로 돈다.
+enabled = true
+# outbox polling 간격(ms).
+poll_interval_ms = 500
+# outbox 행 claim TTL(ms). 지나면 다른 worker(인스턴스)가 다시 가져간다. 검색이 잡는 projection lease(60초 고정)보다
+# 길게 둔다. 그래야 lease에 잡힌 이전 generation을 claim 만료 뒤 다시 가져가 지운다(docs/RECOVERY.md §11.1).
+claim_ttl_ms = 120000
+# 한 번에 claim하는 outbox 행 수.
+claim_batch = 32
+
+[sessions]
+# lease가 지난 private 세션을 만료시키는 백그라운드 sweeper. 모든 세션 연산도 만료를 lazy하게 처리하므로
+# sweeper는 죽은 lease가 보이는 시간만 줄인다.
+sweeper_enabled = true
+sweep_interval_ms = 5000
+# 백그라운드 GC: record·bucket 버전, 보존 기간이 지난 이력, 완료된 outbox(docs/RECOVERY.md §11.1, §11.2).
+gc_enabled = true
+gc_interval_ms = 600000
+# 끝난 이력 보존 기간(ms, 기본 7일). policy.max_request_ttl_ms + 2·max_clock_skew_ms + max_session_ttl_ms
+# 이상이어야 한다(그보다 짧으면 시작 거부). committed private operation의 receipt는 이 값과 무관하게 남는다.
+history_retention_ms = 604800000
+# 완료된 projection outbox 행 보존 기간(ms).
+outbox_retention_ms = 3600000
+
+[compat]
+# `/compat/qdrant` Qdrant 호환 경로. 보안(`managed_payload`) 컬렉션의 query·retrieve만 매핑한다.
+enabled = true
+# 일반(평문) Qdrant 컬렉션 중계. 기본 꺼짐. 켜면 [qdrant]가 필요하고, 컬렉션 이름을 호출자 tenant의
+# namespace(`t<16 hex>_<name>`)로 바꿔 전달한다. 평문 컬렉션은 tenant 분리 외에는 보호되지 않는다.
+passthrough = false

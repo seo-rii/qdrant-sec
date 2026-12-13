@@ -1,0 +1,61 @@
+# qdrant-sec supply-chain lock (spec §4.2, §12.1, §14.1; docs/CRYPTO_PROFILES.md §10).
+#
+# One file records every pinned third-party input as a single chain:
+#   OpenFHE source commit + build options -> library digests -> worker digest (pinned again in
+#   the service config `ckks.worker_sha256`), the Qdrant release binary, and the PostgreSQL
+#   image validated by the integration tests.
+#
+# Consumers:
+#   tools/build-openfhe-worker.sh  builds from [openfhe] (tag, commit, cmake_flags) and checks
+#                                  the result against [openfhe.reference_build]
+#   tools/dev/qdrant.sh            downloads and verifies [qdrant]
+#   .github/workflows/ci.yml       uses [postgres].image (digest pinned)
+#   tools/lock.py check            fails when any of them drifts from this file (run in CI)
+#
+# Binary digests depend on the toolchain: a C++ build is not bit-reproducible across compiler
+# versions. [openfhe.reference_build] holds the digests of the reference build on the recorded
+# toolchain; tools/build-openfhe-worker.sh warns on a mismatch and fails with LOCK_STRICT=1.
+# Deployments must pin the digest of the worker they actually ship (`ckks.worker_sha256`) and
+# should record it, with the library digests from target/openfhe-worker/build-record.json, in
+# their own deployment manifest.
+
+lock_version = 1
+
+[openfhe]
+repo = "https://github.com/openfheorg/openfhe-development.git"
+tag = "v1.6.1"
+commit = "b59e1f291965f14fbee5172cd83a20f5b856204f"
+# Single-threaded library (the worker pool provides concurrency); no tests/examples/benchmarks.
+cmake_flags = [
+  "-DCMAKE_BUILD_TYPE=Release",
+  "-DBUILD_SHARED=ON",
+  "-DBUILD_STATIC=OFF",
+  "-DBUILD_UNITTESTS=OFF",
+  "-DBUILD_EXAMPLES=OFF",
+  "-DBUILD_BENCHMARKS=OFF",
+  "-DBUILD_EXTRAS=OFF",
+  "-DWITH_OPENMP=OFF",
+  "-DWITH_NATIVEOPT=OFF",
+  "-DWITH_TCM=OFF",
+  "-DWITH_NTL=OFF",
+]
+
+[openfhe.reference_build]
+toolchain = "g++ 13.3.0 (Ubuntu 24.04), cmake 3.28.3, x86_64"
+libOPENFHEcore = "af4382d293d7d7bfd2f71eb4a147bd9b5e79ce0ed02cfcef91a38ffcc3392e92"
+libOPENFHEpke = "2f7b27f65f34bae931a74ff83f8d820bc3230ebb076a3b502990284145873033"
+libOPENFHEbinfhe = "7a2e9fcf5e4b33c7b46f772033a11cc07b9232bd83c91e9546796ffa8a324f75"
+worker = "1138eadf2a7196db29fbafe466e3d8d56f8e882a700b45a7ef31c378c00cfdc6"
+
+[qdrant]
+version = "v1.20.2"
+commit = "23065a0bf6857c3e5da45f6c8939cc746cc0580e"
+asset = "qdrant-x86_64-unknown-linux-musl.tar.gz"
+tgz_sha256 = "7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"
+bin_sha256 = "315342e8f783935932e8672c06fcc1a13903c819a82f1263765c3f00a831d893"
+
+[postgres]
+# Multi-arch index digest of postgres:18 as validated (PG_VERSION 18.7-1.pgdg13+5, amd64
+# manifest sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3).
+image = "postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+version = "18.7"
