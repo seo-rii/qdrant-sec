@@ -573,8 +573,9 @@ async fn unreduced_ciphertext_coefficients_are_rejected() {
     assert!((s[0] - 0.15).abs() < MAX_ABS_ERROR);
 }
 
-/// After loading its keys the worker can no longer open files, create sockets or execute
-/// programs (Landlock and seccomp; SECURITY_MODEL §4).
+/// After loading its keys the worker can no longer open files, create sockets, execute
+/// programs, change permissions or ACLs of its own files, or signal other processes; it can
+/// still signal itself (Landlock and seccomp; SECURITY_MODEL §7).
 #[test]
 fn worker_confines_itself_after_load() {
     let Some(worker) = worker_path() else { return };
@@ -585,13 +586,26 @@ fn worker_confines_itself_after_load() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     println!("{text}");
-    for probe in ["open", "opendir", "socket", "unix_socket", "exec"] {
+    for probe in [
+        "open",
+        "opendir",
+        "socket",
+        "unix_socket",
+        "exec",
+        "chmod",
+        "setxattr",
+        "fsetxattr",
+        "signal_other",
+        "tgkill_other",
+        "fcntl_setown",
+    ] {
         assert!(
             text.lines().any(|l| l == format!("{probe}=denied")),
             "{probe} not denied: {text}"
         );
     }
     assert!(text.contains("seccomp=on"), "{text}");
+    assert!(text.lines().any(|l| l == "signal_self=ok"), "{text}");
     assert!(out.status.success(), "{text}");
 }
 

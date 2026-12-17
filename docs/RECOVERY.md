@@ -549,7 +549,7 @@ PostgreSQL의 GC 규칙은 SQL로, MemStore의 규칙은 `logic.rs`의 Rust 함�
 - worker 바이너리를 다시 빌드했으면 설정의 실행 파일 해시 pin을 새 값으로 갱신해야 한다. 불일치하면 spawn이 거부된다(`UNAVAILABLE`).
   배포 빌드는 OpenFHE를 정적으로 링크하므로(RUNPATH 없음) pin이 CKKS 코드 전체를 덮는다. 같은 toolchain으로 다시 빌드하면 해시는 `deploy/lock.toml` `[openfhe.reference_build]` worker 값과 같아야 한다(`docs/CRYPTO_PROFILES.md` §10). 공유 라이브러리 OpenFHE로 빌드한 개발용 worker에서는 pin이 `libOPENFHE*.so`를 덮지 않는다.
 - 비밀 키·평가 키 파일에 group/other 권한이 생기거나, 키 파일·키 디렉터리의 소유자가 worker 사용자(또는 root)가 아니거나, 비밀 키를 가진 키 디렉터리에 group/other 권한이 있으면(0700이 아니면) worker(`serve`)가 키 로드를 거부한다(`workers/openfhe-ckks/src/engine.cpp`, `workers/openfhe-ckks/README.md`). 그러면 worker가 시작·handshake에 실패하고 요청은 오류로 끝난다. `chmod 700 <key_dir>`로 고친다.
-- worker는 키를 읽은 뒤 스스로를 가둔다(Landlock + seccomp, `docs/SECURITY_MODEL.md` §7). 적용된 층은 worker stderr 첫 줄 `confinement: landlock=… seccomp=…`로 보인다(서비스는 stderr 내용을 기록하지 않으므로 직접 확인하려면 `openfhe-ckks-worker confinement-selftest`를 실행한다). 한 층이 `unavailable`이어도 worker는 나머지 층과 rlimit으로 계속 동작한다.
+- worker는 키를 읽은 뒤 스스로를 가둔다(Landlock + seccomp, `docs/SECURITY_MODEL.md` §7). 적용된 층은 worker stderr 첫 줄 `confinement: landlock=… seccomp=… threads=…`로 보인다(서비스는 stderr 내용을 기록하지 않으므로 직접 확인하려면 `openfhe-ckks-worker confinement-selftest`를 실행한다). 한 층이 `unavailable`이어도 worker는 나머지 층과 rlimit으로 계속 동작한다.
 - pool 상태는 `WorkerPool::stats`(killed, timeouts 등 카운터)로 본다. 반복되는 kill과 timeout은 자원 한도(`ResourceLimits`)나 입력 크기를 점검하라는 신호다.
 
 ---

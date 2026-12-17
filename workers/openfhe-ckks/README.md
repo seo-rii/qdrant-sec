@@ -61,8 +61,8 @@ openfhe-ckks-worker digest --key-dir <dir>                    # 오프라인 man
   파일은 group/other 권한이 있으면 거부한다.
   키를 메모리에 읽은 뒤 첫 요청 전에 스스로를 가둔다(`src/confine.cpp`): Landlock(허용 규칙 없는 ruleset, 파일 열기·
   만들기·실행과 ABI가 지원하면 TCP·abstract socket·signal 범위까지 거부)과 seccomp-bpf(socket·exec·ptrace·open류·
-  mount·bpf·io_uring 등 `EPERM`, 다른 syscall ABI는 종료). 커널이 지원하지 않는 층은 건너뛰고 stderr에 상태 한 줄
-  (`confinement: landlock=... seccomp=...`)을 남긴다. 확인은 `openfhe-ckks-worker confinement-selftest`(격리 후
+  chmod·확장 속성(ACL) 변경·다른 프로세스로의 signal·mount·bpf·io_uring 등 `EPERM`, 다른 syscall ABI는 종료). 커널이 지원하지 않는 층은 건너뛰고 stderr에 상태 한 줄
+  (`confinement: landlock=... seccomp=... threads=...`)을 남긴다. 확인은 `openfhe-ckks-worker confinement-selftest`(격리 후
   금지 동작을 시도해 각각 거부되는지 출력)와 `real_openfhe.rs` `worker_confines_itself_after_load`.
   ScoreBatch·Encrypt 입력 암호문은 deserialize 뒤 계산 전에 구조를 검사한다(같은 context, 원소 2개, tower 수·
   ring dim·modulus, 모든 계수 < q, level·noise scale). 검사를 통과해도 키 수준 chosen-ciphertext 위험은

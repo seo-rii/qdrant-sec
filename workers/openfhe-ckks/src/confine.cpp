@@ -3,12 +3,17 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -18,6 +23,31 @@ namespace qsec {
 
 #if defined(__linux__)
 namespace {
+
+// Number of threads in the process (0 when /proc is unreadable). Read before confinement, which
+// denies the open.
+int count_threads() {
+    int fd = ::open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[4096];
+    size_t len = 0;
+    for (;;) {
+        ssize_t n = ::read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (n <= 0)
+            break;
+        len += static_cast<size_t>(n);
+        if (len == sizeof(buf) - 1)
+            break;
+    }
+    ::close(fd);
+    buf[len] = '\0';
+    const char* p = std::strstr(buf, "\nThreads:");
+    if (!p)
+        return 0;
+    long n = std::strtol(p + std::strlen("\nThreads:"), nullptr, 10);
+    return n > 0 && n < 1000000 ? static_cast<int>(n) : 0;
+}
 
 // ---- Landlock ---------------------------------------------------------------------------------
 
@@ -79,6 +109,11 @@ const uint32_t kAuditArch = AUDIT_ARCH_AARCH64;
 const uint32_t kAuditArch = 0;
 #endif
 
+// Syscalls of the common table (identical on x86_64 and aarch64) that older headers lack.
+const long kNrFchmodat2     = 452;  // Linux 6.6
+const long kNrSetxattrat    = 463;  // Linux 6.13
+const long kNrRemovexattrat = 466;  // Linux 6.13
+
 std::vector<long> denied_syscalls() {
     std::vector<long> v;
 #define QSEC_DENY(name) v.push_back(SYS_##name)
@@ -128,6 +163,14 @@ std::vector<long> denied_syscalls() {
 #endif
 #ifdef SYS_kcmp
     QSEC_DENY(kcmp);
+#endif
+    // Signals to other processes. kill, tgkill and the sigqueueinfo calls are allowed only towards
+    // the worker itself (signal_self_only below); these two have no such use.
+#ifdef SYS_tkill
+    QSEC_DENY(tkill);
+#endif
+#ifdef SYS_pidfd_send_signal
+    QSEC_DENY(pidfd_send_signal);
 #endif
     // Filesystem: nothing is opened, created, removed, renamed or re-permissioned after load.
 #ifdef SYS_open
@@ -211,6 +254,31 @@ std::vector<long> denied_syscalls() {
 #ifdef SYS_fchownat
     QSEC_DENY(fchownat);
 #endif
+    // Landlock has no right for permission or extended-attribute changes, and the worker runs as
+    // the owner of the service's files: a POSIX ACL (`system.posix_acl_access`) re-permissions a
+    // file as well as chmod does.
+#ifdef SYS_setxattr
+    QSEC_DENY(setxattr);
+#endif
+#ifdef SYS_lsetxattr
+    QSEC_DENY(lsetxattr);
+#endif
+#ifdef SYS_fsetxattr
+    QSEC_DENY(fsetxattr);
+#endif
+#ifdef SYS_removexattr
+    QSEC_DENY(removexattr);
+#endif
+#ifdef SYS_lremovexattr
+    QSEC_DENY(lremovexattr);
+#endif
+#ifdef SYS_fremovexattr
+    QSEC_DENY(fremovexattr);
+#endif
+    // Newer than some kernel headers; numbers of the common syscall table (x86_64 and aarch64).
+    v.push_back(kNrFchmodat2);
+    v.push_back(kNrSetxattrat);
+    v.push_back(kNrRemovexattrat);
 #ifdef SYS_truncate
     QSEC_DENY(truncate);
 #endif
@@ -270,7 +338,33 @@ std::vector<long> denied_syscalls() {
     return v;
 }
 
-bool apply_seccomp() {
+std::vector<long> signal_self_only() {
+    std::vector<long> v;
+#ifdef SYS_kill
+    v.push_back(SYS_kill);
+#endif
+#ifdef SYS_tgkill
+    v.push_back(SYS_tgkill);
+#endif
+#ifdef SYS_rt_sigqueueinfo
+    v.push_back(SYS_rt_sigqueueinfo);
+#endif
+#ifdef SYS_rt_tgsigqueueinfo
+    v.push_back(SYS_rt_tgsigqueueinfo);
+#endif
+    return v;
+}
+
+// Offset of the low 32 bits of syscall argument `i` in struct seccomp_data.
+uint32_t arg_low(unsigned i) {
+    uint32_t off = static_cast<uint32_t>(offsetof(struct seccomp_data, args) + i * sizeof(uint64_t));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    off += sizeof(uint32_t);
+#endif
+    return off;
+}
+
+bool apply_seccomp(int threads) {
     if (kAuditArch == 0)
         return false;
     const std::vector<long> deny = denied_syscalls();
@@ -284,10 +378,39 @@ bool apply_seccomp() {
     f.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1));
     f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 #endif
+    const uint32_t kDeny = SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA);
     for (long nr : deny) {
         f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(nr), 0, 1));
-        f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)));
+        f.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
     }
+    // Signals: kill, tgkill and rt_(tg)sigqueueinfo take the target thread group as their first
+    // argument; only the worker's own (abort, raise) is allowed. The kernel reads pid_t from the
+    // low 32 bits of the register. Every block leaves the syscall number in the accumulator when
+    // the syscall does not match.
+    const uint32_t self = static_cast<uint32_t>(::getpid());
+    for (long nr : signal_self_only()) {
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(nr), 0, 4));
+        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_low(0)));
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, self, 0, 1));
+        f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        f.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
+    }
+    // A descriptor owner receives SIGIO/SIGURG from the kernel: setting it would signal another
+    // process. fcntl and ioctl are otherwise allowed.
+#if defined(SYS_fcntl) && defined(SYS_ioctl)
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(SYS_fcntl), 0, 5));
+    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_low(1)));
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_SETOWN, 2, 0));
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_SETOWN_EX, 1, 0));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(SYS_ioctl), 0, 5));
+    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, arg_low(1)));
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIOSETOWN, 2, 0));
+    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIOCSPGRP, 1, 0));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
+#endif
     f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     sock_fprog prog{};
     prog.len    = static_cast<unsigned short>(f.size());
@@ -295,9 +418,17 @@ bool apply_seccomp() {
     if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return false;
 #ifdef SYS_seccomp
-    if (::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0)
+    long rc = ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog);
+    if (rc == 0)
         return true;
+    // A thread that could not be synchronised (rc > 0) or a rejected filter: report the layer as
+    // unavailable rather than confine only the calling thread.
+    if (rc > 0 || errno != ENOSYS)
+        return false;
 #endif
+    // Kernels before 3.17 have neither seccomp(2) nor TSYNC: this covers the calling thread only.
+    if (threads != 1)
+        return false;
     return ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0;
 }
 
@@ -305,8 +436,9 @@ bool apply_seccomp() {
 
 ConfinementStatus confine_after_load() {
     ConfinementStatus s;
+    s.threads      = count_threads();
     s.landlock_abi = apply_landlock();
-    s.seccomp      = apply_seccomp();
+    s.seccomp      = apply_seccomp(s.threads);
     return s;
 }
 
@@ -323,6 +455,10 @@ std::string describe(const ConfinementStatus& s) {
     out += s.landlock_abi > 0 ? "abi-" + std::to_string(s.landlock_abi) : std::string("unavailable");
     out += " seccomp=";
     out += s.seccomp ? "on" : "unavailable";
+    // Landlock covers the calling thread and threads it creates later, not threads that already
+    // existed (an OpenMP build): then only seccomp (TSYNC) is process-wide.
+    out += " threads=";
+    out += s.threads > 0 ? std::to_string(s.threads) : std::string("unknown");
     return out;
 }
 

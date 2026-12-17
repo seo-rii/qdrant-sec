@@ -13,7 +13,11 @@
 // After the key directory is loaded, `serve` confines itself (confine.hpp): no filesystem,
 // network, exec or cross-process access for the rest of its life.
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -235,8 +239,35 @@ bool parse_u32(const char* s, uint32_t& out) {
 }  // namespace
 
 // Apply the serving confinement, then try what it must prevent. Prints one line per probe
-// (`<probe>=denied|allowed`) and the layers; exit status 0 only when every probe was denied.
+// (`<probe>=denied|allowed`), the layers and `signal_self=ok|failed` (the worker may still signal
+// itself, e.g. abort); exit status 0 only when every probe was denied and self-signals work.
 int confinement_selftest() {
+    // Targets made before confinement: an unlinked file of our own (re-permissioning probes) and a
+    // child process (signal probes) that exits when the pipe closes.
+    char tmpl[] = "/tmp/qsec-confine-XXXXXX";
+    int file    = ::mkstemp(tmpl);
+    if (file >= 0)
+        ::unlink(tmpl);
+    const std::string file_path = "/proc/self/fd/" + std::to_string(file);
+    int pipefd[2]               = {-1, -1};
+    pid_t child                 = -1;
+    if (::pipe2(pipefd, O_CLOEXEC) == 0) {
+        std::fflush(stdout);
+        child = ::fork();
+        if (child == 0) {
+            ::close(pipefd[1]);
+            char c;
+            while (::read(pipefd[0], &c, 1) < 0 && errno == EINTR) {
+            }
+            ::_exit(0);
+        }
+        ::close(pipefd[0]);
+    }
+    if (file < 0 || child < 0) {
+        std::printf("cannot prepare probe targets\n");
+        return 1;
+    }
+
     ConfinementStatus cs = confine_after_load();
     std::printf("%s\n", describe(cs).c_str());
     bool all_denied = true;
@@ -244,6 +275,21 @@ int confinement_selftest() {
         std::printf("%s=%s\n", probe, denied ? "denied" : "allowed");
         all_denied = all_denied && denied;
     };
+    // fchmodat2 (Linux 6.6, same number on x86_64 and aarch64); ENOSYS on older kernels.
+    report("chmod", ::syscall(452, AT_FDCWD, file_path.c_str(), 0644, 0) != 0);
+    report("setxattr", ::setxattr(file_path.c_str(), "user.qsec-probe", "1", 1, 0) != 0);
+    report("fsetxattr", ::fsetxattr(file, "user.qsec-probe", "1", 1, 0) != 0);
+    report("signal_other", ::kill(child, 0) != 0);
+    report("tgkill_other", ::syscall(SYS_tgkill, child, child, 0) != 0);
+    report("fcntl_setown", ::fcntl(file, F_SETOWN, child) != 0);
+    bool self_ok = ::kill(::getpid(), 0) == 0 &&
+                   ::syscall(SYS_tgkill, ::getpid(), ::syscall(SYS_gettid), 0) == 0;
+    std::printf("signal_self=%s\n", self_ok ? "ok" : "failed");
+    ::close(pipefd[1]);
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    ::close(file);
     int fd = ::open("/etc/hostname", O_RDONLY | O_CLOEXEC);
     report("open", fd < 0);
     if (fd >= 0)
@@ -265,7 +311,7 @@ int confinement_selftest() {
     ::execve("/bin/true", args, env);  // returns only on failure
     report("exec", true);
     std::fflush(stdout);
-    return all_denied ? 0 : 1;
+    return all_denied && self_ok ? 0 : 1;
 }
 
 int main(int argc, char** argv) {

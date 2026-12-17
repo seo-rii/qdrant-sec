@@ -529,16 +529,22 @@ path 합집합과 같은지(genesis는 전체 bucket), 각 bucket 크기가 고�
   받기 전에 두 층을 적용한다. 이후 worker가 하는 일은 stdin에서 frame을 읽고 계산해 stdout에 쓰는 것뿐이다.
   - Landlock(Linux 5.13 이상, LSM 활성): 실행 중 커널 ABI의 모든 파일시스템 권한(ABI 4부터 TCP bind/connect, ABI 6부터
     abstract unix socket·signal scope)을 다루고 허용 규칙이 없는 ruleset. 어떤 경로도 열기·만들기·지우기·실행할 수
-    없다. Landlock은 호출 스레드와 그 뒤 만든 스레드에 적용된다.
-  - seccomp-bpf(`SECCOMP_FILTER_FLAG_TSYNC`로 모든 스레드): socket·socketpair·connect·bind·listen·accept, execve·
-    execveat, ptrace·process_vm_*·pidfd_open·pidfd_getfd·kcmp, open·openat·openat2·creat·open_by_handle_at와 모든
-    생성·삭제·이름 바꾸기·링크·권한·소유자 변경, mount·pivot_root·chroot·unshare·setns, keyctl류, bpf, perf_event_open,
-    userfaultfd, io_uring, memfd_create, personality가 `EPERM`이다. 다른 syscall ABI(x86_64의 x32·i386)는 프로세스를
-    죽인다. 이미 열린 fd의 read/write와 메모리 할당은 허용된다.
+    없다. Landlock은 호출 스레드와 그 뒤 만든 스레드에 적용된다. 격리 시점에 이미 있던 스레드(OpenMP 빌드)는 덮지 않으므로
+    상태 줄에 그때의 스레드 수(`threads=N`)를 쓴다. 잠긴 빌드(`WITH_OPENMP=OFF`)는 `threads=1`이다.
+  - seccomp-bpf(`SECCOMP_FILTER_FLAG_TSYNC`로 모든 스레드, TSYNC가 실패하면 `unavailable`): socket·socketpair·connect·
+    bind·listen·accept, execve·execveat, ptrace·process_vm_*·pidfd_open·pidfd_getfd·kcmp, open·openat·openat2·creat·
+    open_by_handle_at와 모든 생성·삭제·이름 바꾸기·링크·권한(chmod류와 `fchmodat2`)·소유자·확장 속성(POSIX ACL 포함,
+    `setxattr`·`removexattr`류와 `setxattrat`·`removexattrat`) 변경, 다른 프로세스로의 signal(`kill`·`tgkill`·
+    `rt_sigqueueinfo`·`rt_tgsigqueueinfo`는 worker 자신에게만 허용, `tkill`·`pidfd_send_signal`, fd owner를 정하는
+    `F_SETOWN`·`F_SETOWN_EX`·`FIOSETOWN`·`SIOCSPGRP`), mount·pivot_root·chroot·unshare·setns, keyctl류, bpf,
+    perf_event_open, userfaultfd, io_uring, memfd_create, personality가 `EPERM`이다. Landlock에는 권한·확장 속성 변경을
+    다루는 권리가 없고 signal 범위는 ABI 6(Linux 6.12)부터라 이 항목들은 seccomp가 맡는다. 다른 syscall ABI(x86_64의
+    x32·i386)는 프로세스를 죽인다. 이미 열린 fd의 read/write와 메모리 할당은 허용된다.
   - 각 층은 따로 실패할 수 있다. 쓸 수 없는 층은 stderr 한 줄(`confinement: landlock=abi-N|unavailable
-    seccomp=on|unavailable`)로 보고하고 worker는 나머지 층과 rlimit으로 계속 동작한다(문서화된 graceful fallback).
-    `openfhe-ckks-worker confinement-selftest`가 같은 격리를 적용한 뒤 파일 열기·디렉터리 열기·inet/unix socket·exec를
-    시도해 모두 거부되는지 출력한다(시험 `real_openfhe.rs` `worker_confines_itself_after_load`).
+    seccomp=on|unavailable threads=N|unknown`)로 보고하고 worker는 나머지 층과 rlimit으로 계속 동작한다(문서화된 graceful fallback).
+    `openfhe-ckks-worker confinement-selftest`가 같은 격리를 적용한 뒤 파일 열기·디렉터리 열기·inet/unix socket·exec,
+    자기 파일의 chmod·확장 속성 변경, 다른 프로세스로의 signal·`F_SETOWN`을 시도해 모두 거부되고 자기 자신에게는 signal을
+    보낼 수 있는지 출력한다(시험 `real_openfhe.rs` `worker_confines_itself_after_load`).
   - 빌드는 `-fstack-protector-strong -fstack-clash-protection -D_FORTIFY_SOURCE=2 -fPIE -pie`, `-z relro -z now
     -z noexecstack`, x86_64에서 `-fcf-protection=full`을 쓴다(`workers/openfhe-ckks/CMakeLists.txt`).
   - 네트워크 namespace(`unshare(CLONE_NEWNET)`)는 쓰지 않는다. 비특권 user namespace가 필요하고 배포마다 허용 여부가

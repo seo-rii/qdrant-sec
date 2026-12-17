@@ -120,6 +120,10 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - OpenFHE worker: 입력 암호문 구조(context·key, 원소 수, level·scale, tower·ring dim·modulus, 계수 < q)를 계산 전에 검사하고, 키를
   읽은 뒤 Landlock과 seccomp-bpf로 스스로를 가둔다(지원하지 않는 커널에서는 해당 층을 건너뛰고 stderr에 기록,
   `confinement-selftest`). 승인된 principal의 chosen-ciphertext 채점에 따른 키 수준 위험은 남는다(SECURITY_MODEL §2.6).
+- worker seccomp가 `fchmodat2`와 확장 속성(ACL) 변경(`setxattr`·`removexattr`류, `setxattrat`·`removexattrat`), 다른 프로세스로의
+  signal(`kill`·`tgkill`·`rt_(tg)sigqueueinfo`는 자기 자신에게만, `tkill`·`pidfd_send_signal`, `F_SETOWN`·`FIOSETOWN`)도 막는다.
+  Landlock에는 이 권한이 없고 worker는 서비스 파일의 소유자라 이전에는 0600 키 파일 권한을 풀거나 서비스에 signal을 보낼 수 있었다.
+  TSYNC가 실패하면 호출 스레드만 가두지 않고 seccomp를 `unavailable`로 보고하며, 상태 줄에 격리 시점 스레드 수(`threads=N`)를 더한다.
 - 레거시 reader는 `sec-crypto`의 `legacy` 기능 뒤에 두고 `sec-migrate`만 켠다. vector 재현 전용 봉인·wrap 경로는 `legacy-vectors`
   기능에만 있다. CI가 serving crate에 `legacy`가 들어가지 않았는지 확인한다.
 - 관리형 nonce budget은 key id 단위로 tenant가 공유한다(다중 tenant는 key id를 나누도록 문서화).
