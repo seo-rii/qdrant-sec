@@ -120,14 +120,23 @@ pub fn verify_source(
     Ok(rep)
 }
 
-async fn cleanup(client: &SecClient, imported: &Imported, cause: SecError) -> SecError {
-    crate::import::abandon(
-        client,
-        &imported.manifest.manifest.collection_id,
-        "migration",
-        cause,
-    )
-    .await
+/// Undo a failed migration after the import: delete the destination collection and, for a
+/// private rebuild, the fresh state directory the import created (the handle, and with it the
+/// directory lock, is dropped first), so a retry with the same plan is not refused.
+async fn cleanup(
+    client: &SecClient,
+    plan: &DestinationPlan,
+    imported: Imported,
+    cause: SecError,
+) -> SecError {
+    let cid = imported.manifest.manifest.collection_id;
+    let private = imported.private.is_some();
+    drop(imported);
+    let e = crate::import::abandon(client, &cid, "migration", cause).await;
+    match &plan.private {
+        Some(pp) if private => crate::import::remove_fresh_state_dir(&pp.state_dir, e),
+        _ => e,
+    }
 }
 
 /// Migrate one legacy collection.
@@ -169,7 +178,7 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
     if ds.target.is_private() && req.plan.validation.sample > 0 {
         match import_validation_replica(&ctx, req.plan, &ds).await {
             Ok(r) => replica = Some(r),
-            Err(e) => return Err(cleanup(req.client, &imported, e).await),
+            Err(e) => return Err(cleanup(req.client, req.plan, imported, e).await),
         }
     }
     let vctx = ValidationContext {
@@ -191,15 +200,15 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
             None => Ok(()),
         };
         if let Err(e) = dropped {
-            return Err(cleanup(req.client, &imported, e).await);
+            return Err(cleanup(req.client, req.plan, imported, e).await);
         }
     }
     let validation = match validation {
         Ok(v) => v,
-        Err(e) => return Err(cleanup(req.client, &imported, e).await),
+        Err(e) => return Err(cleanup(req.client, req.plan, imported, e).await),
     };
     if let Err(e) = require_ok(&validation) {
-        return Err(cleanup(req.client, &imported, e).await);
+        return Err(cleanup(req.client, req.plan, imported, e).await);
     }
     let mut rechecked = false;
     if let Some(r) = req.source_recheck {
@@ -210,9 +219,9 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
                     ErrorCode::StaleRevision,
                     "the legacy source changed during the migration (it was not frozen)",
                 );
-                return Err(cleanup(req.client, &imported, e).await);
+                return Err(cleanup(req.client, req.plan, imported, e).await);
             }
-            Err(e) => return Err(cleanup(req.client, &imported, e).await),
+            Err(e) => return Err(cleanup(req.client, req.plan, imported, e).await),
         }
     }
     // The certificate names the state after validation.
@@ -222,12 +231,12 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
         .await
     {
         Ok(v) => v,
-        Err(e) => return Err(cleanup(req.client, &imported, e).await),
+        Err(e) => return Err(cleanup(req.client, req.plan, imported, e).await),
     };
     if let Some(pc) = &imported.private
         && let Err(e) = pc.check_head(Some(view.clone())).await
     {
-        return Err(cleanup(req.client, &imported, e).await);
+        return Err(cleanup(req.client, req.plan, imported, e).await);
     }
     let body = certificate_body(
         req.snapshot,
@@ -243,7 +252,7 @@ pub async fn migrate(req: MigrationRequest<'_>) -> Result<MigrationOutcome> {
     body.source.source_rechecked = rechecked;
     let certificate = match sign_certificate(&req.owner, body) {
         Ok(c) => c,
-        Err(e) => return Err(cleanup(req.client, &imported, e).await),
+        Err(e) => return Err(cleanup(req.client, req.plan, imported, e).await),
     };
     imported.view = view;
     Ok(MigrationOutcome {

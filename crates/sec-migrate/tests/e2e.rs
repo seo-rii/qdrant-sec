@@ -696,6 +696,26 @@ async fn private_ann_rebuild_migration() {
     )
     .await;
     assert!(!e.message.contains("destination"), "{}", e.message);
+    // A failure after the private import (here: the validation replica's state directory
+    // already exists) deletes the destination and the production state directory, so a
+    // retry with the same plan is not refused; the directory it did not create stays.
+    let mut replica_dir = state_dir.as_os_str().to_owned();
+    replica_dir.push(".validation-replica");
+    let replica_dir = std::path::PathBuf::from(replica_dir);
+    std::fs::create_dir(&replica_dir).expect("replica blocker");
+    std::fs::write(replica_dir.join("other"), b"x").expect("replica marker");
+    let e = run_migration(&client, &snap, &desc, &p, legacy, owner.clone(), None, None).await;
+    assert_eq!(e.code, ErrorCode::AlreadyExists, "{}", e.message);
+    assert!(e.message.contains("was deleted"), "{}", e.message);
+    assert!(
+        !state_dir.exists(),
+        "the production state directory was removed"
+    );
+    assert!(
+        replica_dir.join("other").exists(),
+        "a foreign directory stays"
+    );
+    std::fs::remove_dir_all(&replica_dir).expect("remove replica blocker");
     let mut out = migrate(MigrationRequest {
         snapshot: &snap,
         descriptor: &desc,
@@ -727,9 +747,7 @@ async fn private_ann_rebuild_migration() {
         out.certificate.body.destination.access_revision,
         out.imported.receipts[0].receipt.access_revision
     );
-    let mut replica_dir = state_dir.as_os_str().to_owned();
-    replica_dir.push(".validation-replica");
-    assert!(!std::path::Path::new(&replica_dir).exists());
+    assert!(!replica_dir.exists());
     check_certificate(&client, &out, &owner, &snap, &desc).await;
 
     // A rebuild never reuses state: the state directory now exists and is refused, and the

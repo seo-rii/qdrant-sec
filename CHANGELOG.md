@@ -250,6 +250,9 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - `qdrant-sec-migrate`: private rebuild는 `state_dir`(와 검증 replica의 `<state_dir>.validation-replica`)를 첫 서비스 호출 전에
   배타적으로(0700) 만든다. 이미 있는 경로는 `ALREADY_EXISTS`로 거부하고, 실패 시에는 이번 실행이 만든 디렉터리만 지운다. 같은
   계획으로 동시에 돈 다른 실행의 살아 있는 상태 디렉터리를 지울 수 있던 문제를 고쳤다.
+- `qdrant-sec-migrate run`: private import 뒤 단계(검증 replica, 검증, 원본 재확인, 인증서 서명)가 실패해도 목적지와 함께 새로
+  만든 production `state_dir`를 지운다(문서대로). 전에는 디렉터리가 남아 같은 계획의 재시도가 `ALREADY_EXISTS`로 거부되었다.
+  검증 replica 컬렉션을 지우지 못하면 오류가 replica 컬렉션 id를 밝힌다.
 
 ### 레거시 대비 호환성 변경
 

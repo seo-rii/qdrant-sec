@@ -680,7 +680,15 @@ pub async fn drop_validation_replica(
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dir).is_ok(),
         Ok(_) => false,
     };
-    deleted?;
+    if let Err(e) = deleted {
+        return fail(
+            e.code,
+            format!(
+                "the validation replica {cid} could NOT be deleted; delete it manually: {}",
+                e.message
+            ),
+        );
+    }
     if !removed {
         return fail(
             ErrorCode::Internal,
