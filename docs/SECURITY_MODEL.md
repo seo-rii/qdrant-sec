@@ -39,7 +39,7 @@ floor 파일(`nonce_floor.rs`)은 각 절에서 해당 소스를 근거로 든�
   상수 시간 비교).
 - 한 private 컬렉션에는 **하나의 논리 checkpoint owner**만 있다(스펙 §13.2). 기기 간 checkpoint 동기화는 없다.
 - 서비스와 저장소 사이 링크: PostgreSQL 연결은 `database.tls`(기본 `auto`)로 정한다. `auto`는 loopback 주소·Unix
-  socket이 아니거나 `sslmode=require`이면 TLS `verify_full`(인증서 체인과 호스트 이름 검증, 평문으로 떨어지지 않음)을
+  socket이 아니거나(`hostaddr`가 있으면 그 주소도 loopback이어야 한다) `sslmode=require`이면 TLS `verify_full`(인증서 체인과 호스트 이름 검증, 평문으로 떨어지지 않음)을
   쓰고, 사설 CA는 `database.ca_file`로 준다(`crates/sec-state/src/pg/tls.rs`, `config.rs` `database_connect_options`).
   Qdrant·compat upstream은 `http://`를 loopback 호스트에만 허용하고, 그 밖에는 `qdrant.allow_insecure_http = true`를
   명시해야 한다. 사설 CA는 `qdrant.ca_file`(`crates/sec-qdrant-adapter/src/transport.rs`). 같은 규칙이 SDK

@@ -868,12 +868,15 @@ impl Config {
         let mut o = sec_state::PgConnectOptions::new(d.pool_size);
         o.wait_timeout = std::time::Duration::from_millis(d.pool_wait_timeout_ms);
         o.create_timeout = std::time::Duration::from_millis(d.connect_timeout_ms);
+        // `hostaddr` sets the address actually dialled (the host name is then only used for
+        // TLS and authentication): local only if every such address is loopback too.
         let local = !pg.get_hosts().is_empty()
             && pg.get_hosts().iter().all(|h| match h {
                 Host::Tcp(name) => sec_qdrant_adapter::is_loopback_host(name),
                 #[cfg(unix)]
                 Host::Unix(_) => true,
-            });
+            })
+            && pg.get_hostaddrs().iter().all(|a| a.is_loopback());
         let tls = match d.tls {
             DbTlsMode::Disable => false,
             DbTlsMode::VerifyFull => true,
@@ -1049,8 +1052,9 @@ signing_key_file = "/nonexistent"
         Config::from_toml_str(&text).unwrap()
     }
 
-    /// `database.tls = "auto"` uses verifying TLS for every non-loopback host (and when the
-    /// URL asks for `sslmode=require`); `disable` is the explicit plaintext opt-in.
+    /// `database.tls = "auto"` uses verifying TLS for every non-loopback host or `hostaddr`
+    /// (and when the URL asks for `sslmode=require`); `disable` is the explicit plaintext
+    /// opt-in.
     #[test]
     fn database_tls_mode_resolution() {
         let tls = |url: &str, extra: &str| {
@@ -1065,6 +1069,11 @@ signing_key_file = "/nonexistent"
         assert!(tls("postgres://u@db.internal/db", ""));
         assert!(tls("postgres://u@10.1.2.3/db", ""));
         assert!(tls("postgres://u@127.0.0.1/db?sslmode=require", ""));
+        // The dialled address decides, not the host name.
+        assert!(tls("postgres://u@localhost/db?hostaddr=10.1.2.3", ""));
+        assert!(tls("host=localhost hostaddr=10.1.2.3 user=u dbname=db", ""));
+        assert!(!tls("postgres://u@localhost/db?hostaddr=127.0.0.1", ""));
+        assert!(!tls("host=localhost hostaddr=::1 user=u dbname=db", ""));
         assert!(tls("postgres://u@127.0.0.1/db", "tls = \"verify_full\""));
         assert!(!tls("postgres://u@db.internal/db", "tls = \"disable\""));
         let c = pg_config(

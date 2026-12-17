@@ -172,6 +172,7 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   요청도 `OUTCOME_PENDING`/`cut_off`로 감사된다.
 - PostgreSQL 시한(`database.connect_timeout_ms`·`pool_wait_timeout_ms`·`statement_timeout_ms`·`lock_timeout_ms`·
   `idle_in_transaction_timeout_ms`)과 TLS(`database.tls` = `auto`/`verify_full`/`disable`, `database.ca_file`, 평문 fallback 없음).
+  `auto`는 URL의 `hostaddr`(실제로 접속하는 주소)도 loopback이어야 평문을 쓴다.
 - Qdrant·compat upstream과 SDK·이전 도구에 사설 CA를 지원하고, loopback이 아닌 호스트로의 평문 `http://`는 명시적 허용
   (`qdrant.allow_insecure_http`, `SEC_ALLOW_INSECURE_HTTP=1`, `SEC_LEGACY_ALLOW_INSECURE_HTTP=1`) 없이 거부한다. SDK는 redirect를
   따르지 않는다(3xx는 `OUTCOME_PENDING`).
