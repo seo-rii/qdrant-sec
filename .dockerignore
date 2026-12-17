@@ -3,4 +3,6 @@ target/
 .git/
 **/*.swp
 deploy/compose/secrets/
+# deploy/compose/init-secrets.sh writes QDRANT_API_KEY here; it must never reach a build layer.
+**/.env
 **/__pycache__/

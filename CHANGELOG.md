@@ -253,6 +253,8 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - `qdrant-sec-migrate run`: private import 뒤 단계(검증 replica, 검증, 원본 재확인, 인증서 서명)가 실패해도 목적지와 함께 새로
   만든 production `state_dir`를 지운다(문서대로). 전에는 디렉터리가 남아 같은 계획의 재시도가 `ALREADY_EXISTS`로 거부되었다.
   검증 replica 컬렉션을 지우지 못하면 오류가 replica 컬렉션 id를 밝힌다.
+- `.dockerignore`가 `.env`(compose의 `QDRANT_API_KEY`)를 제외한다(OPERATIONS 문서대로). 전에는 `COPY . .`로 build stage layer에
+  들어갔다.
 
 ### 레거시 대비 호환성 변경
 
