@@ -363,3 +363,107 @@ async fn managed_flow(h: &Harness, qdrant: Option<&QdrantEnv>) {
         q.wait_dropped(&cid).await;
     }
 }
+
+/// The profile of a collection comes from the served manifest, which an operator holding the
+/// service authority key can replace. An anchor that pinned a client_ckks_storage manifest for
+/// a collection id refuses reads and exports of that id served under another profile (here a
+/// real managed_payload collection with the same id stands in for the substitute). Before the
+/// fix every owner and freshness check was skipped as soon as the served profile was not
+/// client_ckks_storage. A collection the anchor never pinned reads as before and is not pinned.
+#[tokio::test]
+async fn anchored_collection_id_refuses_a_manifest_of_another_profile() {
+    use std::sync::Arc;
+
+    use sec_client::RecordFreshness;
+    use sec_protocol::profile::Profile;
+
+    let h = Harness::start(Options::default()).await.expect("harness");
+    let client = h.client();
+    let caps = client.capabilities().await.expect("capabilities");
+    let manifest = ManifestBuilder::new(
+        tenant(),
+        DisplayName::new("sdk-profile-swap").expect("name"),
+        4,
+        Distance::Cosine,
+    )
+    .managed_payload(
+        &caps.authority_key,
+        KeyId::new(MANAGED_KEY).expect("kid"),
+        KeyEpoch(1),
+    )
+    .expect("manifest");
+    let cid = manifest.collection_id;
+    client
+        .create_collection(&CreateCollectionRequest {
+            request_id: new_request_id("create").expect("rid"),
+            manifest: manifest.clone(),
+            owner_signature: None,
+        })
+        .await
+        .expect("create");
+    let meta = client
+        .meta(&cid)
+        .await
+        .expect("meta")
+        .build()
+        .expect("meta");
+    let records = vec![managed_record(
+        lid("doc-0"),
+        vec![1.0, 0.0, 0.0, 0.0],
+        BTreeMap::new(),
+        Default::default(),
+    )];
+    client
+        .write_records(&write_request(meta, records))
+        .await
+        .expect("write");
+
+    let dir = tempfile::tempdir().expect("dir");
+    let anchored = |anchor| {
+        SecClient::builder(&h.base)
+            .bearer_token(TOKEN)
+            .authority_key(h.authority())
+            .no_proxy()
+            .record_freshness(anchor)
+            .build()
+            .expect("client")
+    };
+    let get = GetRecordsRequest {
+        tenant_id: tenant(),
+        ids: vec![lid("doc-0")],
+        revision: None,
+        decrypt: false,
+    };
+    let export = || CreateExportRequest {
+        tenant_id: tenant(),
+        request_id: new_request_id("export").expect("rid"),
+        revision: None,
+    };
+
+    // The anchor knows this collection id as client_ckks_storage.
+    let mut owned = manifest.clone();
+    owned.profile = Profile::ClientCkksStorage;
+    let anchor = Arc::new(RecordFreshness::at(dir.path().join("pinned")));
+    anchor.check_manifest(&owned).expect("pin");
+    let c = anchored(anchor);
+    let e = c.get_records(&cid, &get).await.expect_err("profile swap");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{e:?}");
+    let e = c
+        .create_export(&cid, &export())
+        .await
+        .expect_err("profile swap");
+    assert_eq!(e.code, ErrorCode::IntegrityViolation, "{e:?}");
+
+    // An anchor that never saw the collection reads it and pins nothing for it.
+    let fresh = Arc::new(RecordFreshness::at(dir.path().join("fresh")));
+    let c = anchored(fresh.clone());
+    assert_eq!(
+        c.get_records(&cid, &get).await.expect("get").records.len(),
+        1
+    );
+    c.create_export(&cid, &export()).await.expect("export");
+    fresh
+        .check_manifest(&owned)
+        .expect("the managed collection was not pinned");
+    h.finish().await;
+}

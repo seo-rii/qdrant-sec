@@ -362,6 +362,11 @@ impl SecClientBuilder {
     /// them (owner-authorized manifests are signed by an owner key, never by the service), so
     /// the owner keys the records are checked against are the owner's. Without a pin they are
     /// trusted as served (integrity only against the service's own signature).
+    ///
+    /// Pins are not per collection: a substitute service-signed manifest of another profile
+    /// for the same collection id is refused only by a [`Self::record_freshness`] anchor that
+    /// already pinned the collection, and by records that still carry client_ckks_storage
+    /// fields (owner version, client payload). Use the anchor together with the pins.
     pub fn owner_key(mut self, key: sec_protocol::manifest::SigningKeyRef) -> Self {
         self.owner_pins.push(key);
         self

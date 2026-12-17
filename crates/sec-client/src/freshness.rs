@@ -17,7 +17,8 @@
 //! - a record the owner deleted coming back with a version at or below the deletion mark is
 //!   `INTEGRITY_VIOLATION` (resurrection);
 //! - the manifest digest of the collection is pinned on first use; another manifest for the
-//!   same collection id is `INTEGRITY_VIOLATION`.
+//!   same collection id is `INTEGRITY_VIOLATION`, whatever profile it claims
+//!   ([`RecordFreshness::check_known_manifest`]).
 //!
 //! What it cannot see: a record that the store hides (reported missing) — availability is not
 //! protected — and versions this anchor never observed (another owner device writes without
@@ -218,6 +219,28 @@ impl RecordFreshness {
         })
     }
 
+    /// Check a collection served with another profile: if this anchor pinned a manifest for its
+    /// collection id (only client_ckks_storage collections are pinned), the served manifest must
+    /// be that one. Pins nothing new. Without this an operator holding the service authority
+    /// key could serve a service-authority manifest of another profile for a known
+    /// client_ckks_storage collection id and skip every owner and freshness check.
+    pub fn check_known_manifest(&self, manifest: &SecurityManifest) -> Result<()> {
+        let _g = self
+            .guard
+            .lock()
+            .map_err(|_| internal("freshness lock poisoned"))?;
+        let file = self.load()?;
+        if let Some(a) = file.collections.get(&manifest.collection_id)
+            && (a.incarnation_id != manifest.incarnation_id
+                || a.manifest_digest != manifest.manifest_digest())
+        {
+            return Err(integrity(
+                "the collection's manifest differs from the one this anchor pinned",
+            ));
+        }
+        Ok(())
+    }
+
     /// A version for a new write of `id`: above everything this anchor saw for it, and at
     /// least the current time in microseconds.
     pub fn next_version(&self, manifest: &SecurityManifest, id: &LogicalId) -> Result<u64> {
@@ -405,6 +428,22 @@ mod tests {
         // Losing the anchor file fails closed.
         std::fs::remove_file(again.path()).unwrap();
         let e = again.check_read(&m, &[view("r1", 9)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::IntegrityViolation);
+    }
+
+    /// A collection id pinned as client_ckks_storage refuses a manifest of another profile;
+    /// an unknown collection id passes and is not pinned.
+    #[test]
+    fn known_collection_id_keeps_its_manifest_whatever_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = RecordFreshness::at(dir.path().join("fresh"));
+        let m = manifest();
+        let mut other = m.clone();
+        other.profile = sec_protocol::profile::Profile::TrustedCkks;
+        a.check_known_manifest(&other).unwrap();
+        a.check_manifest(&m).unwrap();
+        a.check_known_manifest(&m).unwrap();
+        let e = a.check_known_manifest(&other).unwrap_err();
         assert_eq!(e.code, ErrorCode::IntegrityViolation);
     }
 

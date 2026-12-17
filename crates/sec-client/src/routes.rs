@@ -300,7 +300,9 @@ impl SecClient {
     /// ([`crate::SecClientBuilder::owner_key`]) that manifest must be signed by one of them
     /// (`SIGNATURE_INVALID`). With a [`crate::freshness::RecordFreshness`] anchor the manifest
     /// must be the pinned one, and without an explicit `revision` the records are checked for
-    /// rollback and resurrection. Failures are `INTEGRITY_VIOLATION`.
+    /// rollback and resurrection. For a collection served with another profile, the anchor's
+    /// pin for its collection id (if any) still applies and records may not carry owner
+    /// versions or client payloads. Failures are `INTEGRITY_VIOLATION`.
     pub async fn get_records(
         &self,
         id: &CollectionId,
@@ -337,8 +339,31 @@ impl SecClient {
                     Some(_) => anchor.check_manifest(m)?,
                 }
             }
+        } else {
+            self.check_not_owner_keyed(m, resp.records.iter())?;
         }
         Ok(resp)
+    }
+
+    /// A collection served with a profile other than client_ckks_storage: the profile comes
+    /// from the served manifest, which an operator holding the service authority key can
+    /// replace, so a collection id the freshness anchor pinned as client_ckks_storage must keep
+    /// its pinned manifest, and records may not carry client_ckks_storage fields (owner
+    /// version, client payload). `INTEGRITY_VIOLATION` otherwise.
+    fn check_not_owner_keyed<'r>(
+        &self,
+        m: &sec_protocol::manifest::SecurityManifest,
+        mut records: impl Iterator<Item = &'r sec_protocol::wire::RecordView>,
+    ) -> Result<()> {
+        if let Some(anchor) = self.record_freshness() {
+            anchor.check_known_manifest(m)?;
+        }
+        if records.any(|r| r.owner_version.is_some() || r.client_payload.is_some()) {
+            return Err(integrity(
+                "records carry client_ckks_storage fields under another profile",
+            ));
+        }
+        Ok(())
     }
 
     /// client_ckks_storage: with pinned owner keys ([`crate::SecClientBuilder::owner_key`]),
@@ -488,6 +513,12 @@ impl SecClient {
                     Some(_) => anchor.check_manifest(cm)?,
                 }
             }
+        } else {
+            let records = e.items.iter().filter_map(|item| match item {
+                ExportItem::Record(r) => Some(r),
+                ExportItem::Bucket(_) => None,
+            });
+            self.check_not_owner_keyed(cm, records)?;
         }
         Ok(e)
     }
