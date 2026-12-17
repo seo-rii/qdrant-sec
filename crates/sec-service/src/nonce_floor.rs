@@ -123,6 +123,9 @@ struct KeyState {
     pending: u32,
     /// Sequence number and reason of the current suspension.
     suspended: Option<(u64, SuspendReason)>,
+    /// Sequence number of the latest suspension, lifted or not (an anchor does not clear it):
+    /// a writer epoch registered before it is retired even once the suspension is lifted.
+    last_suspended: Option<u64>,
     /// Whether a writer epoch was recorded after the current suspension.
     written_since_suspend: bool,
 }
@@ -428,13 +431,14 @@ impl NonceFloor {
         })
     }
 
-    /// Whether a suspension of the key was recorded at or after sequence number `seq`.
+    /// Whether a suspension of the key was recorded at or after sequence number `seq`, even
+    /// if an anchor has lifted it since.
     pub fn suspended_since(&self, key_id: &KeyId, epoch: KeyEpoch, seq: u64) -> bool {
         self.state.lock().is_ok_and(|s| {
             s.keys
                 .get(&(key_id.clone(), epoch))
-                .and_then(|k| k.suspended)
-                .is_some_and(|(at, _)| at >= seq)
+                .and_then(|k| k.last_suspended)
+                .is_some_and(|at| at >= seq)
         })
     }
 
@@ -551,6 +555,7 @@ fn apply(s: &mut State, e: Entry) {
         } => {
             let k = s.keys.entry((key_id, KeyEpoch(key_epoch))).or_default();
             k.suspended = Some((seq, reason));
+            k.last_suspended = Some(seq);
             k.written_since_suspend = false;
             s.latest_suspend = Some(seq);
         }

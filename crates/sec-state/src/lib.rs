@@ -26,7 +26,6 @@ pub mod pg;
 pub mod types;
 
 use async_trait::async_trait;
-use sec_protocol::Digest32;
 use sec_protocol::ids::{
     CollectionId, ExportId, FenceToken, IndexName, KeyEpoch, KeyId, LogicalId, RequestId,
     SessionId, TenantId,
@@ -35,6 +34,7 @@ use sec_protocol::request::SignedReceipt;
 use sec_protocol::wire::{
     CollectionStatus, CollectionView, ReadWindowResponse, SessionGrant, StageBucketsResponse,
 };
+use sec_protocol::{Digest32, ErrorCode, SecError};
 use uuid::Uuid;
 
 pub use mem::{MemBackup, MemStore};
@@ -258,7 +258,9 @@ pub trait StateStore: Send + Sync {
     ) -> StoreResult<u32>;
 
     /// Reserve `count` counters of a registered writer. Ranges never overlap and are never
-    /// reissued; the total per key is bounded (`BudgetExceeded`).
+    /// reissued; the total per key is bounded (`BudgetExceeded`). A writer the database does
+    /// not know (it was restored to before the registration) is refused with an error that
+    /// [`is_unknown_nonce_writer`] recognizes.
     async fn reserve_nonces(
         &self,
         key_id: &KeyId,
@@ -547,6 +549,17 @@ pub trait StateStore: Send + Sync {
         status: ExportStatus,
         now_ms: u64,
     ) -> StoreResult<ExportPin>;
+}
+
+/// Message of the `InvalidArgument` error of [`StateStore::reserve_nonces`] for a writer epoch
+/// (or key) the database has no record of.
+pub(crate) const UNKNOWN_NONCE_WRITER: &str = "unknown nonce writer";
+
+/// Whether `e` is [`StateStore::reserve_nonces`]'s refusal of a writer epoch the database has
+/// no record of: a database restored to before that writer's registration under the process
+/// that registered it.
+pub fn is_unknown_nonce_writer(e: &SecError) -> bool {
+    e.code == ErrorCode::InvalidArgument && e.message == UNKNOWN_NONCE_WRITER
 }
 
 /// Convenience: a delete is a [`WriteOp`] made only of [`RecordMutation::Delete`].

@@ -842,11 +842,11 @@ impl StateStore for MemStore {
         let k = st
             .keys
             .get_mut(&(key_id.clone(), key_epoch))
-            .ok_or_else(|| SecError::invalid("unknown nonce writer"))?;
+            .ok_or_else(|| SecError::invalid(crate::UNKNOWN_NONCE_WRITER))?;
         let next = *k
             .writers
             .get(&writer_epoch)
-            .ok_or_else(|| SecError::invalid("unknown nonce writer"))?;
+            .ok_or_else(|| SecError::invalid(crate::UNKNOWN_NONCE_WRITER))?;
         let end = logic::check_reserve(k.used, count, next, &self.cfg)?;
         k.used += count;
         k.writers.insert(writer_epoch, end);

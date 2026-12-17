@@ -905,6 +905,18 @@ pub async fn nonce_ranges_survive_restart(b: Arc<dyn Backend>) {
         InvalidArgument,
         "unknown writer",
     );
+    assert!(
+        s2.reserve_nonces(&key, ep, 99, 1)
+            .await
+            .is_err_and(|e| crate::is_unknown_nonce_writer(&e)),
+        "an unknown writer is recognizable"
+    );
+    assert!(
+        s2.reserve_nonces(&key, ep, w1, 0)
+            .await
+            .is_err_and(|e| !crate::is_unknown_nonce_writer(&e)),
+        "other invalid reservations are not"
+    );
     expect_code(
         s2.reserve_nonces(&key, ep, w1, 0).await,
         InvalidArgument,

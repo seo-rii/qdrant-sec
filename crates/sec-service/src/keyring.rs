@@ -520,7 +520,8 @@ impl ManagedSealer {
     ///
     /// The floor is re-read first (an admin command may have suspended, blessed or anchored
     /// since), a suspension recorded after this process's registration retires its writer
-    /// epoch, and the writer epoch is registered lazily on the first seal of the key.
+    /// epoch (also once anchored), and the writer epoch is registered lazily on the first seal
+    /// of the key.
     async fn take_nonces(
         &self,
         manifest: &SecurityManifest,
@@ -564,10 +565,20 @@ impl ManagedSealer {
             let lease_ok = w.lease.as_ref().is_some_and(|l| l.remaining() > 0);
             if !lease_ok {
                 let want = self.lease_size.max(count - out.len() as u64);
-                let lease = self
+                let lease = match self
                     .store
                     .reserve_nonces(key_id, epoch, w.writer_epoch, want)
-                    .await?;
+                    .await
+                {
+                    Ok(lease) => lease,
+                    // The database has no record of this process's writer epoch: it was
+                    // restored to before the registration under the running process.
+                    Err(e) if sec_state::is_unknown_nonce_writer(&e) => {
+                        rolled_back = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if lease.writer_epoch != w.writer_epoch
                     || &lease.key_id != key_id
                     || lease.key_epoch != epoch
@@ -594,14 +605,14 @@ impl ManagedSealer {
         }
         let writer_epoch = w.writer_epoch;
         if rolled_back {
-            // The database handed out counters this process already used: it was restored
-            // (or failed over) under the running process. The writer epoch is retired and the
-            // key suspended durably.
+            // The database handed out counters this process already used, or lost its writer
+            // epoch: it was restored (or failed over) under the running process. The writer
+            // epoch is retired and the key suspended durably.
             *slot = None;
             tracing::error!(
                 key_id = key_id.as_str(),
                 key_epoch = epoch.0,
-                "managed nonce range below one already used: database restore detected under a running process; managed writes under this key are suspended"
+                "managed nonce range below one already used, or writer epoch unknown to the database: database restore detected under a running process; managed writes under this key are suspended"
             );
             if let Some(floor) = &self.floor {
                 floor.suspend(key_id, epoch, SuspendReason::RollbackUnderProcess)?;
@@ -846,6 +857,54 @@ mod tests {
         let next = start(&dir, &store, &keyring).await;
         let e = seal_one(&next, &m).await.expect_err("durable");
         assert_eq!(e.code, ErrorCode::RecoveryRequired, "{e:?}");
+    }
+
+    /// A database restored to before this process registered its writer epoch no longer knows
+    /// it: the next lease refill is a restore under a running process (suspended, reported by
+    /// readiness), not an `INVALID_ARGUMENT` on every managed write until a restart.
+    #[tokio::test]
+    async fn lost_writer_under_a_running_process_stops_managed_writes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (store, keyring, floor, m) = setup(&dir);
+        let backup = store.backup().expect("backup");
+        let s = sealer(&store, &keyring, &floor);
+        // Use up the first lease (size 4).
+        for _ in 0..4 {
+            seal_one(&s, &m).await.expect("seal");
+        }
+        store.restore(&backup).expect("restore");
+        let e = seal_one(&s, &m).await.expect_err("writer lost");
+        assert_eq!(e.code, ErrorCode::RecoveryRequired, "{e:?}");
+        assert!(s.restore_detected().await, "reported (readiness)");
+        assert_eq!(
+            floor.suspension(&m.key_id, m.key_epoch),
+            Some(SuspendReason::RollbackUnderProcess)
+        );
+    }
+
+    /// `admin nonce-anchor --acknowledge-suspension` records the suspension and the anchor
+    /// moments apart. A running process that did not seal in between still retires the writer
+    /// epoch it registered before the suspension instead of sealing on under it.
+    #[tokio::test]
+    async fn acknowledged_suspension_retires_the_running_writer_epoch() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (store, keyring, floor, m) = setup(&dir);
+        let backup = store.backup().expect("backup");
+        let s = sealer(&store, &keyring, &floor);
+        let a = seal_env(&s, &m).await.expect("seal");
+        store.restore(&backup).expect("restore");
+        // The admin command: startup check (suspends: restore), then the acknowledgement.
+        let admin = start(&dir, &store, &keyring).await;
+        let report = admin.anchor(true).await.expect("anchor");
+        assert_eq!(report[0].suspended, Some(SuspendReason::Restore));
+        let anchored = report[0].writer_epoch.expect("admin writer epoch");
+        drop(admin);
+        for _ in 0..6 {
+            let b = seal_env(&s, &m).await.expect("seal after anchor");
+            assert_ne!(b.writer_epoch, a.writer_epoch, "old writer epoch kept");
+            assert!(b.writer_epoch > anchored);
+        }
+        assert!(!s.restore_detected().await);
     }
 
     /// Writer epochs taken by a process that does not share this floor (another instance)

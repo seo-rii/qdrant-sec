@@ -2479,7 +2479,7 @@ impl StateStore for PgStore {
                 &[&key_id.as_str(), &epoch],
             )
             .await?
-            .ok_or_else(|| SecError::invalid("unknown nonce writer"))?;
+            .ok_or_else(|| SecError::invalid(crate::UNKNOWN_NONCE_WRITER))?;
             let used = u(usage.get(0))?;
             let writer = opt_row(
                 &tx,
@@ -2488,7 +2488,7 @@ impl StateStore for PgStore {
                 &[&key_id.as_str(), &epoch, &we],
             )
             .await?
-            .ok_or_else(|| SecError::invalid("unknown nonce writer"))?;
+            .ok_or_else(|| SecError::invalid(crate::UNKNOWN_NONCE_WRITER))?;
             let next = u(writer.get(0))?;
             let end = logic::check_reserve(used, count, next, &self.cfg)?;
             exec(

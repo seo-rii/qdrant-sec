@@ -345,14 +345,14 @@ sub-key = HKDF(master, KdfContext{..., collection, incarnation, key_id, key_epoc
 | `restore` | DB 최대값 < floor 최대값 | DB가 과거로 복원되었다 |
 | `foreign` | DB 최대값 > floor 최대값 + 해소되지 않은 `intent` 수(`writer`·`intent_failed`가 해소하지 않은 것) | floor를 공유하지 않는 다른 프로세스(다른 인스턴스, 다른 floor로 실행한 관리 명령)가 writer를 등록했다 |
 | `unanchored` | floor에 그 키의 기록이 없는데 DB에 writer가 있다 | floor 파일을 잃었거나 새 파일로 바꿨거나 그 writer를 만든 프로세스와 공유하지 않았다(fail closed) |
-| `rollback_under_process` | `reserve_nonces`가 돌려준 범위의 시작이 이 프로세스가 이미 쓴 counter의 최대값(high water)보다 작다 | 실행 중인 프로세스 아래에서 DB가 복원되었거나 failover되었다 |
+| `rollback_under_process` | `reserve_nonces`가 돌려준 범위의 시작이 이 프로세스가 이미 쓴 counter의 최대값(high water)보다 작거나, DB에 이 프로세스의 writer epoch 기록이 없다 | 실행 중인 프로세스 아래에서 DB가 복원되었거나 failover되었다 |
 
 - 정지는 오류 로그와 `GET /readyz`의 `managed_writes: false`로 보인다(`ready`는 그대로다. 읽기와 다른 키의 쓰기는 계속된다). 정지는 floor 파일에 기록되므로 재시작으로 풀리지 않는다.
 - floor 파일을 열 수 없거나, 손상되었거나(마지막 줄이 아닌 곳의 잘못된 줄), 실행 중에 다른 파일로 바뀌거나 잘리면 관리형 봉인은 `UNAVAILABLE`로 거부된다. 마지막 append 중 crash로 남은 불완전한 끝 줄은 잘라 내고, 줄바꿈만 빠진 완전한 끝 줄은 줄바꿈을 붙인다.
 - 실행 중인 서비스는 봉인 결정 전마다 floor를 이어 읽는다(`NonceFloor::refresh`). 그래서 별도 프로세스로 실행한 `admin reincarnate`·`admin nonce-anchor`의 결과가 **재시작 없이** 반영된다. 이 명령들은 서비스와 **같은 `nonce_floor_path`**(같은 설정 파일)로 실행해야 한다.
 - **해제 방법은 둘이다.**
   1. `qdrant-sec admin reincarnate`(§9): 새 incarnation은 새 하위 키를 쓴다. 이전 incarnation은 계속 정지된다. 복원된 상태를 받아들이지 않고 옮기는 기본 절차다.
-  2. `qdrant-sec admin nonce-anchor --config <cfg> [--acknowledge-suspension]`: 옵션 없이 실행하면 키별 정지 상태만 JSON으로 보여 준다. `--acknowledge-suspension`이면 floor와 DB 최대값 위의 writer epoch를 먼저 등록한 뒤 `anchor`를 기록하고, 그 키의 모든 incarnation이 다시 봉인한다.
+  2. `qdrant-sec admin nonce-anchor --config <cfg> [--acknowledge-suspension]`: 옵션 없이 실행하면 키별 정지 상태만 JSON으로 보여 준다. `--acknowledge-suspension`이면 floor와 DB 최대값 위의 writer epoch를 먼저 등록한 뒤 `anchor`를 기록하고, 그 키의 모든 incarnation이 다시 봉인한다. 실행 중인 서비스는 정지보다 먼저 등록한 writer epoch를 승인 뒤에도 버리고 새로 등록한다.
      `restore` 정지를 승인하면 nonce 안전성은 유지된다(새 writer epoch는 floor 위다). 대신 서버 쪽 상태가 과거로 돌아간 것(head rollback)을 운영자가 받아들인 것이다.
      `unanchored`·`foreign` 정지를 승인하면 DB 최대값을 믿는다. DB도 복원된 상태였다면 새 writer epoch가 잃어버린 timeline의 epoch와 같을 수 있고, 그때 nonce 분리는 위의 무작위 counter base(확률적)뿐이다. 그 경우에는 reincarnate를 쓴다.
 - **floor가 보지 못하는 경우:** floor 파일이 DB와 **함께** 같은 snapshot으로 복원되면(예: VM·볼륨 snapshot 복원) 둘이 일치하므로 복원을 감지하지 못하고 같은 writer epoch가 다시 발급된다. 이때도 nonce는 무작위 counter base로 갈린다(확률적). 비어 있는 DB 백업과 빈 floor로 시작하면 새 배포와 구별되지 않는다. floor는 DB 백업과 **별도의**, 호스트 손실에도 남는 저장소에 두고 DB와 함께 복원하지 않는다.
