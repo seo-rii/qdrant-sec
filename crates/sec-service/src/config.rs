@@ -747,6 +747,11 @@ impl Config {
                 ctx.tenant_scope()?;
             }
         }
+        if self.audit.on_failure == AuditFailurePolicy::FailClosed && self.audit.path.is_none() {
+            return Err(cfg_err(
+                "audit.on_failure = \"fail_closed\" needs audit.path (without a file nothing can fail)",
+            ));
+        }
         if self.sessions.sweep_interval_ms == 0 {
             return Err(cfg_err("sessions.sweep_interval_ms must be positive"));
         }
@@ -1165,6 +1170,18 @@ signing_key_file = "/nonexistent"
             sec_protocol::wire::OWNER_AUTHORIZATION_TTL_MS
         );
         Config::from_toml_str(&enough).expect("owner authorization lifetime");
+    }
+
+    #[test]
+    fn fail_closed_audit_needs_a_file() {
+        let e = Config::from_toml_str(&format!("{MIN}\n[audit]\non_failure = \"fail_closed\"\n"))
+            .unwrap_err();
+        assert!(e.0.contains("audit.path"), "{}", e.0);
+        Config::from_toml_str(&format!(
+            "{MIN}\n[audit]\npath = \"/tmp/audit.jsonl\"\non_failure = \"fail_closed\"\n"
+        ))
+        .unwrap();
+        Config::from_toml_str(&format!("{MIN}\n[audit]\non_failure = \"fail_open\"\n")).unwrap();
     }
 
     #[test]

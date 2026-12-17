@@ -352,6 +352,57 @@ async fn audit_failure_fails_closed() {
     state.shutdown();
 }
 
+/// The end of `serve` after the drain deadline (`AppState::stop_background`, then the runtime
+/// is dropped): a request still running is dropped with the runtime and its `OUTCOME_PENDING`
+/// record reaches the audit file. `shutdown()` used to close the audit log first, so such
+/// records went to `tracing` only.
+#[test]
+fn requests_abandoned_at_shutdown_reach_the_audit_file() {
+    let material = Material::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let state = rt.block_on(async {
+        let text = config_text(&material, &Options::default());
+        let cfg = sec_service::Config::from_toml_str(&text).expect("config");
+        sec_service::ServiceBuilder::new(cfg)
+            .with_store(Arc::new(sec_state::MemStore::new(
+                sec_state::StoreConfig::default(),
+            )))
+            .build()
+            .await
+            .expect("build")
+    });
+    let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+    let s = state.clone();
+    rt.spawn(async move {
+        let _audit = sec_service::audit::PendingAudit::new(
+            &s.audit,
+            1,
+            "write_records",
+            "abandoned",
+            "tenant-a",
+            Instant::now(),
+        );
+        let _ = running_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    rt.block_on(running_rx).expect("request running");
+    state.stop_background();
+    drop(state);
+    drop(rt);
+    let text = std::fs::read_to_string(material.path("audit.log")).expect("audit file");
+    let line = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json line"))
+        .find(|v| v["subject"] == "abandoned")
+        .unwrap_or_else(|| panic!("abandoned request not in the audit file: {text}"));
+    assert_eq!(line["result"], "OUTCOME_PENDING");
+    assert_eq!(line["detail"], sec_service::audit::DETAIL_CUT_OFF);
+}
+
 /// `serve` drains and exits cleanly on SIGTERM (before the fix the default disposition
 /// killed the process at once).
 #[cfg(unix)]

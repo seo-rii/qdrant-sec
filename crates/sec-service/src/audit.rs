@@ -208,7 +208,12 @@ impl AuditLog {
             return;
         };
         let Some(w) = w.as_ref() else {
-            // Closed at shutdown: tracing still has the event.
+            // Closed at shutdown: tracing still has the event, the file does not. Counted as
+            // lost, and under `fail_closed` the log turns unhealthy.
+            self.shared.lost.fetch_add(1, Ordering::Relaxed);
+            if !self.shared.failed.swap(true, Ordering::SeqCst) {
+                tracing::error!("audit event recorded after the audit log was closed; event lost");
+            }
             return;
         };
         match w.tx.try_send(line) {
@@ -223,7 +228,7 @@ impl AuditLog {
     }
 
     /// Flush the queue and stop the writer thread (shutdown). Later events go to `tracing`
-    /// only.
+    /// only and count as lost.
     pub fn close(&self) {
         let w = match self.writer.lock() {
             Ok(mut w) => w.take(),
@@ -372,6 +377,22 @@ mod tests {
         assert_eq!(lines[0]["result"], "OUTCOME_PENDING");
         assert_eq!(lines[0]["detail"], DETAIL_CUT_OFF);
         assert_eq!(lines[1]["result"], "OK");
+    }
+
+    /// An event recorded after `close` cannot reach the file: it is counted as lost and a
+    /// fail-closed log turns unhealthy (it used to go to `tracing` only, silently).
+    #[test]
+    fn record_after_close_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(Some(&p), AuditFailurePolicy::FailClosed).unwrap();
+        log.record(&ev());
+        log.close();
+        assert!(log.healthy());
+        log.record(&ev());
+        assert_eq!(log.lost(), 1);
+        assert!(!log.healthy());
+        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 1);
     }
 
     /// A failing file (`/dev/full`: every write is ENOSPC) makes a fail-closed log unhealthy;

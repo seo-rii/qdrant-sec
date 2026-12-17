@@ -432,15 +432,23 @@ impl AppState {
         }
     }
 
-    /// Stop background tasks and CKKS worker processes.
+    /// Stop background tasks and CKKS worker processes, and close the audit log.
     pub fn shutdown(&self) {
+        self.stop_background();
+        self.audit.close();
+    }
+
+    /// Stop background tasks and CKKS worker processes but keep the audit log open (the end
+    /// of `serve`): requests abandoned at the drain deadline still hold this state, and when
+    /// they are dropped with the runtime their `OUTCOME_PENDING` records must reach the audit
+    /// file. The log is flushed and closed when the last reference goes ([`Drop`]).
+    pub fn stop_background(&self) {
         if let Ok(mut t) = self.tasks.lock() {
             for h in t.drain(..) {
                 h.abort();
             }
         }
         self.ckks.shutdown();
-        self.audit.close();
     }
 }
 

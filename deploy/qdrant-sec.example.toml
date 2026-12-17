@@ -192,7 +192,7 @@ grpc_max_concurrent_streams = 64
 # append-only JSON-lines 감사 로그. 생략하면 감사 이벤트는 tracing 로그(stderr)에만 남는다.
 path = "/var/log/qdrant-sec/audit.jsonl"
 # 감사 로그 쓰기 실패 시 동작. "fail_open"(기본: 요청은 계속, 오류 로그와 유실 수) 또는
-# "fail_closed"(첫 실패 뒤 모든 인증된 요청을 UNAVAILABLE로 거부, /readyz의 audit = false).
+# "fail_closed"(첫 실패 뒤 모든 인증된 요청을 UNAVAILABLE로 거부, /readyz의 audit = false; path 필요).
 on_failure = "fail_open"
 
 [policy]

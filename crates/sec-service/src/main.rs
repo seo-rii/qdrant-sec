@@ -310,7 +310,10 @@ async fn main() -> ExitCode {
                     Ok(())
                 }
             };
-            state.shutdown();
+            // Not `shutdown()`: connection tasks abandoned at the deadline keep running until
+            // the runtime drops them, and the audit records of those requests are written then.
+            // The audit log is flushed and closed when the last `AppState` reference goes.
+            state.stop_background();
             tracing::info!("stopped");
             match result {
                 Ok(()) => ExitCode::SUCCESS,

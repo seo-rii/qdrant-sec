@@ -181,6 +181,8 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   연산 분류와 대상 pseudonym을 기록한다.
 - 매니페스트 공개 필드 이름이 `_sec_`로 시작하면 `INVALID_ARGUMENT`다.
 - `serve`가 SIGTERM·SIGINT에 `listen.shutdown_grace_ms`까지 처리 중 요청을 기다리고 감사 로그를 닫은 뒤 0으로 끝난다.
+- 시한이 지나 버려진 요청도 감사 파일에 `OUTCOME_PENDING`/`cut_off`로 남는다(감사 로그를 그 요청들이 끝난 뒤에 닫는다). 닫힌 뒤의
+  이벤트는 유실로 센다. `audit.on_failure = "fail_closed"`는 `audit.path`를 요구한다.
 
 #### client_ckks_storage·SDK·이전 도구
 

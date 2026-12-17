@@ -355,7 +355,8 @@ private 프로파일에서 클라이언트는 서버가 준 어떤 것도 신뢰
   `audit.on_failure = "fail_open"`(기본)은 쓰기 실패·queue 포화 때 요청을 계속 처리하고 오류 로그와 유실 수만
   남긴다. `"fail_closed"`는 첫 실패 뒤 모든 인증된 요청을 `UNAVAILABLE`로 거부하고 `/readyz`의 `audit`이 `false`가
   된다(`tests/transport_limits.rs` `audit_failure_fails_closed`). 실패를 감지하기 전에 이미 응답한 요청의 이벤트는
-  잃을 수 있다. 메트릭 endpoint(`/metrics`)는 없다. permit 사용량·감사 유실 수·projection 지연은 로그와 `/readyz`로만
+  잃을 수 있다. `fail_closed`는 `audit.path` 없이는 설정 오류다. 종료 시 drain 시한이 지나 버려진 요청의 이벤트도 감사
+  로그를 닫기 전에 파일에 쓴다. 메트릭 endpoint(`/metrics`)는 없다. permit 사용량·감사 유실 수·projection 지연은 로그와 `/readyz`로만
   보인다.
 - **레코드 owner 서명의 수명**: owner 레코드 서명은 쓰기(ingest) 시점에만 검증된다. `admin reincarnate`는
   `trusted_ckks` 레코드를 새 incarnation으로 옮길 때 옛 incarnation을 묶은 서명을 **제거**한다(새 identity에 대해
