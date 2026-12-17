@@ -112,7 +112,7 @@ worker_path = "/opt/qdrant-sec/openfhe-ckks-worker"
 # worker 실행 파일 SHA-256(hex 64자). spawn마다 검사한다. build-openfhe-worker.sh가 "sha256 (hex)"로 출력한다.
 # 아래 값은 deploy/lock.toml의 참조 빌드 값이다(정적 링크, 빌드 경로 제거: 기록된 툴체인이면 어느 디렉터리에서 빌드해도
 # 같은 값). 다른 컴파일러로 빌드했다면 출력된 값으로 바꾼다(tools/lock.py check가 이 값과 lock을 대조한다).
-worker_sha256 = "058c747d1de0700067fde4158f7af89cb014c6e71cc73b3ac291868480dbf7f0"
+worker_sha256 = "ca8cc63e3df03b96d5f4a6551866b44dbeb555f2dc94412c5cdea49574f67f29"
 # context당 worker 프로세스 수.
 workers = 2
 # worker를 기다릴 수 있는 요청 수. 넘으면 BUDGET_EXCEEDED.
