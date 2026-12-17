@@ -24,7 +24,7 @@
 //! sharing the file). The file (`0600`, JSON) is written atomically under a lock file, like
 //! the nonce budget.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -275,11 +275,17 @@ impl RecordFreshness {
     }
 
     /// Check records read at the latest revision against the anchor and raise the marks.
-    /// Every record must carry an owner version (verified by its signature beforehand).
+    /// Every record must carry an owner version (verified by its signature beforehand), and a
+    /// logical id may appear only once: a latest-revision read holds one version per id, and a
+    /// repeated id would let a lower duplicate pass next to a higher one and lower the mark.
     pub fn check_read(&self, manifest: &SecurityManifest, records: &[RecordView]) -> Result<()> {
         self.update(|f| {
             let a = Self::anchor(f, manifest)?;
+            let mut seen = BTreeSet::new();
             for r in records {
+                if !seen.insert(&r.logical_id) {
+                    return Err(integrity("the service returned a record twice"));
+                }
                 let Some(v) = r.owner_version else {
                     return Err(integrity("record carries no owner record version"));
                 };
@@ -296,13 +302,17 @@ impl RecordFreshness {
             }
             for r in records {
                 if let Some(v) = r.owner_version {
-                    a.records.insert(
-                        r.logical_id.clone(),
-                        Mark {
+                    let m = a.records.entry(r.logical_id.clone()).or_insert(Mark {
+                        version: 0,
+                        deleted: false,
+                    });
+                    // Marks only rise.
+                    if v >= m.version {
+                        *m = Mark {
                             version: v,
                             deleted: false,
-                        },
-                    );
+                        };
+                    }
                 }
             }
             Ok(true)
@@ -387,5 +397,28 @@ mod tests {
         std::fs::remove_file(again.path()).unwrap();
         let e = again.check_read(&m, &[view("r1", 9)]).unwrap_err();
         assert_eq!(e.code, ErrorCode::IntegrityViolation);
+    }
+
+    /// A read (an export) that repeats a logical id is refused and leaves the mark alone.
+    /// Before the fix both copies were checked against the old mark and the last one was
+    /// stored, so `r1@9, r1@6` passed and lowered the mark from 9 to 6, hiding a later
+    /// rollback to versions 6 to 8.
+    #[test]
+    fn repeated_logical_id_is_refused_and_marks_never_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = RecordFreshness::at(dir.path().join("fresh"));
+        let m = manifest();
+        a.check_read(&m, &[view("r1", 5)]).unwrap();
+        let e = a
+            .check_read(&m, &[view("r1", 9), view("r1", 6)])
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::IntegrityViolation);
+        // Nothing was stored: 5 still reads, and 9 raises the mark.
+        a.check_read(&m, &[view("r1", 5)]).unwrap();
+        a.check_read(&m, &[view("r1", 9)]).unwrap();
+        for v in [6, 8] {
+            let e = a.check_read(&m, &[view("r1", v)]).unwrap_err();
+            assert_eq!(e.code, ErrorCode::IntegrityViolation, "{v}");
+        }
     }
 }
