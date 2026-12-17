@@ -340,3 +340,59 @@ async fn migrate_refuses_newer_schema_and_names_changed_migrations() {
     })
     .await;
 }
+
+/// A session opened before migration 0005 has no `grant_expires_at_ms` (its grant carried the
+/// lease end of that time). Lease renewal pins that value before it moves the lease, so an
+/// idempotent re-open re-signs the same grant and the recorded grant digest is accepted again.
+/// Without the pin the grant followed the renewed lease end and the re-open's digest was a
+/// `REPLAY_CONFLICT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_pins_the_grant_of_a_pre_0005_session() {
+    with_db(|b| async move {
+        let s = b.open_pg(StoreConfig::default()).await.expect("open");
+        let fx = PrivateFixture::loaded(&s).await;
+        let (t, c) = (fx.tenant.clone(), fx.collection);
+        let now = T0 + MIN;
+        let mut input = fx.open_input(SessionKind::Search, now);
+        input.request_id = Some(rid("pre-0005-open"));
+        let g1 = ok(s.open_session(input.clone()).await, "open");
+        // What a session row opened by a pre-0005 release looks like after the migration.
+        b.client()
+            .await
+            .expect("client")
+            .execute(
+                "UPDATE sessions SET grant_expires_at_ms = NULL WHERE session_id = $1",
+                &[&g1.session_id.0],
+            )
+            .await
+            .expect("null grant expiry");
+        ok(
+            s.set_session_grant_digest(&t, &c, &g1.session_id, dg("grant-1"))
+                .await,
+            "record grant digest",
+        );
+        ok(
+            s.record_read_window(fx.window_input(g1.session_id, g1.fence, 0, now + MIN))
+                .await,
+            "window 0 renews the lease",
+        );
+        ok(
+            s.renew_session(&t, &c, &g1.session_id, g1.fence, 10 * MIN, now + 2 * MIN)
+                .await,
+            "explicit renewal",
+        );
+        let rec = ok(s.get_session(&t, &c, &g1.session_id).await, "get session");
+        assert!(rec.expires_at_ms > g1.expires_at_unix_ms, "the lease moved");
+        assert_eq!(rec.grant_expires_at_ms, g1.expires_at_unix_ms);
+        let mut again = input.clone();
+        again.now_ms = now + 3 * MIN;
+        let g2 = ok(s.open_session(again).await, "re-open after renewal");
+        assert_eq!(g1, g2, "the re-open gets the identical grant");
+        ok(
+            s.set_session_grant_digest(&t, &c, &g1.session_id, dg("grant-1"))
+                .await,
+            "the recorded grant digest is accepted again",
+        );
+    })
+    .await;
+}

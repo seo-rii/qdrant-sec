@@ -255,6 +255,8 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   검증 replica 컬렉션을 지우지 못하면 오류가 replica 컬렉션 id를 밝힌다.
 - `.dockerignore`가 `.env`(compose의 `QDRANT_API_KEY`)를 제외한다(OPERATIONS 문서대로). 전에는 `COPY . .`로 build stage layer에
   들어갔다.
+- `PgStore`: migration 0005 이전에 열린 세션(`grant_expires_at_ms`가 NULL)은 첫 lease 이동 때 그 값을 이전 lease 끝으로 고정한다.
+  전에는 갱신 뒤 같은 request id의 재열기가 다른 만료의 grant를 서명해 `REPLAY_CONFLICT`가 났다.
 
 ### 레거시 대비 호환성 변경
 

@@ -1495,6 +1495,11 @@ async fn load_owner_request(
 }
 
 /// Move a session's lease to `(opened_at_ms, expires_at_ms)` (`logic::progress_lease`).
+///
+/// A session opened before migration 0005 has no `grant_expires_at_ms` (its grant carried the
+/// lease end at that time); the first move pins it to the old lease end (the right-hand side
+/// reads the row before the update), so the grant, and with it the recorded grant digest,
+/// never changes on renewal.
 async fn set_session_lease(
     tx: &Tx<'_>,
     tenant: &TenantId,
@@ -1504,7 +1509,8 @@ async fn set_session_lease(
 ) -> TxResult<()> {
     exec(
         tx,
-        "UPDATE sessions SET opened_at_ms = $4, expires_at_ms = $5 WHERE tenant_id = $1 \
+        "UPDATE sessions SET grant_expires_at_ms = COALESCE(grant_expires_at_ms, expires_at_ms), \
+         opened_at_ms = $4, expires_at_ms = $5 WHERE tenant_id = $1 \
          AND collection_id = $2 AND session_id = $3",
         &[
             &tenant.as_str(),
