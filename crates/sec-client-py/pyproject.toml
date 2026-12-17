@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "qdrant-sec"
+description = "Python binding of the qdrant-sec v2 SDK (wraps the Rust sec-client crate)"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dynamic = ["version"]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+module-name = "qdrant_sec"
+features = []

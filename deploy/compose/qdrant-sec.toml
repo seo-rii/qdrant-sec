@@ -1,0 +1,44 @@
+# qdrant-sec configuration for the local compose example (deploy/compose/compose.yaml).
+# init-secrets.sh copies this file to secrets/qdrant-sec.toml with @TOKEN_SHA256@ replaced by the
+# hash of a freshly generated bearer token. All keys are explained in deploy/qdrant-sec.example.toml.
+
+dev_mode = false
+# On its own volume (qsec-floor), backed up apart from the database.
+nonce_floor_path = "/var/lib/qdrant-sec-floor/nonce-floor.jsonl"
+
+[listen]
+# Inside the container; compose publishes these ports on 127.0.0.1 only.
+rest = "0.0.0.0:8080"
+grpc = "0.0.0.0:8081"
+shutdown_grace_ms = 30000
+
+[database]
+backend = "postgres"
+url = "postgres://qdrant_sec@postgres:5432/qdrant_sec"
+password_file = "/etc/qdrant-sec/secrets/db-password"
+# The compose bridge network carries no TLS. Use "verify_full" (or "auto") with a TLS-enabled
+# PostgreSQL in any deployment that crosses a network you do not control.
+tls = "disable"
+
+[qdrant]
+url = "http://qdrant:6333"
+api_key_file = "/etc/qdrant-sec/secrets/qdrant-api-key"
+# Plain http to a non-loopback host is refused unless allowed: the compose network is private.
+allow_insecure_http = true
+
+[authority]
+key_id = "authority-1"
+signing_key_file = "/etc/qdrant-sec/secrets/authority.key"
+
+[audit]
+path = "/var/log/qdrant-sec/audit.jsonl"
+on_failure = "fail_closed"
+
+[[auth.tokens]]
+token_sha256 = "@TOKEN_SHA256@"
+tenant_id = "tenant-a"
+subject = "local-admin"
+permissions = [
+  "create", "write_data", "search", "read_ciphertext", "managed_decrypt", "rotate_key", "export",
+  "restore", "delete",
+]

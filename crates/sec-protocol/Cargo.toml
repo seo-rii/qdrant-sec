@@ -1,0 +1,22 @@
+[package]
+name = "sec-protocol"
+description = "qdrant-sec v2 wire protocol: identifiers, canonical encoding, DTOs, capability table, error codes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -1,0 +1,39 @@
+[package]
+name = "sec-ckks"
+description = "qdrant-sec v2 CKKS: OpenFHE worker protocol, sandboxed process pool, full-scan top-k, test-only fake backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Test-only helpers: `FakeBackend`, `WorkerPool::call_raw` and the scripted
+# `sec-ckks-test-worker` binary. Never enable in production builds.
+testing = []
+
+[dependencies]
+async-trait = { workspace = true }
+libc = { workspace = true }
+sec-protocol = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+# Enables the `testing` feature for this crate's own integration tests and test worker.
+sec-ckks = { path = ".", features = ["testing"] }
+tempfile = { workspace = true }
+
+[[bin]]
+name = "sec-ckks-test-worker"
+path = "src/bin/sec-ckks-test-worker.rs"
+required-features = ["testing"]
+test = false
+doc = false

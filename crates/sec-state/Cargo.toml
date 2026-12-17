@@ -1,0 +1,39 @@
+[package]
+name = "sec-state"
+description = "qdrant-sec v2 transactional state store: StateStore trait, PostgreSQL and in-memory implementations, shared conformance suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Shared invariant suite (`sec_state::conformance`) for tests only: it brings test signers
+# and database fixtures, so production builds leave it off (dependents enable it in
+# `[dev-dependencies]`).
+conformance = []
+
+[dependencies]
+async-trait = { workspace = true }
+deadpool-postgres = { workspace = true }
+sec-crypto = { workspace = true }
+sec-protocol = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+# The crate's own tests run the conformance suite.
+sec-state = { path = ".", features = ["conformance"] }
+tokio = { workspace = true }

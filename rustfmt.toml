@@ -1,5 +1,3 @@
-# Check https://rust-lang.github.io/rustfmt for more options
-
+# Stable rustfmt only; nightly-only options would be ignored with warnings.
+edition = "2024"
 reorder_imports = true
-imports_granularity = "Module"
-group_imports = "StdExternalCrate"

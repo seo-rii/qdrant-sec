@@ -1,0 +1,22 @@
+[package]
+name = "sec-policy"
+description = "qdrant-sec v2 policy: capability table enforcement, authenticated command -> validated execution plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sec-crypto = { workspace = true }
+sec-protocol = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,81 @@
+# Local example: PostgreSQL 18 + pinned Qdrant v1.20.2 + qdrant-sec (docs/OPERATIONS.md §3).
+# Not a production topology: one host, one instance, a private bridge network without TLS.
+#
+#   cd deploy/compose
+#   sudo ./init-secrets.sh       # once: authority key, DB password, Qdrant key, a bearer token and
+#                                # secrets/qdrant-sec.toml from qdrant-sec.toml (sets file owners)
+#   docker compose up --build
+#
+# Images are pinned by digest (deploy/lock.toml [postgres].image, [qdrant].image; checked by
+# tools/lock.py). Only the qdrant-sec REST/gRPC ports are published, and only on loopback.
+name: qdrant-sec
+
+services:
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_USER: qdrant_sec
+      POSTGRES_DB: qdrant_sec
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "qdrant_sec", "-d", "qdrant_sec"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
+    # Qdrant reads its API key only from the environment; init-secrets.sh writes it to ./.env
+    # (mode 0600). Not published: reachable only from the compose network.
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?run ./init-secrets.sh first}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant-storage:/qdrant/storage
+    restart: unless-stopped
+
+  qdrant-sec:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: qdrant-sec:2.0.0-alpha.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    # Bind-mounted files keep their host owner and mode: init-secrets.sh makes the service's
+    # secrets 0600 and owned by uid 10001 (the image's service user), as the service requires.
+    volumes:
+      - ./secrets/qdrant-sec.toml:/etc/qdrant-sec/qdrant-sec.toml:ro
+      - ./secrets/service:/etc/qdrant-sec/secrets:ro
+      - qsec-state:/var/lib/qdrant-sec
+      - qsec-floor:/var/lib/qdrant-sec-floor
+      - qsec-audit:/var/log/qdrant-sec
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 40s
+    restart: unless-stopped
+
+secrets:
+  # A copy of the service's DB password owned by the postgres image user (uid 999).
+  db_password:
+    file: ./secrets/postgres/db-password
+
+volumes:
+  pgdata:
+  qdrant-storage:
+  qsec-state:
+  # The nonce floor has its own volume: back it up separately from the database and never
+  # restore the two from one snapshot (docs/OPERATIONS.md §5, docs/RECOVERY.md §8).
+  qsec-floor:
+  qsec-audit:

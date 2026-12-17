@@ -1,0 +1,42 @@
+[package]
+name = "sec-crypto"
+description = "qdrant-sec v2 cryptography: AEAD, Ed25519, HKDF, sealed envelopes, ORAM Merkle tree, managed nonces, legacy (v1) encoders for migration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# v1 (legacy fork) readers and verifiers. Only sec-migrate enables it; the serving crates never
+# do, so the legacy reader is not reachable from the service binary (spec §8).
+legacy = []
+# Legacy builders migration does not need (activation bundles, ORAM commit/read/append
+# messages, resource-key wrapping), kept only as byte-exact baselines of tests/legacy_vectors.rs.
+legacy-vectors = ["legacy"]
+
+[dependencies]
+data-encoding = { workspace = true }
+ring = { workspace = true }
+sec-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Enables the legacy regression vectors for this crate's own tests only.
+sec-crypto = { path = ".", features = ["legacy-vectors"] }
+fs-err = { workspace = true }
+proptest = { workspace = true }
+uuid = { workspace = true }
+
+[[test]]
+name = "legacy_vectors"
+required-features = ["legacy-vectors"]

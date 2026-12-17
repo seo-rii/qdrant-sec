@@ -1,0 +1,32 @@
+[package]
+name = "sec-private-index"
+description = "qdrant-sec v2 client-side private ANN: HNSW over Path ORAM, result ORAM, Merkle verification, checkpoint and journal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# In-memory fake server with the server-side checks of design §12.5 and fault injection.
+testing = []
+
+[dependencies]
+async-trait = { workspace = true }
+fs-err = { workspace = true }
+rand_chacha = { workspace = true }
+sec-crypto = { workspace = true }
+sec-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+sec-private-index = { path = ".", features = ["testing"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
