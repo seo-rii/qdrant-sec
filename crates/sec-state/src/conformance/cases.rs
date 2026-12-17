@@ -4167,6 +4167,10 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         "write",
     );
     let before = ok(s.get_collection(t, c).await, "get");
+    // A write planned (and sealed) against the pre-rotation manifest, committed only after the
+    // rotation below: it must not land under the superseded key epoch.
+    let mut slow = fx.put("slow", None, &[("b", "en")], T0);
+    slow.manifest_digest = Some(fx.manifest.manifest.manifest_digest());
     let mut m = fx.manifest.manifest.clone();
     m.key_epoch = KeyEpoch(2);
     let input = |m: sec_protocol::manifest::SecurityManifest, req: &str| RotateManifestInput {
@@ -4217,6 +4221,17 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         "scan",
     );
     assert_eq!(page.records.len(), 1);
+    expect_code(
+        s.write_records(slow, &fx.signer).await,
+        StaleRevision,
+        "write planned against the pre-rotation manifest",
+    );
+    let mut fresh = fx.put("fresh", None, &[("b", "en")], T0);
+    fresh.manifest_digest = Some(m.manifest_digest());
+    ok(
+        s.write_records(fresh, &fx.signer).await,
+        "write planned against the rotated manifest",
+    );
 }
 
 /// The GC sweep lists live collections in a stable order, page by page.

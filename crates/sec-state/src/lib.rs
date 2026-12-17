@@ -568,6 +568,7 @@ pub fn delete_op(
         request_digest,
         operation: sec_protocol::profile::Operation::DeleteRecords,
         expected_revision,
+        manifest_digest: None,
         expires_at_ms,
         mutations: ids
             .into_iter()

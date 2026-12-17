@@ -80,6 +80,7 @@ async fn interrupted_rotation_resumes_with_the_same_request_id() {
         request_digest: Digest32(*sec_protocol::sha256(req.as_bytes()).as_bytes()),
         operation: Operation::WriteRecords,
         expected_revision: revision,
+        manifest_digest: None,
         expires_at_ms: u64::MAX,
         mutations: vec![RecordMutation::Put {
             logical_id: lid("m"),

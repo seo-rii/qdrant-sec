@@ -399,6 +399,13 @@ pub(crate) fn plan_write(
     {
         return Err(err::stale("expected revision does not match the head"));
     }
+    if let Some(planned) = op.manifest_digest
+        && planned != h.manifest_digest
+    {
+        return Err(err::stale(
+            "the collection's manifest changed since the write was planned",
+        ));
+    }
     let overflow = || SecError::invalid("revision overflow");
     let new_generation = h.data_generation.checked_add(1).ok_or_else(overflow)?;
     let new_access = h.access_revision.checked_add(1).ok_or_else(overflow)?;

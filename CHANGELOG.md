@@ -152,6 +152,8 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - 동결 해제 시 미해결 세션이 있으면 `recovery_required`로 넘긴다.
 - 중단된 `rotate_key`를 같은 `request_id`로 재시도하면 이어서 끝난다(batch 하위 id·digest를 내용과 재봉인 레코드의 version
   generation에서 유도, keyset cursor).
+- 레코드 쓰기(`WriteOp::manifest_digest`)가 계획·봉인한 매니페스트를 묶는다. 그 사이 `rotate_key`가 head를 새 매니페스트로 옮겼으면
+  `STALE_REVISION`이다. 느린 쓰기가 rotation 성공 응답 뒤에 옛 epoch envelope을 commit하지 않는다.
 - 만료 판단의 인스턴스 시계를 PostgreSQL 시계 + `policy.max_clock_skew_ms`로 제한한다.
 - `upsert_op`가 다른 digest를 조용히 무시하지 않고 `REPLAY_CONFLICT`다(Mem·PG 동일).
 - `client_ckks_storage` owner version 최고값을 삭제·GC 뒤에도 보관해(`record_owner_marks`) 지운 레코드를 옛 서명으로 되살릴 수 없다.

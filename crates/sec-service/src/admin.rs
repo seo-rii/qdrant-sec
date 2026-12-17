@@ -328,6 +328,7 @@ async fn copy_records(
                         request_digest,
                         operation: Operation::WriteRecords,
                         expected_revision: None,
+                        manifest_digest: None,
                         expires_at_ms: state.clock.now_ms() + 3_600_000,
                         mutations,
                         now_ms: state.clock.now_ms(),

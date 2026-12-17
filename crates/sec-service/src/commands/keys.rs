@@ -162,6 +162,7 @@ pub(super) async fn rotate(
             request_digest,
             operation: Operation::WriteRecords,
             expected_revision: Some(revision),
+            manifest_digest: Some(m.manifest_digest()),
             expires_at_ms: x
                 .state
                 .clock

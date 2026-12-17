@@ -424,6 +424,8 @@ async fn rotate_key_reseals_under_the_new_epoch() {
                 request_digest: sec_protocol::sha256(b"late-old-epoch-write"),
                 operation: sec_protocol::profile::Operation::WriteRecords,
                 expected_revision: None,
+                // As if from a path that does not bind the planned manifest.
+                manifest_digest: None,
                 expires_at_ms: h.state.clock.now_ms() + 60_000,
                 mutations: old_versions
                     .found

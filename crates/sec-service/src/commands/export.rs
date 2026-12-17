@@ -395,6 +395,7 @@ async fn write_batch(
         request_digest,
         operation: Operation::WriteRecords,
         expected_revision: None,
+        manifest_digest: None,
         expires_at_ms: expires,
         mutations,
         now_ms: x.state.clock.now_ms(),

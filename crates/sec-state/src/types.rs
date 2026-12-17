@@ -220,6 +220,11 @@ pub struct WriteOp {
     pub operation: Operation,
     /// CAS on the head's `access_revision`.
     pub expected_revision: Option<u64>,
+    /// Digest of the manifest the batch was planned and sealed against. A new execution is
+    /// refused with `StaleRevision` when the head has since moved to another manifest (a managed
+    /// key rotation), so no record is committed under a superseded key epoch. `None` skips the
+    /// check.
+    pub manifest_digest: Option<Digest32>,
     /// New executions are refused after this instant; exact retries still get the receipt.
     pub expires_at_ms: u64,
     pub mutations: Vec<RecordMutation>,

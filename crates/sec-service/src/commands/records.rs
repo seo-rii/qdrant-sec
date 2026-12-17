@@ -20,8 +20,12 @@ use crate::keyring::SealInput;
 /// Largest batch the worker accepts per Encrypt call.
 const ENCRYPT_CHUNK: usize = 256;
 
+/// Commit a write planned against `ctx`. The store refuses it with `STALE_REVISION` when the
+/// head has moved to another manifest since (a managed key rotation committed while the write
+/// was being sealed): it would otherwise land under the superseded key epoch.
 async fn commit(
     x: &Exec<'_>,
+    ctx: &CollectionContext,
     meta: &sec_protocol::request::RequestMeta,
     request_digest: sec_protocol::Digest32,
     mutations: Vec<RecordMutation>,
@@ -34,6 +38,7 @@ async fn commit(
         request_digest,
         operation: Operation::WriteRecords,
         expected_revision: meta.expected_revision,
+        manifest_digest: Some(ctx.manifest().manifest_digest()),
         expires_at_ms: meta.expires_at_unix_ms,
         mutations,
         now_ms: x.now_ms,
@@ -81,7 +86,7 @@ pub(super) async fn write_managed(
     plan: WritePlan<ManagedRecordPlan>,
 ) -> Result<CommandOutput, SecError> {
     let mutations = managed_mutations(x.state, ctx.manifest(), plan.records).await?;
-    commit(x, &plan.meta, plan.request_digest, mutations, true).await
+    commit(x, ctx, &plan.meta, plan.request_digest, mutations, true).await
 }
 
 /// Encrypt trusted plaintext ingest with the collection's CKKS backend; keep client
@@ -164,7 +169,7 @@ pub(super) async fn write_trusted(
     plan: WritePlan<TrustedCkksRecordPlan>,
 ) -> Result<CommandOutput, SecError> {
     let mutations = trusted_mutations(x.state, ctx.manifest(), plan.records).await?;
-    commit(x, &plan.meta, plan.request_digest, mutations, false).await
+    commit(x, ctx, &plan.meta, plan.request_digest, mutations, false).await
 }
 
 pub(crate) fn client_mutations(records: Vec<ClientCkksRecordPlan>) -> Vec<RecordMutation> {
@@ -192,7 +197,7 @@ pub(super) async fn write_client(
 ) -> Result<CommandOutput, SecError> {
     check_owner_versions(x, ctx, &plan).await?;
     let mutations = client_mutations(plan.records);
-    commit(x, &plan.meta, plan.request_digest, mutations, false).await
+    commit(x, ctx, &plan.meta, plan.request_digest, mutations, false).await
 }
 
 /// client_ckks_storage: every record's owner version must be above the stored record's, so

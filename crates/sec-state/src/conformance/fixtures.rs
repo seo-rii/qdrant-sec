@@ -295,6 +295,7 @@ impl ManagedFixture {
             request_digest: dg(&format!("put|{request}|{expected_revision:?}|{recs:?}")),
             operation: Operation::WriteRecords,
             expected_revision,
+            manifest_digest: None,
             expires_at_ms: FAR,
             mutations,
             now_ms,
