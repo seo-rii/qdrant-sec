@@ -396,3 +396,19 @@ async fn renewal_pins_the_grant_of_a_pre_0005_session() {
     })
     .await;
 }
+
+/// Without a TLS connector, a configuration that requires TLS is refused instead of connecting
+/// in plaintext (the store used to force `sslmode=disable`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sslmode_require_is_never_downgraded() {
+    with_db(|b| async move {
+        let mut cfg = b.config();
+        cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+        let e =
+            PgStore::connect_with_options(cfg, StoreConfig::default(), PgConnectOptions::new(1))
+                .await
+                .expect_err("plaintext connection with sslmode=require");
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
+    })
+    .await;
+}

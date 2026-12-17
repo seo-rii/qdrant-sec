@@ -197,7 +197,8 @@ pub struct PgConnectOptions {
     /// Longest time to establish (or recycle-check) one connection; also the driver's
     /// connect timeout unless the URL sets one.
     pub create_timeout: Duration,
-    /// Verifying TLS connector; `None` connects without TLS.
+    /// Verifying TLS connector; `None` connects without TLS (and refuses a configuration
+    /// with `sslmode=require`).
     pub tls: Option<tls::PgTls>,
 }
 
@@ -243,7 +244,9 @@ impl PgStore {
         Self::connect_config(pg, cfg, max_size).await
     }
 
-    /// Connect with a parsed driver configuration (no TLS, default pool timeouts).
+    /// Connect with a parsed driver configuration (no TLS, default pool timeouts). A
+    /// configuration that requires TLS (`sslmode=require`) is refused; use
+    /// [`Self::connect_with_options`] with a [`tls::PgTls`] connector for it.
     pub async fn connect_config(
         pg: tokio_postgres::Config,
         cfg: StoreConfig,
@@ -273,6 +276,13 @@ impl PgStore {
                 Manager::from_config(pg, tls, manager_config)
             }
             None => {
+                // Without a connector a URL that asks for TLS is refused, never downgraded to
+                // plaintext; `prefer` (the driver default) connects without TLS.
+                if pg.get_ssl_mode() == tokio_postgres::config::SslMode::Require {
+                    return Err(SecError::invalid(
+                        "the database URL asks for sslmode=require but no TLS connector is configured",
+                    ));
+                }
                 pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
                 Manager::from_config(pg, NoTls, manager_config)
             }
@@ -3945,6 +3955,20 @@ impl StateStore for PgStore {
 mod tests {
     use super::*;
     use sec_protocol::ErrorCode;
+
+    /// A URL that requires TLS is refused when no TLS connector is configured, before any
+    /// connection attempt; it used to be downgraded silently to plaintext.
+    #[tokio::test]
+    async fn sslmode_require_without_a_connector_is_refused() {
+        let e = PgStore::connect(
+            "postgres://u@127.0.0.1:1/x?sslmode=require&connect_timeout=1",
+            StoreConfig::default(),
+        )
+        .await
+        .expect_err("plaintext downgrade");
+        assert_eq!(e.code, ErrorCode::InvalidArgument, "{e:?}");
+        assert!(e.message.contains("sslmode=require"), "{e:?}");
+    }
 
     /// Run `f` against a fresh temporary database (skipped without PostgreSQL, see
     /// `conformance::pg_env`); the database is dropped even if `f` panics.
