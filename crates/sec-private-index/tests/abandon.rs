@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use common::*;
 use sec_private_index::PrivateIndexClient;
-use sec_private_index::client::{JOURNAL_FILE, RecoveryOutcome};
+use sec_private_index::client::{JOURNAL_FILE, RecoveryOutcome, recovery_transient};
 use sec_private_index::hnsw_index;
 use sec_private_index::testing::{FakeServer, FaultAction, FaultPoint, TranscriptEvent};
 use sec_protocol::ErrorCode;
@@ -155,6 +155,44 @@ fn writeback_limit_failure_is_abandoned_and_refreshed_within_the_limit() {
         Ok(_) => {}
         Err(e) => assert_eq!(e.code, ErrorCode::LimitExceeded),
     }
+}
+
+/// A journal whose reads the replay cannot reproduce fails every recovery the same way. Here
+/// the journaled seed is changed, so the replay plans other leaves than the windows the
+/// service recorded, as with a journal written by a client version whose planner chose other
+/// leaves. That failure is `RECOVERY_REQUIRED`, not a transient `INTERNAL`, so
+/// `abandon_unresolved` abandons the operation and refreshes instead of returning the replay
+/// error forever.
+#[test]
+fn diverging_replay_is_abandoned() {
+    let p = Params::small();
+    let data = clustered(p.n, p.dim as usize, 6, 0.15, 84);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut c) = loaded(&p, &data, dir.path());
+    let rt = rt();
+
+    s.inject(FaultPoint::ReadWindow(1), FaultAction::FailBefore);
+    assert!(rt.block_on(c.search(&data[3], 4)).is_err());
+    assert!(c.needs_recovery());
+    c.rewrite_journal_for_tests(|j| j.op_seed[0] ^= 1).unwrap();
+    drop(c);
+    s.advance_clock(TTL_EXPIRED);
+
+    let mut c = reopen(&p, dir.path(), &s);
+    assert!(c.needs_recovery());
+    let e = rt.block_on(c.recover()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::RecoveryRequired, "{}", e.message);
+    assert!(!recovery_transient(&e));
+    let e = rt.block_on(c.search(&data[4], 4)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::RecoveryRequired);
+
+    s.advance_clock(TTL_EXPIRED);
+    let resp = rt.block_on(c.abandon_unresolved()).unwrap();
+    assert_eq!(resp.abandoned, 1);
+    assert!(c.stats().refreshes_completed >= 1);
+    assert!(!c.needs_recovery());
+    audit(&p, &c, &s);
+    rt.block_on(c.search(&data[4], 4)).unwrap();
 }
 
 /// The scenario of the review: a search fails after its reads and its journal is lost (the

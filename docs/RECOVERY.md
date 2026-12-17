@@ -241,6 +241,7 @@ recovery 경로의 세부 계약(window digest의 세션 binding, recovery recei
 | 원인 | 오류 | 판정 시점 |
 | --- | --- | --- |
 | writeback 합계가 `private_writeback_bytes` 초과 | `LIMIT_EXCEEDED` | read 이후 (`prepare_writeback`) |
+| replay가 journal의 window와 다른 leaf를 계획함(예: planner·ORAM 동작이 바뀐 다른 클라이언트 버전이 쓴 journal), journal이 checkpoint와 맞지 않음 | `RECOVERY_REQUIRED` "replay diverged from the journal" 등 | replay (`window`, `execute_search`/`execute_refresh`) |
 | `checkpoint.qcp` 분실·손상 (owner 백업도 없음) | 열기 실패 또는 `NOT_FOUND` "collection not loaded" | — |
 
 이 경우 collection은 세션 만료 뒤 `recovery_required`로 남는다. 관리자가 해제할 수 없다(§3).
@@ -254,7 +255,7 @@ owner는 미해결 세션을 명시적으로 포기할 수 있다(`AbandonSessio
 - 열린 세션이 있으면 `LEASE_FENCED`다(그 세션의 lease가 끝나야 한다. lease는 read마다 갱신되므로 마지막 read로부터 TTL). 예외로, 포기하는 operation의 Recovery 세션은 열려 있어도 막지 않고 함께 `aborted`가 된다. 완료할 수 없는 replay가 남긴 Recovery 세션이 lease 동안 abandon을 막지 않게 하기 위해서다(conformance `abandon_unresolved_groups`).
 - 효과: 모든 unresolved 원본 세션과 그것을 가리키는 만료되었거나 열린 Recovery 세션을 `aborted`로 바꾸고, 그 세션들의 prepared operation을 `aborted`로 바꾼다. collection이 `recovery_required`이면 `active`로 되돌린다(`frozen`이면 그대로 둔다). 응답은 포기한 세션 수, collection 상태, 그리고 포기한 세션들이 기록한 read window 전체(`revealed_windows`: seq, index, leaves, digest)다. 포기할 것이 없거나 같은 서명 요청의 재전송이면 0과 빈 목록이다(`logic.rs`의 `plan_abandon`, `abandoned_windows`, `check_abandon_replay`).
 - 클라이언트 API: `sec-client`의 `PrivateCollection::abandon_unresolved()`(엔진은 `PrivateIndexClient::abandon_unresolved`). 순서는 다음과 같다.
-  1. 로컬 journal이 있으면 먼저 `recover()`를 시도한다. 일시적 오류(`UNAVAILABLE`, `OUTCOME_PENDING`, `LEASE_FENCED`, `INTERNAL`)이면 그 오류를 돌려주고 아무것도 포기하지 않는다. 그 밖의 오류(예: writeback 상한 `LIMIT_EXCEEDED`)는 결정적 replay가 매번 반복하는 실패이므로 operation을 포기 대상으로 삼는다. 예전에는 이 오류를 그대로 돌려주어 abandon이 영원히 불가능했다. receipt가 있거나 서비스가 `committed`로 보고하는 operation, bulk load는 포기하지 않는다.
+  1. 로컬 journal이 있으면 먼저 `recover()`를 시도한다. 일시적 오류(`UNAVAILABLE`, `OUTCOME_PENDING`, `LEASE_FENCED`, 로컬 저장소나 서비스 실패인 `INTERNAL`)이면 그 오류를 돌려주고 아무것도 포기하지 않는다. 그 밖의 오류(예: writeback 상한 `LIMIT_EXCEEDED`, replay가 journal과 어긋나는 `RECOVERY_REQUIRED`)는 결정적 replay가 매번 반복하는 실패이므로 operation을 포기 대상으로 삼는다. 예전에는 이 오류를 그대로 돌려주어 abandon이 영원히 불가능했다. receipt가 있거나 서비스가 `committed`로 보고하는 operation, bulk load는 포기하지 않는다.
   2. 현재 checkpoint의 `access_revision`으로 abandon을 서명하고, 포기한 journal의 window를 담은 refresh journal(`JournalOp::Refresh`, `abandon` 필드)로 기존 journal을 원자적으로 교체한 뒤 보낸다. 응답의 `revealed_windows`를 refresh에 합치고 abandon이 끝났음을 journal에 기록한다.
   3. refresh(§7.2)를 실행한다. 끝날 때까지 새 검색은 `RECOVERY_REQUIRED`다.
 - 1단계의 replay는 이전 세션(원래 Search 세션이나 앞선 실패한 Recovery 세션)이 아직 lease 중이면 `LEASE_FENCED`로 열리지 않는다. 이것은 일시적 오류이므로 아무것도 포기하지 않고 돌려준다. lease가 끝난 뒤 다시 부르면 replay가 같은 실패로 끝나고, 그 replay가 남긴 Recovery 세션은 abandon이 함께 포기한다. abandon이 journal에 기록된 뒤의 재시도(`abandon_unresolved()`나 `recover()`)는 replay 없이 abandon만 다시 보낸다(`tests/abandon.rs`, `private_crash.rs`의 `writeback_limit_abandon_*`).

@@ -147,6 +147,9 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   N=1k d=128 6.4 MB(17.8), d=768 27.1 MB(82.2), d=1536 51.8 MB(157), N=10k d=128 75.0 MB(185.0). receipt 뒤 journal은 commit 암호문을
   지운다.
 - 로컬 I/O 오류가 파일 역할과 `ErrorKind`를 담는다(OS 메시지·경로 없음).
+- replay가 journal과 어긋나거나(다른 클라이언트 버전이 쓴 journal 등) journal이 checkpoint와 맞지 않으면 `INTERNAL`이 아니라
+  `RECOVERY_REQUIRED`다. 예전에는 이 결정적 실패를 일시적 오류로 보아 `abandon_unresolved`가 포기하지 못하고 검색이 계속 막혔다
+  (RECOVERY §7).
 
 #### 상태 저장소
 

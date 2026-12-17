@@ -320,7 +320,7 @@ top-k node id를 큐에 넣고 `R_r`개 result window에 window당 최대 `P_r`�
 window 하나는 다음 순서로 처리한다. 어떤 검사가 실패하면 그 window의 bucket은 **하나도 복호하지 않는다**.
 
 1. leaves를 journal에 기록하고 fsync한 뒤 요청을 보낸다.
-   replay 중이면 journal의 기존 window와 같은 leaves인지 확인한다. 다르면 내부 오류 "replay diverged"다.
+   replay 중이면 journal의 기존 window와 같은 leaves인지 확인한다. 다르면 `RECOVERY_REQUIRED` "replay diverged from the journal"이고 `abandon_unresolved`로 포기한다(RECOVERY §7).
 2. 응답 echo를 확인한다.
    - `collection_id`, `incarnation_id`, `session_id`, `seq`, `index`, `baseline_revision`이 맞아야 한다.
    - `window_digest`는 `window_digest(collection, origin_session, seq, index, leaves)`와 같아야 한다.

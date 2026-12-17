@@ -56,7 +56,7 @@ use crate::checkpoint::{
     CheckpointCodec, ClientState, StateDirLock, read_optional, remove_durable, write_atomic,
 };
 use crate::codec::{NodeBlock, NodeLayout, ResultRecord, Slot, decode_bucket, encode_bucket};
-use crate::error::{Result, code, integrity, internal, invalid};
+use crate::error::{Result, code, integrity, internal, invalid, unreplayable};
 use crate::geometry::path;
 use crate::hnsw::{HnswGraph, prepare_vector};
 use crate::journal::{
@@ -150,7 +150,10 @@ pub enum RecoveryOutcome {
 
 /// Errors after which retrying [`PrivateIndexClient::recover`] may succeed (the service is
 /// unreachable, the outcome is not known yet, the original lease still runs, or local storage
-/// failed). Anything else fails the same way on every deterministic retry.
+/// or the service failed: `INTERNAL`). Anything else fails the same way on every deterministic
+/// retry; in particular a replay that disagrees with the journal or a journal that does not
+/// belong to the checkpoint is `RECOVERY_REQUIRED`, so [`PrivateIndexClient::abandon_unresolved`]
+/// abandons the operation.
 pub fn recovery_transient(e: &SecError) -> bool {
     matches!(
         e.code,
@@ -452,6 +455,17 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         self.next_op_seed = Some(seed);
     }
 
+    /// Change the pending journal and persist it (tests: a journal written by another client
+    /// version).
+    #[cfg(feature = "testing")]
+    pub fn rewrite_journal_for_tests(&mut self, f: impl FnOnce(&mut Journal)) -> Result<()> {
+        let mut j = self.journal.take().ok_or(internal("no journal"))?;
+        f(&mut j);
+        let res = self.write_journal(&j);
+        self.journal = Some(j);
+        res
+    }
+
     fn take_op_seed(&mut self) -> Result<OpSeed> {
         match self.next_op_seed.take() {
             Some(s) => Ok(OpSeed::from_bytes(s)),
@@ -711,7 +725,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             .clone()
             .ok_or(internal("no checkpoint for search"))?;
         if state.access_revision != j.baseline_revision || state.roots != j.baseline_roots {
-            return Err(internal("journal does not match the checkpoint"));
+            return Err(unreplayable("journal does not match the checkpoint"));
         }
         let JournalOp::Search { query, k } = &j.op else {
             return Err(internal("journal is not a search"));
@@ -764,7 +778,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             }
         }
         if !queue.is_empty() {
-            return Err(internal("result budget too small"));
+            return Err(unreplayable("result budget too small"));
         }
         let mut hits = Vec::with_capacity(outcome.top.len());
         for s in &outcome.top {
@@ -880,12 +894,12 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
         match j.windows.get(seq as usize) {
             Some(w) => {
                 if w.seq != seq || w.index != index || w.leaves != leaves {
-                    return Err(internal("replay diverged from the journal"));
+                    return Err(unreplayable("replay diverged from the journal"));
                 }
             }
             None => {
                 if j.windows.len() != seq as usize {
-                    return Err(internal("journal window out of order"));
+                    return Err(unreplayable("journal window out of order"));
                 }
                 j.windows.push(JournalWindow {
                     seq,
@@ -1918,7 +1932,7 @@ impl<T: PrivateTransport> PrivateIndexClient<T> {
             .clone()
             .ok_or(internal("no checkpoint for refresh"))?;
         if state.access_revision != j.baseline_revision || state.roots != j.baseline_roots {
-            return Err(internal("journal does not match the checkpoint"));
+            return Err(unreplayable("journal does not match the checkpoint"));
         }
         let JournalOp::Refresh { revealed } = &j.op else {
             return Err(internal("journal is not a refresh"));

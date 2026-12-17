@@ -18,6 +18,16 @@ pub(crate) fn internal(message: &'static str) -> SecError {
     SecError::new(ErrorCode::Internal, message)
 }
 
+/// The journaled operation cannot be replayed by this client: the deterministic replay
+/// disagrees with the journal (for example a journal written by a client version whose planner
+/// chose other leaves) or the journal does not belong to the checkpoint. Every retry fails the
+/// same way, so this is `RECOVERY_REQUIRED` rather than `INTERNAL` (which
+/// [`crate::client::recovery_transient`] treats as a local storage or service failure); the
+/// owner resolves it with `abandon_unresolved` (RECOVERY §7).
+pub(crate) fn unreplayable(message: &'static str) -> SecError {
+    SecError::new(ErrorCode::RecoveryRequired, message)
+}
+
 pub(crate) fn code(code: ErrorCode, message: &'static str) -> SecError {
     SecError::new(code, message)
 }
