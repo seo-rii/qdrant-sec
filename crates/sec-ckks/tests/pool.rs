@@ -451,7 +451,7 @@ async fn real_backend_refuses_a_fake_worker() {
 
 #[tokio::test]
 async fn several_workers_serve_concurrently() {
-    let env = Env::new("score_sleep_ms=300\n");
+    let env = Env::new("score_sleep_ms=1000\n");
     let mut cfg = env.config();
     cfg.workers = 4;
     cfg.queue_capacity = 16;
@@ -479,9 +479,11 @@ async fn several_workers_serve_concurrently() {
     let s = pool.stats();
     assert_eq!(s.spawned, 4);
     assert_eq!(s.completed, 8);
-    // 8 requests x 300 ms on 4 workers: about 2 rounds, far from 8 serial rounds.
+    // 8 requests x 1 s on 4 workers: about 2 s in 2 rounds, against 8 s serial.
+    // The bound leaves room for a loaded CI runner and still fails if the
+    // workers serve one request at a time.
     assert!(
-        started.elapsed() < Duration::from_millis(2000),
+        started.elapsed() < Duration::from_millis(6000),
         "{:?}",
         started.elapsed()
     );
