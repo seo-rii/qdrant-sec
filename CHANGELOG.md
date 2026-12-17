@@ -110,6 +110,8 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   실패·취소된 등록은 `intent_failed`로 자기 intent를 해소한다. floor 기록 실패는 봉인을 거부한다(줄마다 fsync).
 - 실행 중인 서비스는 등록 뒤에 기록된 정지가 `anchor`로 이미 풀렸어도 그 writer epoch를 버린다. DB가 이 프로세스의 writer epoch를
   모르면(등록 전으로 복원) `INVALID_ARGUMENT`를 되풀이하지 않고 `rollback_under_process`로 정지한다(`/readyz`에 보인다).
+- nonce floor의 append(줄 쓰기와 fsync)와 열 때의 끝 줄 복구가 같은 배타 파일 lock을 쓴다. 관리 명령이 floor를 여는 순간 서비스가
+  쓰는 중인 줄을 찢어진 줄로 잘라 내지 않는다.
 - 관리형 열기 경로는 tenant를 묶은 envelope v3만 받는다(`ManagedAead`는 시험 전용).
 - 서비스·클라이언트·이전 도구·worker가 비밀 파일을 `O_NOFOLLOW`로 연 descriptor를 `fstat`으로 검사하고 그 descriptor에서 읽는다
   (검사-사용 경쟁 제거, 64 KiB 상한, 남이 쓸 수 있는 부모 디렉터리 거부).

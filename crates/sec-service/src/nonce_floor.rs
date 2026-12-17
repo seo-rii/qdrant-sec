@@ -2,7 +2,7 @@
 //!
 //! An append-only JSON-lines file (`nonce_floor_path`, mode 0600, fsync after every append),
 //! shared by the service and the `qdrant-sec admin` commands that seal (`reincarnate`,
-//! `nonce-anchor`):
+//! `nonce-anchor`); appends and the repair in [`NonceFloor::open`] hold an exclusive `flock`:
 //!
 //! ```text
 //! {"kind":"intent","key_id":"k1","key_epoch":1}
@@ -224,7 +224,8 @@ fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
 impl NonceFloor {
     /// Open (creating with mode 0600 if absent) and replay the file. A torn final fragment
     /// (crash during an append) is cut off; a complete final entry without its newline is
-    /// terminated; any other malformed line refuses startup.
+    /// terminated; any other malformed line refuses startup. The read and the repair run under
+    /// the exclusive file lock that every append holds.
     pub fn open(path: &Path) -> ConfigResult<NonceFloor> {
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true).read(true);
@@ -242,6 +243,11 @@ impl NonceFloor {
         if !meta.file_type().is_file() {
             return Err(cfg_err("nonce floor path is not a regular file"));
         }
+        // Appenders (this service, admin commands) hold the same exclusive lock while they
+        // write and sync a line, so a fragment seen here is a crash leftover, never another
+        // process's append in progress. Released when `file` is closed at the end of `open`.
+        file.lock()
+            .map_err(|_| cfg_err("cannot lock nonce floor file"))?;
         let mut bytes = Vec::new();
         (&file)
             .read_to_end(&mut bytes)
@@ -327,9 +333,13 @@ impl NonceFloor {
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = opts.open(&self.path).map_err(|_| floor_error())?;
-        // One write of one line (O_APPEND): concurrent appenders never interleave a line.
+        // One write of one line (O_APPEND): concurrent appenders never interleave a line. The
+        // exclusive lock, held until the line is synced, keeps [`NonceFloor::open`] in another
+        // process from taking the line for a torn append and cutting it off.
+        f.lock().map_err(|_| floor_error())?;
         f.write_all(&line).map_err(|_| floor_error())?;
         f.sync_all().map_err(|_| floor_error())?;
+        drop(f);
         // Apply in file order, together with anything another process appended meanwhile.
         self.refresh_locked(&mut s)
     }
@@ -582,6 +592,47 @@ mod tests {
 
     fn key() -> KeyId {
         KeyId::new("k1").expect("key id")
+    }
+
+    /// A line another process is appending (lock held, only part of it written yet) is not a
+    /// torn tail: `open` waits for the append instead of cutting the line off (the rest then
+    /// landed as a malformed line and the writer record was lost).
+    #[test]
+    fn open_waits_for_an_append_in_progress() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("floor");
+        let k = key();
+        NonceFloor::open(&path)
+            .expect("open")
+            .record_writer(&k, KeyEpoch(1), 3)
+            .expect("record");
+        let mut line = serde_json::to_vec(&Entry::Writer {
+            key_id: k.clone(),
+            key_epoch: 1,
+            writer_epoch: 9,
+        })
+        .expect("line");
+        line.push(b'\n');
+        let (head, tail) = line.split_at(12);
+        let mut appender = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        appender.lock().expect("lock");
+        appender.write_all(head).expect("write head");
+        let p = path.clone();
+        let kk = k.clone();
+        let opener = std::thread::spawn(move || {
+            NonceFloor::open(&p).map(|f| f.max_writer(&kk, KeyEpoch(1)))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        appender.write_all(tail).expect("write tail");
+        appender.sync_all().expect("sync");
+        drop(appender);
+        let seen = opener.join().expect("join").expect("open during append");
+        assert_eq!(seen, Some(9));
+        let again = NonceFloor::open(&path).expect("reopen");
+        assert_eq!(again.max_writer(&k, KeyEpoch(1)), Some(9));
     }
 
     #[test]

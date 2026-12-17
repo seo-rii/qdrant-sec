@@ -348,7 +348,7 @@ sub-key = HKDF(master, KdfContext{..., collection, incarnation, key_id, key_epoc
 | `rollback_under_process` | `reserve_nonces`가 돌려준 범위의 시작이 이 프로세스가 이미 쓴 counter의 최대값(high water)보다 작거나, DB에 이 프로세스의 writer epoch 기록이 없다 | 실행 중인 프로세스 아래에서 DB가 복원되었거나 failover되었다 |
 
 - 정지는 오류 로그와 `GET /readyz`의 `managed_writes: false`로 보인다(`ready`는 그대로다. 읽기와 다른 키의 쓰기는 계속된다). 정지는 floor 파일에 기록되므로 재시작으로 풀리지 않는다.
-- floor 파일을 열 수 없거나, 손상되었거나(마지막 줄이 아닌 곳의 잘못된 줄), 실행 중에 다른 파일로 바뀌거나 잘리면 관리형 봉인은 `UNAVAILABLE`로 거부된다. 마지막 append 중 crash로 남은 불완전한 끝 줄은 잘라 내고, 줄바꿈만 빠진 완전한 끝 줄은 줄바꿈을 붙인다.
+- floor 파일을 열 수 없거나, 손상되었거나(마지막 줄이 아닌 곳의 잘못된 줄), 실행 중에 다른 파일로 바뀌거나 잘리면 관리형 봉인은 `UNAVAILABLE`로 거부된다. 마지막 append 중 crash로 남은 불완전한 끝 줄은 잘라 내고, 줄바꿈만 빠진 완전한 끝 줄은 줄바꿈을 붙인다. append와 이 복구는 floor 파일의 배타 `flock` 안에서 하므로 다른 프로세스가 쓰는 중인 줄을 잘라 내지 않는다.
 - 실행 중인 서비스는 봉인 결정 전마다 floor를 이어 읽는다(`NonceFloor::refresh`). 그래서 별도 프로세스로 실행한 `admin reincarnate`·`admin nonce-anchor`의 결과가 **재시작 없이** 반영된다. 이 명령들은 서비스와 **같은 `nonce_floor_path`**(같은 설정 파일)로 실행해야 한다.
 - **해제 방법은 둘이다.**
   1. `qdrant-sec admin reincarnate`(§9): 새 incarnation은 새 하위 키를 쓴다. 이전 incarnation은 계속 정지된다. 복원된 상태를 받아들이지 않고 옮기는 기본 절차다.
