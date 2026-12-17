@@ -675,8 +675,8 @@ async fn private_ann_rebuild_migration() {
         plaintext: Some(&src),
         ..ExtractInputs::default()
     };
-    // A failure after the destination was created (here: the state directory cannot be
-    // created because its parent is a file) deletes the destination.
+    // The state directory is created before the destination: when it cannot be created
+    // (here its parent is a file) nothing is created on the service.
     let blocker = state_root.path().join("not-a-directory");
     std::fs::write(&blocker, b"x").expect("blocker");
     let p_bad = plan(json!({
@@ -695,7 +695,7 @@ async fn private_ann_rebuild_migration() {
         None,
     )
     .await;
-    assert!(e.message.contains("was deleted"), "{}", e.message);
+    assert!(!e.message.contains("destination"), "{}", e.message);
     let mut out = migrate(MigrationRequest {
         snapshot: &snap,
         descriptor: &desc,
@@ -732,9 +732,18 @@ async fn private_ann_rebuild_migration() {
     assert!(!std::path::Path::new(&replica_dir).exists());
     check_certificate(&client, &out, &owner, &snap, &desc).await;
 
-    // A rebuild never reuses state: the state directory now exists and is refused.
+    // A rebuild never reuses state: the state directory now exists and is refused, and the
+    // refused run leaves the live state directory alone.
+    let live: Vec<_> = std::fs::read_dir(&state_dir)
+        .expect("state dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(!live.is_empty());
     let e = run_migration(&client, &snap, &desc, &p, legacy, owner.clone(), None, None).await;
     assert_eq!(e.code, ErrorCode::AlreadyExists, "{}", e.message);
+    for name in &live {
+        assert!(state_dir.join(name).exists(), "{name:?} was removed");
+    }
 
     // Any later private access advances the head: the certificate's checkpoint is stale.
     let pc = out.imported.private.as_mut().expect("private handle");

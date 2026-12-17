@@ -30,7 +30,7 @@ use sec_protocol::profile::{Operation, Profile};
 use sec_protocol::request::SignedReceipt;
 use sec_protocol::wire::{CollectionView, CreateCollectionRequest, RecordWrite};
 
-use crate::error::{Result, at, err, fail};
+use crate::error::{Result, at, err, fail, io};
 use crate::extract::{SourceDataset, SourceRecord};
 use crate::owner::CkksEncrypt;
 use crate::plan::{DestinationPlan, PrivatePlan};
@@ -579,13 +579,6 @@ async fn import_private(
         .private
         .as_ref()
         .ok_or_else(|| err(ErrorCode::InvalidArgument, "private plan missing"))?;
-    // Fresh state only: a rebuild never reuses a layout, position map or checkpoint.
-    if std::fs::symlink_metadata(&pp.state_dir).is_ok() {
-        return fail(
-            ErrorCode::AlreadyExists,
-            "the private state directory already exists; a rebuild starts from a fresh one",
-        );
-    }
     let mut cfg = PrivateCollectionConfig::new(pp.state_dir.clone());
     if let Some(ttl) = pp.session_ttl_ms {
         cfg.session_ttl_ms = ttl;
@@ -606,6 +599,10 @@ async fn import_private(
             })
         })
         .collect::<Result<_>>()?;
+    // Fresh state only: a rebuild never reuses a layout, position map or checkpoint. The
+    // directory is created exclusively before the first service call, so a concurrent run
+    // with the same plan is refused here and never removes a directory it did not create.
+    create_fresh_state_dir(&pp.state_dir)?;
     // Every failure after this point deletes the destination and the fresh state directory
     // (the handle, and with it the directory lock, is dropped before the removal).
     let built = async {
@@ -693,8 +690,33 @@ pub async fn drop_validation_replica(
     Ok(())
 }
 
+/// Create a private rebuild's state directory (0700) exclusively: an existing path, even an
+/// empty directory or one another run is filling right now, is `ALREADY_EXISTS`. Only a
+/// directory created here is ever removed again by [`remove_fresh_state_dir`].
+fn create_fresh_state_dir(dir: &std::path::Path) -> Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            err(
+                ErrorCode::AlreadyExists,
+                "the private state directory already exists; a rebuild starts from a fresh one",
+            )
+        } else {
+            io(e)
+        }
+    })
+}
+
 /// Remove a state directory this import created (best effort) and say so in the error.
-fn remove_fresh_state_dir(
+pub(crate) fn remove_fresh_state_dir(
     dir: &std::path::Path,
     cause: sec_protocol::SecError,
 ) -> sec_protocol::SecError {
@@ -713,5 +735,37 @@ fn remove_fresh_state_dir(
                 cause.message
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state directory is created exclusively (0700, parents included); an existing one is
+    /// refused and left exactly as it was, so a concurrent run with the same plan can never
+    /// take over or later remove another run's live state.
+    #[test]
+    fn fresh_state_dir_is_created_exclusively() {
+        let root = tempfile::tempdir().expect("dir");
+        let dir = root.path().join("a").join("state");
+        create_fresh_state_dir(&dir).expect("create");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::write(dir.join("live"), b"x").expect("write");
+        let e = create_fresh_state_dir(&dir).expect_err("second create");
+        assert_eq!(e.code, ErrorCode::AlreadyExists, "{}", e.message);
+        assert!(
+            dir.join("live").exists(),
+            "the other run's state is untouched"
+        );
+        // A path under a regular file cannot be created.
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").expect("file");
+        assert!(create_fresh_state_dir(&file.join("state")).is_err());
     }
 }

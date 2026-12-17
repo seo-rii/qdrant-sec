@@ -245,6 +245,12 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   개시 시점, writeback overflow liveness는 모두 해결되어 목록에서 뺐다(현재 동작은 RECOVERY §4.2, §7). nonce budget 사전 검사 전에는
   read 뒤 봉인에서 실패해 collection이 `recovery_required`로 갇힐 수 있었다.
 
+#### 후속 리뷰 반영
+
+- `qdrant-sec-migrate`: private rebuild는 `state_dir`(와 검증 replica의 `<state_dir>.validation-replica`)를 첫 서비스 호출 전에
+  배타적으로(0700) 만든다. 이미 있는 경로는 `ALREADY_EXISTS`로 거부하고, 실패 시에는 이번 실행이 만든 디렉터리만 지운다. 같은
+  계획으로 동시에 돈 다른 실행의 살아 있는 상태 디렉터리를 지울 수 있던 문제를 고쳤다.
+
 ### 레거시 대비 호환성 변경
 
 - Qdrant 포크가 아니다. 보안 API는 `/sec/v1` REST와 `qdrant_sec.v1` gRPC다. Qdrant 호환 경로 `/compat/qdrant`는 보안

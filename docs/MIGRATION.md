@@ -85,7 +85,8 @@ qdrant-sec-migrate run --descriptor D.json SOURCE --plan plan.json --owner-keys 
 `run`은 inventory → verify → extract(owner 측) → import(`sec-client`로 새 collection 생성·쓰기 또는 private
 bulk build) → validate → 인증서 서명을 순서대로 한다. 목적지 컬렉션을 만든 뒤 어느 단계에서든(쓰기, 상태 조회, private
 bulk build·head 확인, 검증, 원본 재확인) 실패하면 그 컬렉션을 지운다(반쯤 들어간 컬렉션을 결과처럼 남기지 않는다).
-private이면 새로 만든 `state_dir`도 지운다. 오류 메시지는 목적지가 "was deleted", "was not created", "could NOT be
+private이면 새로 만든 `state_dir`도 지운다. `state_dir`는 목적지를 만들기 전에 배타적으로(0700) 만들며, 이미 있으면
+`ALREADY_EXISTS`로 거부하고 그 디렉터리는 건드리지 않는다(같은 계획으로 동시에 돈 다른 실행의 상태를 지우지 않는다). 오류 메시지는 목적지가 "was deleted", "was not created", "could NOT be
 deleted" 중 무엇인지 밝힌다(마지막이면 운영자가 직접 지운다).
 
 - **`client_ckks_storage` 목적지**: `--ckks-key-dir`는 owner가 만든 클라이언트 CKKS key 디렉터리(비밀 키 포함,
