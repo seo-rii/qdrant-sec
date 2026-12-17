@@ -129,7 +129,9 @@ floor 파일(`nonce_floor.rs`)은 각 절에서 해당 소스를 근거로 든�
   TOFU)에만 기댄다. `SecClient::record_freshness`를 켜면 owner 키 옆의 `0600` JSON
   기준점(`RecordFreshness`, `crates/sec-client/src/freshness.rs`)이 논리 ID별 최고 version과 owner의 삭제를 기록하고,
   최신 revision 읽기에서 더 낮은 version(rollback), 삭제 뒤 같거나 낮은 version의 재등장(부활), 다른 매니페스트를
-  `INTEGRITY_VIOLATION`으로 거부한다. 명시적 `revision`을 준 읽기에도 매니페스트 고정은 적용한다
+  `INTEGRITY_VIOLATION`으로 거부한다. 삭제는 기준점이 본 최고 version과 삭제 시각(µs) 중 큰 값으로 기록하므로 기준점이
+  쓰기를 보지 못한 레코드의 옛 version도 되살릴 수 없고, 지운 ID를 다시 쓰는 version은 그보다 높아야 한다
+  (`RecordFreshness::next_version`, `owner_version_now()`). 명시적 `revision`을 준 읽기에도 매니페스트 고정은 적용한다
   (`RecordFreshness::check_manifest`).
 - **남는 위험**: 서버가 레코드를 숨기거나 없다고 답하는 것(가용성)은 탐지하지 않는다. 기준점이 보지 못한 상태(새 기기,
   기준점 파일 손실, 기준점을 공유하지 않는 다른 writer)는 판단할 수 없다. 명시적 `revision`을 준 읽기는 과거 상태

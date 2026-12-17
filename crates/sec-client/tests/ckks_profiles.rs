@@ -394,7 +394,8 @@ async fn client_storage_flow(
         .check_read(m, &old_c3)
         .expect_err("resurrected record");
     assert_eq!(e.code, ErrorCode::IntegrityViolation);
-    old_c3[0].owner_version = old_c3[0].owner_version.map(|v| v + 1);
+    // The deletion mark is at least the deletion time: a version written after it reads.
+    old_c3[0].owner_version = Some(anchor.next_version(m, &lid("c3")).expect("next version"));
     anchor.check_read(m, &old_c3).expect("newer version");
     client
         .delete_collection(&cid, &new_request_id("drop").expect("rid"))

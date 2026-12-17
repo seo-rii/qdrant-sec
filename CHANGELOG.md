@@ -194,7 +194,7 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
 - 레코드에 owner version을 넣어 `record-signature/2`로 묶었다. 서비스는 version 없는 레코드와 기존 이하 version을 거부한다.
 - SDK가 `get_records`·export 응답의 owner 레코드 서명을 다시 검증한다. 선택적 owner 키 고정(`owner_key`, `SEC_OWNER_KEY`, Python
   `owner_keys`)은 서비스가 준 매니페스트의 owner 서명을 확인하고, `RecordFreshness` 기준점은 rollback·삭제 부활·매니페스트 교체를
-  거부한다. 숨김·누락과 기준점이 보지 못한 상태는 탐지하지 않는다.
+  거부한다. 기준점은 삭제를 그 ID에서 본 최고 version과 삭제 시각(µs) 중 큰 값으로 기록한다. 숨김·누락과 기준점이 보지 못한 상태는 탐지하지 않는다.
 - 이전 도구 인증서 v2가 평문 신뢰 근거(`trust_basis`), owner 평문 digest, 원본 재확인 여부를 서명한다(`check-certificate --plaintext`).
   `--legacy-url` 원본은 검증 뒤 다시 읽어 바뀌었으면 목적지를 지운다. private 검증 검색은 별도 replica 컬렉션에서 한다. 실패하면
   목적지를 지우고 결과를 밝힌다. 평탄화 경로 중복·겹침은 거부한다. `--ckks-work-dir`는 `--ckks-key-dir`로 바뀌었다.

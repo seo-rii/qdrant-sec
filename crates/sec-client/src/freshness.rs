@@ -259,16 +259,24 @@ impl RecordFreshness {
     }
 
     /// Record deletions the service accepted (after a verified delete receipt). A later read
-    /// may only show such a record again with a higher version.
+    /// may only show such a record again with a higher version. The deletion mark is the
+    /// highest version seen or the current time in microseconds, whichever is higher: the
+    /// deleted record may carry a version this anchor never saw, and owner versions default to
+    /// the write time ([`owner_version_now`], [`Self::next_version`]), so any version written
+    /// before the deletion is at or below the mark.
     pub fn observe_deleted(&self, manifest: &SecurityManifest, ids: &[LogicalId]) -> Result<()> {
         self.update(|f| {
             let a = Self::anchor(f, manifest)?;
+            let now = unix_micros();
             for id in ids {
                 let m = a.records.entry(id.clone()).or_insert(Mark {
                     version: 0,
                     deleted: true,
                 });
-                m.deleted = true;
+                *m = Mark {
+                    version: m.version.max(now),
+                    deleted: true,
+                };
             }
             Ok(true)
         })
@@ -387,7 +395,8 @@ mod tests {
             .unwrap();
         let e = again.check_read(&m, &[view("r1", 7)]).unwrap_err();
         assert_eq!(e.code, ErrorCode::IntegrityViolation);
-        again.check_read(&m, &[view("r1", 8)]).unwrap();
+        let after = again.next_version(&m, &id).unwrap();
+        again.check_read(&m, &[view("r1", after)]).unwrap();
         // Another manifest for the same collection id is refused.
         let mut other = m.clone();
         other.dimension = 8;
@@ -397,6 +406,34 @@ mod tests {
         std::fs::remove_file(again.path()).unwrap();
         let e = again.check_read(&m, &[view("r1", 9)]).unwrap_err();
         assert_eq!(e.code, ErrorCode::IntegrityViolation);
+    }
+
+    /// A deletion of an id this anchor never saw written covers every version written before
+    /// it (owner versions are write times by default). Before the fix it was recorded at
+    /// version 0, so the deleted record came back at its old version and the read cleared the
+    /// deletion.
+    #[test]
+    fn deletion_of_an_unseen_record_blocks_its_old_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = RecordFreshness::at(dir.path().join("fresh"));
+        let m = manifest();
+        let id = LogicalId::new("r2").unwrap();
+        // Written by another device a moment ago; this anchor never saw it.
+        let old = owner_version_now();
+        a.observe_deleted(&m, std::slice::from_ref(&id)).unwrap();
+        let e = a.check_read(&m, &[view("r2", old)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::IntegrityViolation);
+        // A deletion never lowers a higher mark either.
+        let far = u64::MAX - 1;
+        a.observe_written(&m, &[(id.clone(), far)]).unwrap();
+        a.observe_deleted(&m, std::slice::from_ref(&id)).unwrap();
+        let e = a.check_read(&m, &[view("r2", far)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::IntegrityViolation);
+        // A write after the deletion (SDK default versions) reads again.
+        let next = a.next_version(&m, &id).unwrap();
+        assert!(next > far);
+        a.observe_written(&m, &[(id.clone(), next)]).unwrap();
+        a.check_read(&m, &[view("r2", next)]).unwrap();
     }
 
     /// A read (an export) that repeats a logical id is refused and leaves the mark alone.
