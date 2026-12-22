@@ -49,7 +49,7 @@ impl PyOwnerKeys {
         })
     }
 
-    /// The owner's public signing key reference (`{"key_id", "public_key"}`).
+    /// The owner's public signing key reference (`{"key_id", "alg", "public_key"}`).
     fn signing_key_ref(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         to_py(py, &self.inner.signing_key_ref())
     }

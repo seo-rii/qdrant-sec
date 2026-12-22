@@ -92,7 +92,7 @@ impl PyHeadFreshness {
 }
 
 /// REST client (`sec_client::SecClient`). Pin the service authority key
-/// (`authority_key = {"key_id", "public_key"}`); trust on first use is for development only.
+/// (`authority_key = {"key_id", "alg", "public_key"}`); trust on first use is for development only.
 #[pyclass(name = "Client", frozen)]
 pub(crate) struct PyClient {
     pub(crate) inner: SecClient,
