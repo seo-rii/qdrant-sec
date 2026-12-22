@@ -330,6 +330,7 @@ async fn copy_records(
                         expected_revision: None,
                         manifest_digest: None,
                         expires_at_ms: state.clock.now_ms() + 3_600_000,
+                        nonce: None,
                         mutations,
                         now_ms: state.clock.now_ms(),
                     },

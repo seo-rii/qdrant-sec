@@ -207,6 +207,10 @@ worker serves this context")로 거부되고, `capabilities`와 `GET /sec/v1/ckk
 - 같은 context를 쓰는 **같은 tenant 안**에서는, 한 컬렉션에 `write_data`+`search` 권한이 있는 principal이 그
   tenant의 다른 컬렉션 암호문을 복원할 수 있다. 컬렉션별 키(컬렉션마다 별도 worker 키)는 worker·`sec-ckks`
   프로토콜 변경이 필요해 구현하지 않았다.
+- `[ckks.query_budget]`(`max_queries`, `window_ms`)은 컬렉션마다 고정 창 안의 채점 질의 수를 제한한다(`search`는 1,
+  `search:batch`는 검색 수만큼. 모든 인스턴스를 합쳐 DB에서 세고, 스캔이 실패해도 센다). 넘으면 `BUDGET_EXCEEDED`다. 벡터
+  하나의 복원에는 적어도 차원만큼의 질의가 들므로 속도를 묶을 뿐 oracle을 닫지는 않는다. 기본은 제한 없음이다. 공격자가 tenant 안에
+  컬렉션을 여러 개 만들면 예산도 그만큼 생기므로 `quotas.max_collections_per_tenant`와 함께 쓴다.
 - 평문 질의 모드와 암호문 질의 모드를 상호 배타로 만드는 것은 oracle을 닫지 못한다(암호문 질의 `Enc(e_i)`도
   평문 점수를 돌려받는다). 그래서 그 방식은 택하지 않았다.
 - 1번(worker 수준)은 서비스·운영자가 완전 신뢰인 `trusted_ckks` 계약(스펙 §9) 안이다.
@@ -327,27 +331,28 @@ private 프로파일에서 클라이언트는 서버가 준 어떤 것도 신뢰
   checkpoint와 일치하는 옛 상태를 보여 줄 수 있고 B는 이를 탐지하지 못한다. 정직한 서버는 `STALE_REVISION`으로
   거부한다. 다중 owner 합의는 별도 기능이다(스펙 §15). checkpoint를 잃은 새 클라이언트는 서버의 오래된 유효
   서명만으로 최신성을 판단할 수 없다.
-- **관리형 프로파일의 저장소 rollback**: 관리형 프로파일에는 클라이언트 쪽 freshness 기준점이 없다. DB를 옛
-  백업으로 되돌리면 옛 head와 레코드가 모두 유효한 서명을 가진다. 또한 envelope AAD에는 레코드 version이 없으므로,
-  같은 논리 객체(같은 ID·field path·키 epoch)의 **옛 암호문으로 되돌리는 것**은 AEAD로 탐지되지 않는다.
+- **관리형 프로파일의 저장소 rollback**: DB를 옛 백업으로 되돌리면 옛 head와 레코드가 모두 유효한 서명을 가진다.
+  서비스만으로는 이를 알 수 없다. SDK의 선택적 컬렉션 기준점 `HeadFreshness`(`SecClientBuilder::head_freshness`, `0600`
+  JSON 파일)를 쓰면, 클라이언트가 본 가장 높은 revision과 매니페스트보다 오래된 응답, 삭제를 확인한 컬렉션의 재등장, 정당한
+  키 회전이 아닌 매니페스트 교체가 `INTEGRITY_VIOLATION`이다(비교 기준은 요청을 보내기 전에 읽으므로 동시 요청이 거짓
+  양성을 만들지 않는다. `crates/sec-client/tests/freshness_export.rs`). 기준점을 쓰지 않는 클라이언트, 기준점이 보지 못한
+  상태(새 기기·기준점 손실), 명시적 `revision` 읽기는 탐지하지 못한다. 공지된 복원 뒤에는 `forget`으로 새 상태를 받아들인다.
+  또한 envelope AAD에는 레코드 version이 없으므로, 같은 논리 객체(같은 ID·field path·키 epoch)의 **옛 암호문으로
+  되돌리면서 head는 그대로 두는 것**은 AEAD로도 `HeadFreshness`로도 탐지되지 않는다.
   `client_ckks_storage`는 owner record version(owner 서명)으로 재제출을 서버가 거부하고, SDK의 freshness 기준점이
   기준점이 본 레코드의 rollback·부활을 탐지한다(§2.3). 남는 것: 레코드 숨김·누락, 기준점이 보지 못한 상태(새 기기·
   기준점 손실·기준점을 공유하지 않는 다른 writer), 명시적 `revision` 읽기.
-- **서명된 CKKS 질의 재사용의 다중 인스턴스 범위**: `CKKS_QUERY/2` 서명은 request id·filter digest·
-  `with_public`·만료 시각을 묶는다(CRYPTO_PROFILES §4). 서비스는 `(tenant, collection, request_id)`를 만료 + skew까지
-  **프로세스 메모리**에 예약해 같은 서명의 두 번째 사용을 `REPLAY_CONFLICT`로 거부한다
-  (`crates/sec-service/src/commands/search.rs`, `app.rs` `ReplayCache`). 이 예약은 인스턴스마다 따로이고 재시작하면
-  비워진다. 여러 인스턴스가 같은 DB를 쓰거나 재시작 직후에는 만료 전까지 다른 인스턴스에서 한 번 더 평가될 수
-  있다. 만료 시각은 `max_request_ttl` 이내로 제한되므로 창은 그만큼이다.
-- **`request_nonce`의 재사용 탐지 범위**: `RequestMeta.request_nonce`(16B)는 요청 digest에 묶이고, 서비스는
-  `(tenant, collection, nonce)`를 요청 만료 + skew까지 프로세스 메모리에 예약한다(같은 request id·digest의 정확한
-    재시도만 통과). 예약은 인가·정책 검사(`sec_policy::validate`)를 통과한 요청만 한다. 따라서 존재하지 않는 컬렉션·
-  권한 없는 요청은 표를 채우지 못한다. 표는 만료 순으로 정리되고 크기가 `limits.max_replay_entries`(기본 `2^20`)로,
-  tenant별로는 `limits.max_replay_entries_per_tenant`(기본 전체의 3/4)로 제한되며, 가득 차면 `UNAVAILABLE`이다. 한
-  tenant가 자기 몫을 채워도 다른 tenant의 쓰기는 계속된다(`tests/transport_limits.rs`
-  `refused_writes_do_not_fill_the_replay_cache`, `app.rs` `per_tenant_bound_isolates_tenants`). 위와 같이
-  **인스턴스별·best-effort**이며 DB에 nonce를 저장하지 않는다. 다중 인스턴스에서의 재전송 방지는 §3.3의
-  `request_id` 멱등성·만료·revision CAS에 의존한다.
+- **단일 사용 키의 범위**: `CKKS_QUERY/2` 서명은 request id·filter digest·`with_public`·만료 시각을 묶고(CRYPTO_PROFILES
+  §4), `RequestMeta.request_nonce`(16B)는 요청 digest에 묶인다. 서비스는 서명된 질의의 `(tenant, collection, request_id)`와
+  쓰기·삭제의 `(tenant, collection, nonce)`를 만료 + skew까지 **DB에** 예약해(`single_use_keys`, `0006`) 두 번째 사용을
+  `REPLAY_CONFLICT`로 거부한다. nonce는 쓰기와 같은 트랜잭션에서, 질의는 채점 전에 예약하므로 재시작과 여러 인스턴스를
+  넘어 한 번만 받는다(`crates/sec-service/tests/batch_export_replay.rs` `single_use_survives_a_restart_*`, conformance).
+  같은 request id·digest의 정확한 쓰기 재시도는 통과한다. 예약한 뒤 스캔이 실패한 질의는 다시 쓸 수 없으므로 클라이언트가
+  새 request id로 서명한다. 앞에는 인스턴스별 메모리 표(`ReplayCache`)가 있어 대부분의 재사용을 DB 왕복 없이 거부한다.
+  이 표의 예약은 인가·정책 검사(`sec_policy::validate`)를 통과한 요청만 하고, 크기는 `limits.max_replay_entries`(기본
+  `2^20`)와 tenant별 `limits.max_replay_entries_per_tenant`(기본 전체의 3/4)로 제한되며 가득 차면 `UNAVAILABLE`이다
+  (`tests/transport_limits.rs` `refused_writes_do_not_fill_the_replay_cache`, `app.rs` `per_tenant_bound_isolates_tenants`).
+  남는 것: DB를 만료 전의 백업으로 되돌리면 그 사이의 예약도 사라지고, 평문 질의에는 단일 사용이 없다(상태를 바꾸지 않는다).
 - **요청 수준 자원 고갈**: 인증 전에는 본문을 읽지 않는다. REST와 gRPC 모두 전역 permit → bearer 인증 → tenant
   permit(`limits.tenant_concurrency`, 기본 전역의 3/4) 순서로 받아들인 뒤에야 본문을 `body_read_timeout_ms`(기본
   30초) 안에서 route 한도까지 읽는다. 요청 전체는 `request_timeout_ms`(기본 300초)로 끊기며, 실행 중에 끊긴 요청은
@@ -363,8 +368,10 @@ private 프로파일에서 클라이언트는 서버가 준 어떤 것도 신뢰
   남긴다. `"fail_closed"`는 첫 실패 뒤 모든 인증된 요청을 `UNAVAILABLE`로 거부하고 `/readyz`의 `audit`이 `false`가
   된다(`tests/transport_limits.rs` `audit_failure_fails_closed`). 실패를 감지하기 전에 이미 응답한 요청의 이벤트는
   잃을 수 있다. `fail_closed`는 `audit.path` 없이는 설정 오류다. 종료 시 drain 시한이 지나 버려진 요청의 이벤트도 감사
-  로그를 닫기 전에 파일에 쓴다. 메트릭 endpoint(`/metrics`)는 없다. permit 사용량·감사 유실 수·projection 지연은 로그와 `/readyz`로만
-  보인다.
+  로그를 닫기 전에 파일에 쓴다. permit 사용량·감사 유실 수는 `/metrics`로 보인다(아래). projection 지연은 로그로만 보인다.
+- **`/metrics`가 드러내는 것**: `listen.metrics`(기본 꺼짐)의 Prometheus 리스너는 인증이 없다. 연산 이름, 결과 코드, 굵은
+  소요 시간 구간, permit 사용량, 구성 요소 상태의 합계만 내보내며 tenant·subject·collection·id·revision label은 없다
+  (`tests/leakage.rs`가 확인). 그래도 서비스 전체의 사용량과 오류율은 드러나므로 loopback이나 감시 전용 주소에 둔다.
 - **레코드 owner 서명의 수명**: owner 레코드 서명은 쓰기(ingest) 시점에만 검증된다. `admin reincarnate`는
   `trusted_ckks` 레코드를 새 incarnation으로 옮길 때 옛 incarnation을 묶은 서명을 **제거**한다(새 identity에 대해
   유효하지 않으므로). 따라서 재구성된 컬렉션의 export에는 그 레코드들의 owner 서명이 없고, 원본 서명 계보는
@@ -603,16 +610,16 @@ path 합집합과 같은지(genesis는 전체 bucket), 각 bucket 크기가 고�
 | 항목 | 스펙 | 구현 | 이유·상태 |
 | --- | --- | --- | --- |
 | 복원 감지 floor | 스펙 §19: owner가 보관한 freshness floor와 비교, §17: 복원 후 새 writer epoch 확보 | DB 밖 floor 파일(`nonce_floor_path`), writer epoch를 DB·floor 최대값 위에서 할당, 복원·다른 인스턴스 writer·floor 분실(`unanchored`) 감지와 `suspend` 기록(fail closed), 등록마다 무작위 counter base, 해제는 `admin reincarnate`·`admin nonce-anchor --acknowledge-suspension`(§8.2) | floor는 호스트 로컬 파일이라 여러 호스트의 관리형 writer는 서로 `foreign`으로 멈춘다(공유 floor 미구현). floor를 DB와 함께 복원하면 감지하지 못하고 nonce 분리는 무작위 counter base의 확률적 보장뿐이다. 범위 끝은 floor에 기록하지 않음(writer epoch 비재사용으로 충분) |
-| 요청 nonce | 스펙 §11: 요청 nonce와 idempotency key를 별도 필드로 | 별도 필드로 digest에 결합되고, 인가·정책 검사를 통과한 뒤 만료까지 프로세스 메모리에서 유일성 검사(상한 `max_replay_entries`, tenant별 `max_replay_entries_per_tenant`) | 인스턴스별·best-effort(§4). DB에 저장하지 않음 |
-| 요청 binding | 스펙 §11: 일반 요청이 tenant·collection·request_id·expected revision·policy digest를 묶고, 커밋된 요청의 정확한 재시도는 만료 뒤에도 원래 receipt | `RequestMeta`(만료·nonce·policy digest·expected revision)는 `write_records`·`delete_records`와 private 경로만 받는다. `delete_collection`·`create_export`·`rotate_key`는 binding이 없고 `create_export`는 멱등이 아니다. `delete_collection`은 `request_id`로 멱등이고 `rotate_key`는 같은 `request_id`의 재시도가 이어서 수렴한다(SPEC.md "request_id 멱등성", RECOVERY.md §11.3). 비-private 관리형 operation의 receipt는 `history_retention_ms` 뒤 GC되므로 그 뒤의 재시도는 receipt 대신 만료 오류다(RECOVERY.md §11.2, §14) | 관리 연산은 관리 권한 principal만 부르며 응답 유실 시 상태 조회(`GET`)로 결과를 확인한다. 이 연산들에 `RequestMeta`를 넣는 것은 wire 변경이라 보류 |
+| 요청 nonce | 스펙 §11: 요청 nonce와 idempotency key를 별도 필드로 | 별도 필드로 digest에 결합되고, 쓰기와 같은 트랜잭션에서 만료 + skew까지 DB에 예약(§4). 앞에 인스턴스별 메모리 표(상한 `max_replay_entries`, tenant별 `max_replay_entries_per_tenant`) | 재시작·다중 인스턴스를 넘어 한 번만 받는다 |
+| 요청 binding | 스펙 §11: 일반 요청이 tenant·collection·request_id·expected revision·policy digest를 묶고, 커밋된 요청의 정확한 재시도는 만료 뒤에도 원래 receipt | `RequestMeta`(만료·nonce·policy digest·expected revision)는 `write_records`·`delete_records`와 private 경로만 받는다. `delete_collection`·`create_export`·`rotate_key`는 binding이 없다. `create_export`는 `request_id`와 요청 digest로 멱등이고(SPEC.md), `delete_collection`은 `request_id`로 멱등이고 `rotate_key`는 같은 `request_id`의 재시도가 이어서 수렴한다(SPEC.md "request_id 멱등성", RECOVERY.md §11.3). 비-private 관리형 operation의 receipt는 `history_retention_ms` 뒤 GC되므로 그 뒤의 재시도는 receipt 대신 만료 오류다(RECOVERY.md §11.2, §14) | 관리 연산은 관리 권한 principal만 부르며 응답 유실 시 상태 조회(`GET`)로 결과를 확인한다. 이 연산들에 `RequestMeta`를 넣는 것은 wire 변경이라 보류 |
 | 저장소 링크 TLS | 스펙 §16: 저장소·projection은 파생·비신뢰 | PostgreSQL은 `database.tls`(`auto`·`verify_full`·`disable`), Qdrant·compat upstream·SDK·legacy scroll은 원격 `http://` 거부와 사설 CA(§1) | `verify_full`로 실제 TLS 연결을 맺는 시험은 개발 PG에 TLS가 없어 없다. 평문으로 떨어지지 않음만 시험(`postgres_verify_full_never_falls_back_to_plaintext`). PG channel binding은 쓰지 않는다 |
-| 감사·관측 | 스펙 §17: 감사 이벤트 | 비동기 bounded writer, `audit.on_failure`(fail_open·fail_closed), compat 이벤트에 연산 분류와 대상 pseudonym(컬렉션 이름 SHA-256 앞 16 hex) | `/metrics` 없음(§4). fail_open이 기본이다 |
+| 감사·관측 | 스펙 §17: 감사 이벤트 | 비동기 bounded writer, `audit.on_failure`(fail_open·fail_closed), compat 이벤트에 연산 분류와 대상 pseudonym(컬렉션 이름 SHA-256 앞 16 hex) | `/metrics`는 별도 리스너로 선택(§4). fail_open이 기본이다. projection 지연 메트릭은 없다 |
 | `client_ckks_storage` state head | 스펙 §10: owner 서명 또는 프로파일 관리 authority | 레코드 쓰기 head는 서비스 authority가 서명(owner 서명 head 없음). 레코드는 owner record version을 묶은 owner 서명(v2)이고, SDK가 읽기에서 서명과 `RecordFreshness` 기준점으로 rollback·부활을 검사(§2.3). 서명 검증의 owner 키는 SDK의 owner 키 고정(`owner_key`)이나 기준점의 매니페스트 고정으로만 운영자와 독립이다 | owner 서명 head는 쓰기마다 owner 왕복 필요. head로만 탐지할 수 있는 레코드 숨김·누락과 기준점이 보지 못한 상태는 남는다 |
 | 레코드 서명의 수명 | 스펙 §10: owner 서명 레코드 | 쓰기 시에만 검증. `admin reincarnate`는 `trusted_ckks` 레코드의 옛 서명을 제거하고 계보 표시를 넣지 않음 | 계보 표시는 레코드 형식 변경이 필요해 보류(§4) |
 | key rotation과 매니페스트 | 스펙 §19: key epoch는 매니페스트에 고정 | `RotateKey`는 설정의 최신 epoch로 새 authority 서명 매니페스트(manifest·policy revision +1)를 먼저 저장한 뒤 재암호화. 쓰기는 매니페스트의 epoch로만 seal하고, 계획한 매니페스트가 commit 시점의 head와 다르면 `STALE_REVISION`(`WriteOp::manifest_digest`) | 매니페스트와 envelope의 epoch가 항상 일치 |
-| 응답 크기와 export | 스펙 §18: `max_response_bytes`, 큰 export는 paging | 컬렉션 범위 응답(레코드·검색·export·window)이 manifest `max_response_bytes`를 넘으면 `LIMIT_EXCEEDED`. export는 레코드를 `max_response_bytes / max_record_bytes`(8~256) 단위 쪽으로 읽으며 항목마다 JSON 크기를 누적해, 한도를 넘는 즉시 중단한다(서버 메모리는 응답 한도 + 한 쪽). 중단된 export는 동결을 푼다 | paging은 미구현. 큰 컬렉션의 export는 `LIMIT_EXCEEDED`(`routes_mem.rs` `response_limit_and_admin_operations`) |
+| 응답 크기와 export | 스펙 §18: `max_response_bytes`, 큰 export는 paging | 컬렉션 범위 응답(레코드·검색·export·window)이 manifest `max_response_bytes`를 넘으면 `LIMIT_EXCEEDED`. 큰 컬렉션은 `paged: true` export로 받는다: 서명된 매니페스트가 먼저 오고, 고정된 상태를 응답 한도 안의 쪽으로 읽은 뒤 `finish`로 끝낸다. SDK는 모든 쪽의 항목 수와 content digest가 매니페스트와 같을 때만 완료로 본다. 서버는 레코드를 `max_response_bytes / max_record_bytes`(8~256) 단위 쪽으로 읽으며 항목마다 JSON 크기를 누적해, 한도를 넘는 즉시 중단한다(서버 메모리는 응답 한도 + 한 쪽). 중단된 export는 동결을 푼다 | 한 응답 export는 큰 컬렉션에서 `LIMIT_EXCEEDED`이고 paged export를 쓴다(`batch_export_replay.rs` `paged_export_*`). 한도 시험은 `routes_mem.rs` `response_limit_and_admin_operations` |
 | CKKS 공개 재료 한도 | 스펙 §18: `max_public_context_bytes`, `max_eval_key_bytes` | 컬렉션 생성·import·reincarnate에서 매니페스트의 context가 worker에 load된 실제 크기를 넘지 않는지 검사: 공개 context(`export_public` 바이트) > `max_public_context_bytes`, 또는 평가 키(`eval_mult_key.bin`+`eval_sum_key.bin` 파일 크기) > `max_eval_key_bytes`이면 `LIMIT_EXCEEDED`(`ckks.rs` `check_manifest_limits`) | 평가 키 크기는 시작 시 `key_dir`의 파일 크기로 잰다. 서비스가 읽지 못하는 파일은 0으로 세고, key 디렉터리 없이 주입된 backend는 이 검사를 생략한다. context 재료는 설정에서 오므로 요청 decode 한도가 아니라 수용 한도다(`routes_mem.rs` `ckks_public_context_limit_is_enforced_at_create`) |
-| 할당량 | 스펙 §18: 준비 데이터·보존 receipt·export quota(저장소 고갈) | tenant 합계 counter는 없다. 대신 컬렉션마다 구조적 상한이 있다: (1) 준비 데이터: 컬렉션당 열린 private 세션은 하나이고, staged bucket은 index tree의 bucket 수 × 고정 bucket 크기를 넘을 수 없으며(같은 id는 덮어씀), 검색 writeback은 `private_writeback_bytes`로 제한, 끝난 세션의 staged 데이터는 commit·abort·GC로 지운다. (2) 끝난 operation(aborted, 세션 없는 비-private commit)·read window·export 기록·outbox·owner 요청 기록은 `history_retention_ms`·`outbox_retention_ms`로 시간 상한이 있다(RECOVERY.md §11.2). 예외로 committed private operation(`private_bulk_load`·`private_commit`·`private_recover`)의 compact receipt와 request digest는 스펙 §15대로 collection incarnation 수명 동안 남으므로 private commit(검색 writeback 포함) 수에 비례해 늘어난다. (3) export: 컬렉션당 동시에 하나(동결), 응답 메모리는 `max_response_bytes` 안. 전역으로는 동시성 permit과 요청·응답·레코드 한도, tenant별로는 동시성 permit(`limits.tenant_concurrency`)과 재전송 표 몫(`max_replay_entries_per_tenant`) | tenant당 컬렉션 수에 상한이 없으므로 tenant 합계는 컬렉션 수에 비례해 커진다. tenant별 counter(컬렉션 수·보존 operation 수·동시 export 수)는 미구현이며, 필요하면 배포 계층(토큰 발급·컬렉션 생성 권한)에서 제한한다 |
+| 할당량 | 스펙 §18: 준비 데이터·보존 receipt·export quota(저장소 고갈) | `[quotas]`가 tenant별로 컬렉션 수(기본 10,000, 삭제 뒤 정리 전까지 포함), 보존 operation 행 수(기본 무제한), 동시 export 수(기본 8)를 제한한다. DB에서 모든 인스턴스를 합쳐 검사하고 넘으면 `BUDGET_EXCEEDED`다. 재시도·private commit·복구·abort·abandon·삭제는 할당량으로 거부하지 않는다. 컬렉션마다의 구조적 상한도 그대로다: (1) 준비 데이터: 컬렉션당 열린 private 세션은 하나이고, staged bucket은 index tree의 bucket 수 × 고정 bucket 크기를 넘을 수 없으며, 검색 writeback은 `private_writeback_bytes`로 제한, 끝난 세션의 staged 데이터는 commit·abort·GC로 지운다. (2) 끝난 operation(aborted, 세션 없는 비-private commit)·read window·export 기록·outbox·owner 요청 기록은 `history_retention_ms`·`outbox_retention_ms`로 시간 상한이 있다(RECOVERY.md §11.2). (3) export: private 컬렉션은 동시에 하나(동결), 응답 메모리는 `max_response_bytes` 안. 동시성은 전역·tenant permit으로 제한한다 | committed private operation의 compact receipt는 스펙 §15대로 incarnation 수명 동안 남으므로 보존 operation 할당량을 주면 오래 쓴 private 컬렉션이 새 세션을 거부당한다(컬렉션 교체가 필요). 그래서 기본은 무제한이다. import와 키 회전은 할당량에서 멈추고 같은 요청을 다시 보내면 이어진다 |
 | owner open·abandon 재전송 | 스펙 §13·§15: owner가 operation 시작·포기를 결정 | 서명 메시지에 `expires_at_unix_ms`(요청 TTL + skew 이내)를 넣고, 서버가 메시지 digest를 만료 + skew까지 컬렉션별로 durable하게 기록한다. open 서명 하나는 세션 하나만 열고, abandon 서명은 한 번만 실행된다(RECOVERY.md §4.2, §7.1) | 가로챈 owner 요청으로 컬렉션을 `RECOVERY_REQUIRED`로 되돌리거나 나중의 미해결 operation을 포기시킬 수 없다 |
 | import 계보 | 스펙 §19·§21: export manifest로 계보 기록 | 서버는 `source`(서명된 export manifest)의 서명(export authority)·tenant·profile·새 collection/incarnation만 검사한다. 응답의 `source_export_id`·`source_collection_id`·`source_incarnation_id`·`source_content_digest`는 그 manifest를 그대로 옮긴 것이다 | **검증되지 않은 주장이다.** 가져온 레코드는 새 identity로 다시 묶이거나 재암호화되므로 서버는 그것이 그 export(content digest)에서 왔는지 확인하지 않는다(확인할 수도 없다). 계보는 owner가 export 항목 digest를 검증하고 서명하는 마이그레이션 인증서(MIGRATION.md §2.5)로만 주장한다 |
 | compat passthrough | 스펙 §16: Qdrant 호환 경로 | 기본 꺼짐. 켜면 평문 컬렉션을 tenant namespace로 바꿔 전달(§3.4) | namespace 밖의 기존 Qdrant 컬렉션은 보이지 않음 |
@@ -621,9 +628,9 @@ path 합집합과 같은지(genesis는 전체 bucket), 각 bucket 크기가 고�
 | worker 격리 | 스펙 §12.4: 네트워크·파일 접근 제한을 가능한 한 유지 | rlimit·no_new_privs·fd 정리·exe pin, 키 로드 후 Landlock + seccomp 자기 격리(파일 열기·네트워크·exec 금지, §7) | uid 분리는 없다(worker는 서비스와 같은 uid로 실행된다). 커널이 Landlock·seccomp를 지원하지 않으면 그 층이 빠진다(stderr에 표시). 배포 예시는 서비스와 worker 전체를 non-root 컨테이너(`deploy/docker/Dockerfile`, `deploy/compose/compose.yaml`: 읽기 전용 root, `cap_drop: ALL`, `no-new-privileges`) 또는 sandbox된 systemd unit(`deploy/systemd/qdrant-sec.service`)으로 가둔다(`docs/OPERATIONS.md` §1) |
 | `ids_visible` | 스펙 §9: 결과 ID가 서버에 공개될 수 있다는 별도 계약 | 결과 ORAM을 항상 사용, 결과 ID를 보내는 경로 없음 | 계약보다 강함. 향후 ID 공개 최적화를 넣으면 이 문서를 고친다 |
 | managed projection의 논리 ID | 설계 §8: payload = 공개 필드 + `_sec_rev` | `_sec_lid`(논리 ID 평문)도 저장 | 검색 결과의 point→논리 ID 검증용. Qdrant가 논리 ID를 봄(§2.1) |
-| 비-private 상태 rollback | 스펙 §15·§19: 클라이언트 또는 owner의 외부 기준점으로 rollback 감지 | private 프로파일은 checkpoint로 감지. `client_ckks_storage`는 owner record version(서명 v2)과 SDK `RecordFreshness` 기준점으로 기준점이 본 레코드의 rollback·부활을 감지(§2.3). 관리형 프로파일은 감지 수단 없음, envelope AAD에 version 없음 | 관리형은 미구현(§4). `client_ckks_storage`의 숨김·누락은 미탐지 |
-| 서버 prepared 단계와 recovery binding | 스펙 §14.2 4단계, §15: 서버가 prepared commit을 기록하고 recovery 승인이 원 요청·ciphertext digest를 binding | 서비스는 `prepare_commit`을 부르지 않는다. grant의 `original_commit_digest`는 비어 있고 recovery commit의 원본 일치 검사는 실행되지 않는다. recovery의 같은-writeback은 클라이언트 전용 보장이다(§6.3) | 검증 전 prepared 기록은 서명은 맞지만 잘못된 commit이 정상 commit을 `REPLAY_CONFLICT`로 막게 하므로, 검증을 마친 commit만 prepared로 남기는 저장소 commit 경로 재설계가 필요해 보류. 악용 주체는 owner 자신의 클라이언트뿐 |
+| 비-private 상태 rollback | 스펙 §15·§19: 클라이언트 또는 owner의 외부 기준점으로 rollback 감지 | private 프로파일은 checkpoint로 감지. `client_ckks_storage`는 owner record version(서명 v2)과 SDK `RecordFreshness` 기준점으로 기준점이 본 레코드의 rollback·부활을 감지(§2.3). 비-private 컬렉션의 head rollback·삭제 부활은 SDK의 선택적 `HeadFreshness` 기준점이 본 상태에 대해 감지(§4). envelope AAD에는 version 없음 | 기준점은 클라이언트가 켜야 하고, head를 그대로 둔 채 옛 관리형 암호문으로 바꾸는 것은 미탐지(§4). `client_ckks_storage`의 숨김·누락은 미탐지 |
+| 서버 prepared 단계와 recovery binding | 스펙 §14.2 4단계, §15: 서버가 prepared commit을 기록하고 recovery 승인이 원 요청·ciphertext digest를 binding | 서비스는 `prepare_commit`을 부르지 않는다. grant의 `original_commit_digest`는 비어 있고 recovery commit의 원본 일치 검사는 실행되지 않는다. recovery의 같은-writeback은 클라이언트 전용 보장이다(§6.3) | 검증 전 prepared 기록은 서명은 맞지만 잘못된 commit이 정상 commit을 `REPLAY_CONFLICT`로 막게 하므로, 검증을 마친 commit만 prepared로 남기는 commit마다 트랜잭션이 둘이 된다. 막을 상대가 owner 자신뿐이어서 도입하지 않는다. |
 | 세션 lease | 스펙 §13.2: 세션 lease | 고정 기한이 아니라 진행 기준: read window·stage가 받아들여질 때마다 세션 자신의 TTL(서비스 `max_session_ttl_ms` 이하)만큼 다시 시작(RECOVERY.md §4.1) | 느린 링크에서 큰 index(N=10k)의 검색·recovery replay가 lease 하나에 끝나지 않아도 진행하는 동안은 살아 있다. 진행이 멈춘 세션은 TTL 뒤 만료 |
 | stash 초과 처리 | 스펙 §13.2: 데이터를 버리지 않고 연산을 안전한 상태로 정리한 뒤 오류 | genesis에서만 오류. 검색 뒤 초과는 commit하고 checkpoint에 패딩 없이 저장(soft bound, §6.5) | read 이후 거부하면 결정적 재실행이 같은 overflow를 만나 컬렉션이 갇힘. 대가로 로컬 checkpoint 크기가 stash 크기를 드러냄 |
 | leakage sentinel | 스펙 §22: WAL·DB dump·Qdrant storage·로그·worker stderr에 평문 sentinel 0건 | `sec-service/tests/leakage.rs`: DB row 전체, `pg_dump`(`SEC_REQUIRE_PG`면 필수), 클러스터 WAL(SQL `pg_read_binary_file` 또는 데이터 디렉터리. 같은 트랜잭션의 public marker를 반드시 찾는 양성 대조가 있고, `SEC_REQUIRE_PG`면 필수), Qdrant storage 디렉터리(`SEC_REQUIRE_QDRANT`면 필수)와 projection snapshot, trace 로그, audit, OpenFHE worker stderr(keygen 출력과 pool worker 전부. `testing` 기능의 tap으로 복사) | 운영 pool은 stderr를 버린다(바이트 수만 셈). 시험의 stderr 검사는 worker가 진단 문자열 외에 평문을 쓰지 않는다는 근거다 |
-| 질의 재사용 정책 | 스펙 §12.3: 반복·적응적 질의는 별도 정책 | 서명된 CKKS 질의는 만료·filter·`with_public`에 묶이고 만료까지 request id당 한 번(인스턴스별, §4). 질의 횟수 한도 없음 | 횟수 정책은 미구현 |
+| 질의 재사용 정책 | 스펙 §12.3: 반복·적응적 질의는 별도 정책 | 서명된 CKKS 질의는 만료·filter·`with_public`에 묶이고 만료까지 request id당 한 번(DB에 예약, 인스턴스·재시작을 넘어 유효, §4). `[ckks.query_budget]`이 컬렉션당 채점 질의 수를 제한(§2.6) | 예산은 기본으로 꺼져 있다. 질의 내용에 따른 적응적 정책은 없다 |

@@ -18,7 +18,8 @@ use sec_protocol::manifest::{AuthorityRef, SecurityManifest};
 use sec_protocol::profile::{Distance, Operation, PayloadProtection, Permission, Profile};
 use sec_protocol::wire::{
     CollectionStatus, CreateCollectionRequest, ExportManifest, GetRecordsRequest, IndexedBucket,
-    PublicFilter, PublicValue, SearchQuery, SessionKind,
+    MAX_SEARCH_BATCH, PublicFilter, PublicValue, SearchBatchRequest, SearchQuery, SearchRequest,
+    SessionKind,
 };
 use sec_protocol::{ErrorCode, sha256};
 use uuid::Uuid;
@@ -653,6 +654,7 @@ fn ckks_context_scoped_to_other_tenants_is_refused() {
         Operation::Import,
         Operation::WriteRecords,
         Operation::Search,
+        Operation::SearchBatch,
     ];
     let mut scoped = cfg();
     scoped
@@ -805,6 +807,98 @@ fn record_signatures() {
             );
         }
     }
+}
+
+/// Every search of a batch passes the checks of a single search; one failure refuses the batch.
+#[test]
+fn batch_search_validates_every_search() {
+    let t = fx(Profile::TrustedCkks);
+    let batch = |searches: Vec<SearchRequest>| Command::SearchBatch {
+        collection_id: t.cid(),
+        request: SearchBatchRequest {
+            tenant_id: tenant(),
+            searches,
+        },
+    };
+    let signed = t.cipher_query(ckks_ct(64), 10, Some(3));
+    let mut plain = t.search(SearchQuery::Vector(vec![1.0, 0.0, 0.0, 1.0]));
+    plain.request_id = rid("plain-1");
+    plain.revision = Some(3);
+    match t.run(batch(vec![signed.clone(), plain.clone()])).unwrap() {
+        ExecutionPlan::SearchTrustedCkksBatch(plans) => {
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[0].request_id, signed.request_id);
+            assert_eq!(plans[1].request_id, plain.request_id);
+        }
+        other => panic!("{:?}", other.operation()),
+    }
+    let mut forged = signed.clone();
+    forged.limit += 1;
+    let mut zero = plain.clone();
+    zero.limit = 0;
+    let mut bad_filter = plain.clone();
+    bad_filter.filter = Some(kw("not_public", "x"));
+    let mut other_revision = plain.clone();
+    other_revision.revision = Some(4);
+    let mut foreign = plain.clone();
+    foreign.tenant_id = other_tenant();
+    for (name, bad, expect) in [
+        ("forged signature", forged, ErrorCode::SignatureInvalid),
+        ("limit", zero, ErrorCode::InvalidArgument),
+        (
+            "another revision",
+            other_revision,
+            ErrorCode::InvalidArgument,
+        ),
+        ("another tenant", foreign, ErrorCode::PermissionDenied),
+        (
+            "the same search twice",
+            plain.clone(),
+            ErrorCode::InvalidArgument,
+        ),
+    ] {
+        assert_eq!(
+            code(t.run(batch(vec![plain.clone(), bad]))),
+            expect,
+            "{name}"
+        );
+    }
+    let single = t.run(t.search_cmd(bad_filter.clone())).unwrap_err().code;
+    assert_eq!(code(t.run(batch(vec![bad_filter]))), single);
+    assert_eq!(code(t.run(batch(vec![]))), ErrorCode::InvalidArgument);
+    let many = (0..=MAX_SEARCH_BATCH)
+        .map(|i| {
+            let mut s = plain.clone();
+            s.request_id = rid(&format!("p-{i}"));
+            s
+        })
+        .collect();
+    assert_eq!(code(t.run(batch(many))), ErrorCode::LimitExceeded);
+}
+
+/// The export digest binds everything the request asks for.
+#[test]
+fn export_request_digest_binds_the_request() {
+    let f = fx(Profile::ManagedPayload);
+    let Command::CreateExport {
+        collection_id: c,
+        request,
+    } = f.command(Operation::CreateExport)
+    else {
+        unreachable!()
+    };
+    let digest = request.request_digest(&c);
+    assert_eq!(digest, request.clone().request_digest(&c));
+    let mut paged = request.clone();
+    paged.paged = !paged.paged;
+    let mut pinned = request.clone();
+    pinned.revision = Some(7);
+    let mut renamed = request.clone();
+    renamed.request_id = rid("another");
+    for changed in [&paged, &pinned, &renamed] {
+        assert_ne!(changed.request_digest(&c), digest);
+    }
+    assert_ne!(request.request_digest(&collection_id(0xBEEF)), digest);
 }
 
 #[test]
@@ -1325,6 +1419,7 @@ fn ids_hidden_refuses_per_record_projection() {
     // Server-side search, record reads and writes never reach a private collection.
     for op in [
         Operation::Search,
+        Operation::SearchBatch,
         Operation::GetRecords,
         Operation::WriteRecords,
     ] {

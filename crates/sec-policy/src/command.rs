@@ -9,8 +9,8 @@ use sec_protocol::request::request_digest;
 use sec_protocol::wire::{
     AbandonSessionRequest, AbortSessionRequest, AckRequest, CreateCollectionRequest,
     CreateExportRequest, DeleteRecordsRequest, GetRecordsRequest, ImportRequest,
-    OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest, SearchRequest, SessionKind,
-    StageBucketsRequest, WriteRecordsRequest,
+    OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest, SearchBatchRequest, SearchRequest,
+    SessionKind, StageBucketsRequest, WriteRecordsRequest,
 };
 use sec_protocol::{Digest32, SecError};
 
@@ -75,6 +75,11 @@ pub enum Command {
     Search {
         collection_id: CollectionId,
         request: SearchRequest,
+    },
+    /// `POST /sec/v1/collections/{collection_id}/search:batch`.
+    SearchBatch {
+        collection_id: CollectionId,
+        request: SearchBatchRequest,
     },
     /// Recommend / discover / group / MMR / fusion / matrix / facet / order-by /
     /// search-by-stored-point. `operation` must be one of [`ADVANCED_OPERATIONS`].
@@ -160,6 +165,7 @@ impl Command {
                 }
             }
             Command::Search { .. } => vec![Operation::Search],
+            Command::SearchBatch { .. } => vec![Operation::SearchBatch],
             Command::Advanced { operation, .. } => vec![*operation],
             Command::PrivateOpenSession { request, .. } => vec![match request.kind {
                 SessionKind::Genesis => Operation::PrivateBulkLoad,
@@ -204,6 +210,7 @@ impl Command {
             | Command::DeleteRecords { collection_id, .. }
             | Command::GetRecords { collection_id, .. }
             | Command::Search { collection_id, .. }
+            | Command::SearchBatch { collection_id, .. }
             | Command::Advanced { collection_id, .. }
             | Command::PrivateOpenSession { collection_id, .. }
             | Command::PrivateRead { collection_id, .. }
@@ -234,6 +241,7 @@ impl Command {
             Command::DeleteRecords { request, .. } => Some(&request.meta.tenant_id),
             Command::GetRecords { request, .. } => Some(&request.tenant_id),
             Command::Search { request, .. } => Some(&request.tenant_id),
+            Command::SearchBatch { request, .. } => Some(&request.tenant_id),
             Command::PrivateOpenSession { request, .. } => Some(&request.tenant_id),
             Command::PrivateRead { request, .. } => Some(&request.tenant_id),
             Command::PrivateStage { request, .. } => Some(&request.tenant_id),

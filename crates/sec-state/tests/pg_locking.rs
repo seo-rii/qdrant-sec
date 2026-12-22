@@ -341,6 +341,70 @@ async fn migrate_refuses_newer_schema_and_names_changed_migrations() {
     .await;
 }
 
+/// Migration 0006 on a database with history: the operation counters start at the rows that
+/// exist, exports and abandons made before it stay readable, and the quota counts them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_0006_counts_existing_operations() {
+    with_db(|b| async move {
+        let s = b.open_pg(StoreConfig::default()).await.expect("open");
+        let fx = ManagedFixture::create(&s).await;
+        for i in 0..3u64 {
+            let op = fx.put(&format!("w{i}"), None, &[("a", "x")], T0 + i);
+            ok(s.write_records(op, &fx.signer).await, "write");
+        }
+        // Back to the schema of version 5, with the rows in place.
+        let c = b.client().await.expect("client");
+        c.batch_execute(
+            "DROP TRIGGER operations_inserted ON operations;
+             DROP TRIGGER operations_deleted ON operations;
+             DROP FUNCTION operations_count_inserted();
+             DROP FUNCTION operations_count_deleted();
+             ALTER TABLE collection_heads DROP COLUMN retained_operations;
+             DROP TABLE ckks_query_usage;
+             DROP TABLE single_use_keys;
+             ALTER TABLE owner_requests DROP COLUMN revealed_windows;
+             DROP INDEX exports_request_id;
+             ALTER TABLE exports DROP CONSTRAINT exports_request_key;
+             ALTER TABLE exports DROP COLUMN request_id, DROP COLUMN request_digest,
+                 DROP COLUMN manifest_digest;
+             DELETE FROM schema_migrations WHERE version = 6;",
+        )
+        .await
+        .expect("undo 0006");
+        drop(s);
+
+        let mut cfg = StoreConfig::default();
+        cfg.quotas.max_retained_operations = Some(5);
+        let s = b.open_pg(cfg).await.expect("upgrade");
+        let counted = || async {
+            c.query_one(
+                "SELECT h.retained_operations, (SELECT count(*) FROM operations) \
+                 FROM collection_heads h",
+                &[],
+            )
+            .await
+            .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+            .expect("counter")
+        };
+        let (counter, rows) = counted().await;
+        assert_eq!(counter, rows, "backfill");
+        assert!(rows >= 3);
+        // The old rows count against the quota: only what is left of it can be written.
+        let mut accepted = 0;
+        for i in 0..5u64 {
+            let op = fx.put(&format!("n{i}"), None, &[("a", "y")], T0 + 10 + i);
+            match s.write_records(op, &fx.signer).await {
+                Ok(_) => accepted += 1,
+                Err(e) => assert_eq!(e.code, ErrorCode::BudgetExceeded),
+            }
+        }
+        assert_eq!(rows + accepted, 5);
+        let (counter, rows) = counted().await;
+        assert_eq!((counter, rows), (5, 5));
+    })
+    .await;
+}
+
 /// A session opened before migration 0005 has no `grant_expires_at_ms` (its grant carried the
 /// lease end of that time). Lease renewal pins that value before it moves the lease, so an
 /// idempotent re-open re-signs the same grant and the recorded grant digest is accepted again.

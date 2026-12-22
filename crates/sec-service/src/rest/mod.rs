@@ -41,6 +41,7 @@ pub fn router(state: S) -> Router {
         .route(routes::RECORDS_DELETE, post(h_deleterecords))
         .route(routes::RECORDS_GET, post(h_getrecords))
         .route(routes::SEARCH, post(h_search))
+        .route(routes::SEARCH_BATCH, post(h_searchbatch))
         .route(routes::EXPORTS, post(h_createexport))
         .route(routes::KEYS_ROTATE, post(h_rotatekey))
         .route(routes::PRIVATE_SESSIONS, post(h_privateopensession))
@@ -53,6 +54,8 @@ pub fn router(state: S) -> Router {
         .route(routes::OPERATION, get(h_getoperation))
         .route(routes::OPERATION_ACK, post(h_ackoperation))
         .route(routes::EXPORT, get(h_getexport))
+        .route(routes::EXPORT_PAGE, post(h_exportpage))
+        .route(routes::EXPORT_FINISH, post(h_finishexport))
         .route(routes::IMPORTS, post(h_import));
     let api = if state.config.compat.enabled {
         api.route(crate::compat::PREFIX, any(crate::compat::handle))
@@ -105,6 +108,7 @@ handlers! {
     h_deleterecords => DeleteRecords,
     h_getrecords => GetRecords,
     h_search => Search,
+    h_searchbatch => SearchBatch,
     h_createexport => CreateExport,
     h_rotatekey => RotateKey,
     h_privateopensession => PrivateOpenSession,
@@ -117,6 +121,8 @@ handlers! {
     h_getoperation => GetOperation,
     h_ackoperation => AckOperation,
     h_getexport => GetExport,
+    h_exportpage => ExportPage,
+    h_finishexport => FinishExport,
     h_import => Import,
 }
 

@@ -14,6 +14,7 @@ pub const RECORDS_WRITE: &str = "/sec/v1/collections/{collection_id}/records:wri
 pub const RECORDS_DELETE: &str = "/sec/v1/collections/{collection_id}/records:delete";
 pub const RECORDS_GET: &str = "/sec/v1/collections/{collection_id}/records:get";
 pub const SEARCH: &str = "/sec/v1/collections/{collection_id}/search";
+pub const SEARCH_BATCH: &str = "/sec/v1/collections/{collection_id}/search:batch";
 pub const EXPORTS: &str = "/sec/v1/collections/{collection_id}/exports";
 pub const KEYS_ROTATE: &str = "/sec/v1/collections/{collection_id}/keys:rotate";
 pub const PRIVATE_SESSIONS: &str = "/sec/v1/collections/{collection_id}/private/sessions";
@@ -30,6 +31,8 @@ pub const ADVANCED_QUERY: &str = "/sec/v1/collections/{collection_id}/query/{ope
 pub const OPERATION: &str = "/sec/v1/operations/{request_id}";
 pub const OPERATION_ACK: &str = "/sec/v1/operations/{request_id}/ack";
 pub const EXPORT: &str = "/sec/v1/exports/{export_id}";
+pub const EXPORT_PAGE: &str = "/sec/v1/exports/{export_id}/page";
+pub const EXPORT_FINISH: &str = "/sec/v1/exports/{export_id}/finish";
 pub const IMPORTS: &str = "/sec/v1/imports";
 
 /// Every template, for route tests.
@@ -43,6 +46,7 @@ pub const ALL: &[&str] = &[
     RECORDS_DELETE,
     RECORDS_GET,
     SEARCH,
+    SEARCH_BATCH,
     EXPORTS,
     KEYS_ROTATE,
     PRIVATE_SESSIONS,
@@ -55,6 +59,8 @@ pub const ALL: &[&str] = &[
     OPERATION,
     OPERATION_ACK,
     EXPORT,
+    EXPORT_PAGE,
+    EXPORT_FINISH,
     IMPORTS,
 ];
 

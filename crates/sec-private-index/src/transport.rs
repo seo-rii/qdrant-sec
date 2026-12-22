@@ -46,7 +46,7 @@ pub trait PrivateTransport: Send + Sync {
 
     /// `POST .../private/abandon`: owner-signed resolution of the unresolved operation(s) at
     /// the head without a commit. Each signed request executes once; the response lists the
-    /// windows the abandoned operations revealed (empty on an exact retry).
+    /// windows the abandoned operations revealed (the same ones on an exact retry).
     async fn abandon(
         &self,
         req: &AbandonSessionRequest,

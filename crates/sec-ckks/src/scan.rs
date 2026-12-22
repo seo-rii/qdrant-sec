@@ -153,6 +153,71 @@ pub fn score_to_f32(score: f64) -> Result<f32, SecError> {
     Ok(v)
 }
 
+/// One query of a [`multi_scan_top_k`].
+#[derive(Clone, Copy)]
+pub struct ScanQuery<'a> {
+    /// `operation_id` of the query's evaluation plans.
+    pub plan: &'a ScanPlan,
+    pub query_ct: &'a [u8],
+    pub k: usize,
+}
+
+impl fmt::Debug for ScanQuery<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanQuery")
+            .field("plan", self.plan)
+            .field("k", &self.k)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A record and the queries of the scan it is a candidate of (one flag per query).
+#[derive(Debug, Clone)]
+pub struct SelectedRecord {
+    pub record: SourceRecord,
+    pub queries: Vec<bool>,
+}
+
+/// Records of one pinned revision for several queries at once: every record any of them
+/// selects, read once.
+#[async_trait]
+pub trait MultiRecordSource: Send {
+    fn revision(&self) -> u64;
+
+    /// Like [`RecordSource::next_batch`].
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<SelectedRecord>, SecError>;
+
+    /// Like [`RecordSource::finish`].
+    async fn finish(&mut self) -> Result<(), SecError>;
+}
+
+/// A [`RecordSource`] whose records are candidates of one query.
+struct Single<'a, S: ?Sized>(&'a mut S);
+
+#[async_trait]
+impl<S: RecordSource + ?Sized> MultiRecordSource for Single<'_, S> {
+    fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<SelectedRecord>, SecError> {
+        Ok(self
+            .0
+            .next_batch(max)
+            .await?
+            .into_iter()
+            .map(|record| SelectedRecord {
+                record,
+                queries: vec![true],
+            })
+            .collect())
+    }
+
+    async fn finish(&mut self) -> Result<(), SecError> {
+        self.0.finish().await
+    }
+}
+
 /// Scores every record of `source` against `query_ct` and returns the exact top `k`.
 pub async fn full_scan_top_k<S, B>(
     source: &mut S,
@@ -166,22 +231,54 @@ where
     S: RecordSource + ?Sized,
     B: CkksBackend + ?Sized,
 {
-    if k == 0 {
+    let query = ScanQuery { plan, query_ct, k };
+    let mut out = multi_scan_top_k(&mut Single(source), backend, &[query], batch_size).await?;
+    out.pop().ok_or_else(SecError::internal)
+}
+
+/// Scores the records of one pass over `source` against every query: for each, the exact top
+/// `k` of the records selected for it, in the order of `queries`. Every evaluation is one
+/// query against its candidates of one batch, under that query's own plan, so an answer does
+/// not depend on which queries share the scan.
+pub async fn multi_scan_top_k<S, B>(
+    source: &mut S,
+    backend: &B,
+    queries: &[ScanQuery<'_>],
+    batch_size: usize,
+) -> Result<Vec<ScanOutcome>, SecError>
+where
+    S: MultiRecordSource + ?Sized,
+    B: CkksBackend + ?Sized,
+{
+    if queries.is_empty() {
+        return Err(SecError::invalid("a scan needs at least one query"));
+    }
+    if queries.iter().any(|q| q.k == 0) {
         return Err(SecError::invalid("top-k limit must be positive"));
     }
     if batch_size == 0 || batch_size > MAX_BATCH as usize {
         return Err(SecError::invalid("ckks scan batch size out of range"));
     }
-    if source.revision() != plan.revision {
+    if queries.iter().any(|q| q.plan.revision != source.revision()) {
         return Err(SecError::new(
             ErrorCode::StaleRevision,
             "record source is not pinned to the plan revision",
         ));
     }
-    let mut top: TopK<LogicalId> = TopK::new(k);
+    struct State {
+        top: TopK<LogicalId>,
+        scanned: u64,
+        batches: u64,
+    }
+    let mut states: Vec<State> = queries
+        .iter()
+        .map(|q| State {
+            top: TopK::new(q.k),
+            scanned: 0,
+            batches: 0,
+        })
+        .collect();
     let mut seen: HashSet<LogicalId> = HashSet::new();
-    let mut scanned: u64 = 0;
-    let mut batches: u64 = 0;
     loop {
         let batch = source.next_batch(batch_size).await?;
         if batch.is_empty() {
@@ -194,55 +291,72 @@ where
             ));
         }
         for r in &batch {
-            if !seen.insert(r.logical_id.clone()) {
+            if r.queries.len() != queries.len() {
+                return Err(SecError::internal());
+            }
+            if !seen.insert(r.record.logical_id.clone()) {
                 return Err(SecError::new(
                     ErrorCode::IntegrityViolation,
                     "record source returned a logical id twice",
                 ));
             }
         }
-        let eval = plan.eval_plan(query_ct, batch.len() as u32);
-        let scores = {
-            let cts: Vec<&[u8]> = batch.iter().map(|r| r.ciphertext.as_slice()).collect();
-            backend.score_batch(&eval, query_ct, &cts).await?
-        };
-        let n = batch.len() as u64;
-        if scores.len() != batch.len() {
-            return Err(SecError::new(
-                ErrorCode::Internal,
-                "backend returned a wrong number of scores",
-            ));
-        }
-        for (r, s) in batch.into_iter().zip(scores) {
-            top.push(Scored {
-                id: r.logical_id,
-                score: s,
-            })
-            .map_err(|_| {
-                SecError::new(
+        for (i, (q, state)) in queries.iter().zip(&mut states).enumerate() {
+            let candidates: Vec<&SourceRecord> = batch
+                .iter()
+                .filter(|r| r.queries[i])
+                .map(|r| &r.record)
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let eval = q.plan.eval_plan(q.query_ct, candidates.len() as u32);
+            let cts: Vec<&[u8]> = candidates.iter().map(|r| r.ciphertext.as_slice()).collect();
+            let scores = backend.score_batch(&eval, q.query_ct, &cts).await?;
+            if scores.len() != candidates.len() {
+                return Err(SecError::new(
                     ErrorCode::Internal,
-                    "ckks evaluation produced a non-finite score",
-                )
-            })?;
+                    "backend returned a wrong number of scores",
+                ));
+            }
+            state.scanned += candidates.len() as u64;
+            state.batches += 1;
+            for (r, s) in candidates.into_iter().zip(scores) {
+                state
+                    .top
+                    .push(Scored {
+                        id: r.logical_id.clone(),
+                        score: s,
+                    })
+                    .map_err(|_| {
+                        SecError::new(
+                            ErrorCode::Internal,
+                            "ckks evaluation produced a non-finite score",
+                        )
+                    })?;
+            }
         }
-        scanned += n;
-        batches += 1;
     }
     // A scan whose lease expired must not produce a successful result (spec §12.4).
     source.finish().await?;
-    Ok(ScanOutcome {
-        hits: top
-            .into_sorted_vec()
-            .into_iter()
-            .map(|s| ScanHit {
-                logical_id: s.id,
-                score: s.score,
-            })
-            .collect(),
-        scanned,
-        batches,
-        revision: plan.revision,
-    })
+    Ok(queries
+        .iter()
+        .zip(states)
+        .map(|(q, s)| ScanOutcome {
+            hits: s
+                .top
+                .into_sorted_vec()
+                .into_iter()
+                .map(|h| ScanHit {
+                    logical_id: h.id,
+                    score: h.score,
+                })
+                .collect(),
+            scanned: s.scanned,
+            batches: s.batches,
+            revision: q.plan.revision,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -359,6 +473,148 @@ mod tests {
                 .code,
             ErrorCode::ContextMismatch
         );
+    }
+
+    /// A source for several queries: records with one candidate flag per query.
+    struct FlagSource {
+        inner: VecSource,
+        flags: fn(&LogicalId) -> Vec<bool>,
+        lease_expired: bool,
+    }
+
+    #[async_trait]
+    impl MultiRecordSource for FlagSource {
+        fn revision(&self) -> u64 {
+            RecordSource::revision(&self.inner)
+        }
+        async fn next_batch(&mut self, max: usize) -> Result<Vec<SelectedRecord>, SecError> {
+            let batch = RecordSource::next_batch(&mut self.inner, max).await?;
+            Ok(batch
+                .into_iter()
+                .map(|record| SelectedRecord {
+                    queries: (self.flags)(&record.logical_id),
+                    record,
+                })
+                .collect())
+        }
+        async fn finish(&mut self) -> Result<(), SecError> {
+            if self.lease_expired {
+                return Err(SecError::new(ErrorCode::LeaseFenced, "lease expired"));
+            }
+            Ok(())
+        }
+    }
+
+    fn even(id: &LogicalId) -> bool {
+        id.as_str().ends_with(['0', '2', '4', '6', '8'])
+    }
+
+    /// Every query of a shared scan gets exactly the answer of a scan of its own, whatever the
+    /// batch size: the filter, the limit and the counters of one never reach another.
+    #[tokio::test]
+    async fn shared_scan_answers_like_single_scans() {
+        let b = FakeBackend::new(8);
+        let up = encode_fake_ciphertext(&[1.0, 0.0]);
+        let down = encode_fake_ciphertext(&[-1.0, 0.0]);
+        let plan = plan_for(&b, 3);
+        let scores = [0.1, 0.8, 0.2, -0.7, 0.8, 0.3, -0.9, 0.4, 0.5];
+        // Query 0: every record; 1: even ids, opposite direction; 2: nothing; 3: even ids.
+        let flags: fn(&LogicalId) -> Vec<bool> = |id| vec![true, even(id), false, even(id)];
+        let queries = [(&up, 4), (&down, 2), (&up, 5), (&up, 1)];
+        for batch in [1, 2, 4, 9, 64] {
+            let mut src = FlagSource {
+                inner: VecSource::new(3, corpus(&scores)),
+                flags,
+                lease_expired: false,
+            };
+            let shared: Vec<ScanQuery<'_>> = queries
+                .iter()
+                .map(|(ct, k)| ScanQuery {
+                    plan: &plan,
+                    query_ct: ct,
+                    k: *k,
+                })
+                .collect();
+            let out = multi_scan_top_k(&mut src, &b, &shared, batch)
+                .await
+                .unwrap();
+            assert_eq!(out.len(), queries.len());
+            for (i, (ct, k)) in queries.iter().enumerate() {
+                let own: Vec<SourceRecord> = corpus(&scores)
+                    .into_iter()
+                    .filter(|r| flags(&r.logical_id)[i])
+                    .collect();
+                let selected = own.len() as u64;
+                let mut single = VecSource::new(3, own);
+                let want = full_scan_top_k(&mut single, &b, &plan, ct, *k, 64)
+                    .await
+                    .unwrap();
+                assert_eq!(out[i].hits, want.hits, "query {i}, batch {batch}");
+                assert_eq!(out[i].scanned, selected, "query {i}, batch {batch}");
+                assert_eq!(out[i].revision, 3);
+            }
+            assert!(out[2].hits.is_empty() && out[2].batches == 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_scan_rejects_bad_arguments_and_sources() {
+        let b = FakeBackend::new(8);
+        let ct = encode_fake_ciphertext(&[1.0, 0.0]);
+        let plan = plan_for(&b, 3);
+        let old = plan_for(&b, 2);
+        let query = |plan, k| ScanQuery {
+            plan,
+            query_ct: &ct,
+            k,
+        };
+        let source = |records: Vec<SourceRecord>, lease_expired| FlagSource {
+            inner: VecSource::new(3, records),
+            flags: |_| vec![true, true],
+            lease_expired,
+        };
+        let twice = [corpus(&[0.1]), corpus(&[0.2])].concat();
+        for (queries, records, lease_expired, code) in [
+            (vec![], corpus(&[0.1]), false, ErrorCode::InvalidArgument),
+            (
+                vec![query(&plan, 1), query(&plan, 0)],
+                corpus(&[0.1]),
+                false,
+                ErrorCode::InvalidArgument,
+            ),
+            // One query planned for another revision than the source is pinned to.
+            (
+                vec![query(&plan, 1), query(&old, 1)],
+                corpus(&[0.1]),
+                false,
+                ErrorCode::StaleRevision,
+            ),
+            // The source flags two queries, the scan has one.
+            (
+                vec![query(&plan, 1)],
+                corpus(&[0.1]),
+                false,
+                ErrorCode::Internal,
+            ),
+            (
+                vec![query(&plan, 1), query(&plan, 1)],
+                twice,
+                false,
+                ErrorCode::IntegrityViolation,
+            ),
+            (
+                vec![query(&plan, 1), query(&plan, 1)],
+                corpus(&[0.1]),
+                true,
+                ErrorCode::LeaseFenced,
+            ),
+        ] {
+            let mut src = source(records, lease_expired);
+            let e = multi_scan_top_k(&mut src, &b, &queries, 4)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, code, "{e:?}");
+        }
     }
 
     #[tokio::test]

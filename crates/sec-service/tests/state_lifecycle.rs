@@ -74,6 +74,7 @@ async fn interrupted_rotation_resumes_with_the_same_request_id() {
     }
     let clock = h.state.clock.clone();
     let corrupt = |content, req: &str, revision| WriteOp {
+        nonce: None,
         tenant_id: t.clone(),
         collection_id: c,
         request_id: RequestId::new(req).expect("id"),

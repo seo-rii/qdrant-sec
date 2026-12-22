@@ -48,4 +48,10 @@ service SecService {
   rpc GetExport(JsonRequest) returns (JsonResponse);
   rpc RotateKey(JsonRequest) returns (JsonResponse);
   rpc GetCkksPublic(JsonRequest) returns (JsonResponse);
+  // path: {collection_id}; several trusted_ckks searches over one pinned revision.
+  rpc SearchBatch(JsonRequest) returns (JsonResponse);
+  // path: {export_id}; next items of a paged export.
+  rpc GetExportPage(JsonRequest) returns (JsonResponse);
+  // path: {export_id}; ends a paged export.
+  rpc FinishExport(JsonRequest) returns (JsonResponse);
 }

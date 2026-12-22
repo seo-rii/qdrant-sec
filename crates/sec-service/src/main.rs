@@ -257,12 +257,13 @@ async fn main() -> ExitCode {
             };
             let addr = cfg.listen.rest;
             let grpc_addr = cfg.listen.grpc;
+            let metrics_addr = cfg.listen.metrics;
             let grace = std::time::Duration::from_millis(cfg.listen.shutdown_grace_ms);
             let state = match ServiceBuilder::new(cfg).build().await {
                 Ok(s) => s,
                 Err(e) => return fail(e),
             };
-            // One shutdown signal for both listeners; a listener that fails stops the other.
+            // One shutdown signal for all listeners; a listener that fails stops the others.
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let stop_tx = Arc::new(stop_tx);
             let on_signal = stop_tx.clone();
@@ -286,6 +287,17 @@ async fn main() -> ExitCode {
                 let _ = rest_stop.send(true);
                 r.map_err(|_| "cannot serve the REST listener")
             };
+            let metrics_state = state.clone();
+            let metrics_rx = stop_rx.clone();
+            let metrics_stop = stop_tx.clone();
+            let metrics = async move {
+                let Some(m) = metrics_addr else {
+                    return Ok(());
+                };
+                let r = sec_service::metrics::serve(metrics_state, m, wait(metrics_rx)).await;
+                let _ = metrics_stop.send(true);
+                r.map_err(|_| "cannot serve the metrics listener")
+            };
             let grpc_state = state.clone();
             let grpc = async move {
                 let Some(g) = grpc_addr else {
@@ -298,13 +310,13 @@ async fn main() -> ExitCode {
             // After a stop request the listeners drain in-flight requests for at most
             // `listen.shutdown_grace_ms`; whatever is still running then is abandoned.
             let mut drain_rx = stop_rx_for_drain;
-            let both = async { tokio::join!(rest, grpc) };
+            let both = async { tokio::join!(rest, grpc, metrics) };
             let deadline = async move {
                 let _ = drain_rx.wait_for(|v| *v).await;
                 tokio::time::sleep(grace).await;
             };
             let result = tokio::select! {
-                (a, b) = both => a.and(b),
+                (a, b, c) = both => a.and(b).and(c),
                 () = deadline => {
                     tracing::warn!("drain deadline passed; abandoning in-flight requests");
                     Ok(())

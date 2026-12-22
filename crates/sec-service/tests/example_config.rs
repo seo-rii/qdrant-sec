@@ -17,6 +17,7 @@ fn example_config_parses_and_validates() {
     assert!(!c.dev_mode, "the example is a production configuration");
     assert!(c.nonce_floor_path.is_some());
     assert!(c.listen.grpc.is_some());
+    assert!(c.listen.metrics.is_some_and(|a| a.ip().is_loopback()));
 
     assert_eq!(c.database.backend, DatabaseBackend::Postgres);
     assert!(c.database.password_file.is_some());
@@ -94,6 +95,7 @@ fn example_config_lists_every_setting() {
             "ckks",
             "auth",
             "limits",
+            "quotas",
             "audit",
             "policy",
             "projector",
@@ -106,7 +108,10 @@ fn example_config_lists_every_setting() {
         got.sort();
         assert_eq!(got, sorted(want), "{path:?}");
     };
-    check(&["listen"], vec!["rest", "grpc", "shutdown_grace_ms"]);
+    check(
+        &["listen"],
+        vec!["rest", "grpc", "metrics", "shutdown_grace_ms"],
+    );
     check(
         &["database"],
         vec![
@@ -161,9 +166,11 @@ fn example_config_lists_every_setting() {
             "open_files",
             "allow_fake",
             "scan_lease_ttl_ms",
+            "query_budget",
             "contexts",
         ],
     );
+    check(&["ckks", "query_budget"], vec!["max_queries", "window_ms"]);
     let mut ctx: Vec<String> = v["ckks"]["contexts"].as_array().unwrap()[0]
         .as_table()
         .unwrap()
@@ -197,6 +204,14 @@ fn example_config_lists_every_setting() {
             "body_read_timeout_ms",
             "request_timeout_ms",
             "grpc_max_concurrent_streams",
+        ],
+    );
+    check(
+        &["quotas"],
+        vec![
+            "max_collections_per_tenant",
+            "max_retained_operations_per_tenant",
+            "max_concurrent_exports_per_tenant",
         ],
     );
     check(&["audit"], vec!["path", "on_failure"]);

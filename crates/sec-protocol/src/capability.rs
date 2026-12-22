@@ -75,7 +75,7 @@ pub const fn support(profile: Profile, op: Operation) -> Support {
             P::PrivateAnnIdsVisible | P::PrivateAnnIdsHidden => {
                 yes("blocks new sessions and pins a revision; owner keeps the matching checkpoint")
             }
-            _ => yes("pins a revision; ciphertext only"),
+            _ => yes("pins a revision; ciphertext only; whole or in pages"),
         },
         O::Import => match profile {
             P::PrivateAnnIdsVisible | P::PrivateAnnIdsHidden => {
@@ -114,6 +114,17 @@ pub const fn support(profile: Profile, op: Operation) -> Support {
             P::TrustedCkks => yes_c(
                 Consistency::Authoritative,
                 "full scan of a pinned revision; scores visible to the trusted worker",
+            ),
+            P::ClientCkksStorage => no(OPAQUE),
+            P::PrivateAnnIdsVisible | P::PrivateAnnIdsHidden => no(PRIVATE_ONLY_SESSION),
+        },
+        O::SearchBatch => match profile {
+            P::ManagedPayload => no(
+                "send one search per query: eventual searches of the projection share no snapshot",
+            ),
+            P::TrustedCkks => yes_c(
+                Consistency::Authoritative,
+                "one scan of one pinned revision for up to 32 queries; each query is authorized, single-use and answered like a single search",
             ),
             P::ClientCkksStorage => no(OPAQUE),
             P::PrivateAnnIdsVisible | P::PrivateAnnIdsHidden => no(PRIVATE_ONLY_SESSION),
@@ -163,6 +174,7 @@ pub const fn permissions(op: Operation) -> &'static [Permission] {
         | O::GetOperation
         | O::AckOperation
         | O::Search
+        | O::SearchBatch
         | O::SearchByStoredPoint
         | O::Recommend
         | O::Discover
@@ -196,6 +208,7 @@ pub const fn permission(op: Operation) -> Option<Permission> {
         O::WriteRecords | O::DeleteRecords | O::PrivateBulkLoad => Some(Permission::WriteData),
         O::GetRecords => Some(Permission::ReadCiphertext),
         O::Search
+        | O::SearchBatch
         | O::SearchByStoredPoint
         | O::Recommend
         | O::Discover

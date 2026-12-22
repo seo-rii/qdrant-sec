@@ -444,6 +444,61 @@ async fn sentinels_never_leave_the_sealed_paths() {
         )
         .await;
     assert_clean("export", exp.to_string().as_bytes(), &patterns);
+    // The same with an export read in pages, and with several searches in one scan.
+    let mut page = h
+        .ok(
+            &coll_path(&managed, "/exports"),
+            TOK_ADMIN,
+            &serde_json::json!({"request_id": "lexp-p", "tenant_id": TENANT_A, "paged": true}),
+        )
+        .await;
+    assert_clean("export page", page.to_string().as_bytes(), &patterns);
+    let eid = page["manifest"]["manifest"]["export_id"].clone();
+    let eid = eid.as_str().expect("export id");
+    assert!(!page["next"].is_null(), "the export has records");
+    while !page["next"].is_null() {
+        page = h
+            .ok(
+                &sec_protocol::routes::path(
+                    sec_protocol::routes::EXPORT_PAGE,
+                    &[("export_id", eid)],
+                ),
+                TOK_ADMIN,
+                &serde_json::json!({
+                    "tenant_id": TENANT_A,
+                    "collection_id": mm.collection_id,
+                    "cursor": page["next"],
+                }),
+            )
+            .await;
+        assert_clean("export page", page.to_string().as_bytes(), &patterns);
+    }
+    let batch = h
+        .ok(
+            &coll_path(&trusted, "/search:batch"),
+            TOK_READER,
+            &serde_json::json!({"tenant_id": TENANT_A, "searches": [
+                search(TENANT_A, "lb1", SearchQuery::Vector(TRUSTED_VECTOR.to_vec()), 1),
+                search(TENANT_A, "lb2", SearchQuery::Vector(vec![0.0, 0.0, 1.0, 1.0]), 1),
+            ]}),
+        )
+        .await;
+    assert_eq!(batch["results"][0]["hits"][0]["logical_id"], "leak-t");
+    assert_clean("batch search", batch.to_string().as_bytes(), &patterns);
+    // The metrics name operations and results: no tenant, collection, record or subject.
+    let metrics = sec_service::metrics::render(&h.state).await;
+    assert!(metrics.contains("operation=\"search_batch\",result=\"OK\""));
+    assert_clean("metrics", metrics.as_bytes(), &patterns);
+    for name in [
+        TENANT_A,
+        "leak-",
+        public_marker.as_str(),
+        &mm.collection_id.to_string(),
+        &tm.collection_id.to_string(),
+        "admin-a",
+    ] {
+        assert!(!metrics.contains(name), "metrics name {name}");
+    }
 
     // Database: every row of every table as JSON, plus pg_dump.
     if let Some(pg) = &h.pg {

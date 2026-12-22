@@ -336,6 +336,33 @@ impl PgStore {
         })
     }
 
+    /// Whether a new operation of `t` fits its quota (`TenantQuotas::max_retained_operations`).
+    /// Read on its own, outside the serializable transaction of the operation: counting there
+    /// would make every write of the tenant conflict with every other. The outer error is a
+    /// store failure; the inner one is the quota's refusal, applied by the caller only if the
+    /// request turns out to be new.
+    async fn operation_quota(&self, t: &TenantId) -> StoreResult<StoreResult<()>> {
+        let Some(max) = self.cfg.quotas.max_retained_operations else {
+            return Ok(Ok(()));
+        };
+        let held: i64 = self
+            .client()
+            .await?
+            .query_one(
+                "SELECT coalesce(sum(retained_operations), 0)::bigint FROM collection_heads \
+                 WHERE tenant_id = $1",
+                &[&t.as_str()],
+            )
+            .await
+            .map_err(db_error)?
+            .get(0);
+        Ok(logic::check_quota(
+            u(held)?,
+            Some(max),
+            logic::OPERATION_QUOTA,
+        ))
+    }
+
     async fn backoff(&self, attempt: u32) {
         let jitter = u64::from(Uuid::new_v4().as_bytes()[0] % 8);
         let ms = (1u64 << attempt.min(6)) + jitter;
@@ -1550,15 +1577,38 @@ async fn abandon_request_id_taken(
     .is_some())
 }
 
-/// Record a consumed owner key (an existing row for the same digest is kept).
+/// Windows a consumed abandon revealed (empty for one consumed before migration 0006).
+async fn load_abandon_windows(
+    tx: &Tx<'_>,
+    t: &TenantId,
+    c: &CollectionId,
+    digest: &Digest32,
+) -> TxResult<Vec<RecordedWindow>> {
+    let r = opt_row(
+        tx,
+        "SELECT revealed_windows FROM owner_requests WHERE tenant_id = $1 \
+         AND collection_id = $2 AND request_digest = $3",
+        &[&t.as_str(), &c.0, &digest.0.to_vec()],
+    )
+    .await?;
+    match r.and_then(|r| r.get::<_, Option<serde_json::Value>>(0)) {
+        Some(v) => Ok(codec::from_json(v)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Record a consumed owner key (an existing row for the same digest is kept). `revealed`:
+/// the windows an abandon revealed.
 async fn insert_owner_request(
     tx: &Tx<'_>,
     t: &TenantId,
     c: &CollectionId,
     r: &OwnerRequest,
     rec: &logic::OwnerRecord,
+    revealed: Option<&Vec<RecordedWindow>>,
     now: u64,
 ) -> TxResult<()> {
+    let revealed = revealed.map(codec::to_json).transpose()?;
     let (purpose, sid) = match &rec.use_ {
         logic::OwnerUse::Open(s) => ("open", Some(s.0)),
         logic::OwnerUse::Abandon => ("abandon", None),
@@ -1566,8 +1616,8 @@ async fn insert_owner_request(
     exec(
         tx,
         "INSERT INTO owner_requests (tenant_id, collection_id, request_digest, purpose, \
-           request_id, session_id, valid_until_ms, created_at_ms) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+           request_id, session_id, valid_until_ms, created_at_ms, revealed_windows) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (tenant_id, collection_id, request_digest) DO NOTHING",
         &[
             &t.as_str(),
@@ -1578,6 +1628,7 @@ async fn insert_owner_request(
             &sid,
             &to_i64(r.valid_until_ms)?,
             &to_i64(now)?,
+            &revealed,
         ],
     )
     .await?;
@@ -1701,7 +1752,7 @@ async fn load_gens(
 
 /// Tables purged with a deleted collection, children before their parents. `collections` and
 /// `collection_heads` stay as the tombstone.
-const PURGE_TABLES: [&str; 13] = [
+const PURGE_TABLES: [&str; 15] = [
     "record_owner_marks",
     "read_windows",
     "staged_buckets",
@@ -1714,6 +1765,8 @@ const PURGE_TABLES: [&str; 13] = [
     "read_leases",
     "exports",
     "owner_requests",
+    "single_use_keys",
+    "ckks_query_usage",
     "projection_generations",
 ];
 
@@ -1842,13 +1895,18 @@ async fn load_export(
     let r = opt_row(
         tx,
         "SELECT status, data_generation, access_revision, root_set, checkpoint_commitment, \
-           lease_id, freezes_sessions, created_at_ms \
+           lease_id, freezes_sessions, created_at_ms, request_id, request_digest, \
+           manifest_digest \
          FROM exports WHERE tenant_id = $1 AND collection_id = $2 AND export_id = $3",
         &[&t.as_str(), &c.0, &id.0],
     )
     .await?
     .ok_or_else(|| err::not_found("export not found"))?;
     let root_set: Vec<RootEntry> = codec::from_json(r.get(3))?;
+    let request = match (r.get::<_, Option<String>>(8), opt_digest(r.get(9))?) {
+        (Some(id), Some(d)) => Some((RequestId::new(id).map_err(|_| SecError::internal())?, d)),
+        _ => None,
+    };
     Ok(ExportPin {
         export_id: *id,
         tenant_id: t.clone(),
@@ -1863,7 +1921,64 @@ async fn load_export(
         freezes_sessions: r.get(6),
         status: ExportStatus::parse(r.get(0)).ok_or_else(SecError::internal)?,
         created_at_ms: u(r.get(7))?,
+        request,
+        manifest_digest: opt_digest(r.get(10))?,
     })
+}
+
+/// Exports of `t` being produced under a live lease.
+async fn producing_exports(tx: &Tx<'_>, t: &TenantId, now: u64) -> TxResult<u64> {
+    let r = opt_row(
+        tx,
+        "SELECT count(*) FROM exports e JOIN read_leases l ON l.tenant_id = e.tenant_id \
+           AND l.collection_id = e.collection_id AND l.lease_id = e.lease_id \
+         WHERE e.tenant_id = $1 AND e.status = 'producing' AND NOT l.released \
+           AND l.expires_at_ms > $2",
+        &[&t.as_str(), &to_i64(now)?],
+    )
+    .await?;
+    Ok(u(r.map_or(0, |r| r.get(0)))?)
+}
+
+/// Consume a single-use key (`logic::check_single_use`): both stores accept it once until its
+/// window ends. A concurrent use of the same key waits on the primary key and then sees this
+/// one.
+async fn consume_single_use(
+    tx: &Tx<'_>,
+    t: &TenantId,
+    c: &CollectionId,
+    kind: SingleUseKind,
+    k: &SingleUseKey,
+    same_ok: bool,
+    now: u64,
+) -> TxResult<()> {
+    let stored = opt_row(
+        tx,
+        "SELECT request_digest, valid_until_ms FROM single_use_keys WHERE tenant_id = $1 \
+         AND collection_id = $2 AND kind = $3 AND key = $4 FOR UPDATE",
+        &[&t.as_str(), &c.0, &kind.as_str(), &k.key],
+    )
+    .await?
+    .map(|r| Ok::<_, SecError>((codec::digest_from(&r.get::<_, Vec<u8>>(0))?, u(r.get(1))?)))
+    .transpose()?;
+    logic::check_single_use(stored, k, same_ok, now)?;
+    exec(
+        tx,
+        "INSERT INTO single_use_keys (tenant_id, collection_id, kind, key, request_digest, \
+           valid_until_ms) VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (tenant_id, collection_id, kind, key) DO UPDATE SET \
+           request_digest = EXCLUDED.request_digest, valid_until_ms = EXCLUDED.valid_until_ms",
+        &[
+            &t.as_str(),
+            &c.0,
+            &kind.as_str(),
+            &k.key,
+            &k.digest.0.to_vec(),
+            &to_i64(k.valid_until_ms)?,
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1900,6 +2015,20 @@ impl StateStore for PgStore {
             .is_some()
             {
                 return Err(TxErr::Sec(err::exists("collection id is already in use")));
+            }
+            if self.cfg.quotas.max_collections.is_some() {
+                let held = opt_row(
+                    &tx,
+                    "SELECT count(*) FROM collections WHERE tenant_id = $1 \
+                     AND purged_at_ms IS NULL",
+                    &[&t.as_str()],
+                )
+                .await?;
+                logic::check_quota(
+                    u(held.map_or(0, |r| r.get(0)))?,
+                    self.cfg.quotas.max_collections,
+                    logic::COLLECTION_QUOTA,
+                )?;
             }
             let origin = input.origin_request_id.as_ref().map(|r| r.as_str());
             exec(
@@ -2148,6 +2277,7 @@ impl StateStore for PgStore {
                 _ => None,
             })
             .collect();
+        let quota = self.operation_quota(t).await?;
         in_tx!(self, |tx| {
             let mut c = load_coll(&tx, t, cid, true).await?;
             let existing = load_op(&tx, t, cid, &op.request_id).await?;
@@ -2158,7 +2288,12 @@ impl StateStore for PgStore {
                 }
                 Existing::None => {}
             }
+            quota.clone()?;
             let plan = logic::plan_write(&c, &op, signer)?;
+            if let Some(n) = &op.nonce {
+                consume_single_use(&tx, t, cid, SingleUseKind::RequestNonce, n, true, op.now_ms)
+                    .await?;
+            }
             if !versioned.is_empty() {
                 let marks = rows(
                     &tx,
@@ -2216,6 +2351,49 @@ impl StateStore for PgStore {
                 .await?;
             }
             Ok(plan.receipt)
+        })
+    }
+
+    async fn reserve_queries(&self, input: ReserveQueriesInput) -> StoreResult<()> {
+        let t = &input.tenant_id;
+        let cid = &input.collection_id;
+        in_tx!(self, |tx| {
+            load_coll(&tx, t, cid, false).await?.not_deleted()?;
+            if let Some(b) = &input.budget {
+                let usage = opt_row(
+                    &tx,
+                    "SELECT window_start_ms, used FROM ckks_query_usage WHERE tenant_id = $1 \
+                     AND collection_id = $2 FOR UPDATE",
+                    &[&t.as_str(), &cid.0],
+                )
+                .await?
+                .map(|r| Ok::<_, SecError>((u(r.get(0))?, u(r.get(1))?)))
+                .transpose()?;
+                let (start, used) =
+                    logic::plan_query_charge(usage, input.queries, b, input.now_ms)?;
+                exec(
+                    &tx,
+                    "INSERT INTO ckks_query_usage (tenant_id, collection_id, window_start_ms, \
+                       used) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (tenant_id, collection_id) DO UPDATE SET \
+                       window_start_ms = EXCLUDED.window_start_ms, used = EXCLUDED.used",
+                    &[&t.as_str(), &cid.0, &to_i64(start)?, &to_i64(used)?],
+                )
+                .await?;
+            }
+            for k in &input.signed {
+                consume_single_use(
+                    &tx,
+                    t,
+                    cid,
+                    SingleUseKind::CkksQuery,
+                    k,
+                    false,
+                    input.now_ms,
+                )
+                .await?;
+            }
+            Ok(())
         })
     }
 
@@ -2562,6 +2740,7 @@ impl StateStore for PgStore {
         let t = &input.tenant_id;
         let cid = &input.collection_id;
         self.expire_coll(t, cid, input.now_ms).await?;
+        let quota = self.operation_quota(t).await?;
         in_tx!(self, |tx| {
             let mut c = load_coll(&tx, t, cid, true).await?;
             let (group, prepared) = match &input.kind {
@@ -2592,13 +2771,16 @@ impl StateStore for PgStore {
                 prepared,
                 &self.cfg,
             )?;
+            if !plan.existing && logic::open_counts_against_quota(&input.kind) {
+                quota.clone()?;
+            }
             if let (Some(r), Some(request_id)) = (&input.owner_request, &input.request_id) {
                 let rec = logic::OwnerRecord {
                     use_: logic::OwnerUse::Open(plan.session.session_id),
                     request_id: request_id.clone(),
                     valid_until_ms: r.valid_until_ms,
                 };
-                insert_owner_request(&tx, t, cid, r, &rec, input.now_ms).await?;
+                insert_owner_request(&tx, t, cid, r, &rec, None, input.now_ms).await?;
             }
             if plan.existing {
                 return Ok(plan.grant);
@@ -3343,7 +3525,8 @@ impl StateStore for PgStore {
                 return Ok(AbandonOutcome {
                     abandoned: 0,
                     status: c.status,
-                    revealed: Vec::new(),
+                    revealed: load_abandon_windows(&tx, t, cid, &input.owner_request.digest)
+                        .await?,
                 });
             }
             let all = load_sessions(&tx, t, cid, "s.status IN ('open', 'expired')", &[]).await?;
@@ -3354,7 +3537,16 @@ impl StateStore for PgStore {
                 request_id: input.request_id.clone(),
                 valid_until_ms: input.owner_request.valid_until_ms,
             };
-            insert_owner_request(&tx, t, cid, &input.owner_request, &rec, input.now_ms).await?;
+            insert_owner_request(
+                &tx,
+                t,
+                cid,
+                &input.owner_request,
+                &rec,
+                Some(&revealed),
+                input.now_ms,
+            )
+            .await?;
             for id in &ids {
                 exec(
                     &tx,
@@ -3625,9 +3817,19 @@ impl StateStore for PgStore {
                     &[&tn, cid, &cutoff, &page],
                 )
                 .await?;
+                let single_use_keys = exec(
+                    &tx,
+                    "DELETE FROM single_use_keys WHERE tenant_id = $1 AND collection_id = $2 \
+                     AND ctid IN (SELECT ctid FROM single_use_keys \
+                       WHERE tenant_id = $1 AND collection_id = $2 AND valid_until_ms <= $3 \
+                       LIMIT $4)",
+                    &[&tn, cid, &cutoff, &page],
+                )
+                .await?;
                 let mut report = HistoryGcReport {
                     leases,
                     owner_requests,
+                    single_use_keys,
                     ..HistoryGcReport::default()
                 };
                 // Roots of groups no recovery open can name any more, whose members all
@@ -3731,6 +3933,7 @@ impl StateStore for PgStore {
                 more = more
                     || full(report.leases)
                     || full(report.owner_requests)
+                    || full(report.single_use_keys)
                     || full(report.operations)
                     || full(report.exports)
                     || full(report.projection_generations);
@@ -3738,6 +3941,7 @@ impl StateStore for PgStore {
             })?;
             total.leases += r.leases;
             total.owner_requests += r.owner_requests;
+            total.single_use_keys += r.single_use_keys;
             total.sessions += r.sessions;
             total.operations += r.operations;
             total.exports += r.exports;
@@ -3767,7 +3971,31 @@ impl StateStore for PgStore {
         self.expire_coll(t, cid, input.now_ms).await?;
         in_tx!(self, |tx| {
             let mut c = load_coll(&tx, t, cid, true).await?;
-            if opt_row(
+            let earlier = match &input.request {
+                Some(k) => {
+                    let id = opt_row(
+                        &tx,
+                        "SELECT export_id FROM exports WHERE tenant_id = $1 \
+                         AND collection_id = $2 AND request_id = $3",
+                        &[&t.as_str(), &cid.0, &k.request_id.as_str()],
+                    )
+                    .await?
+                    .map(|r| ExportId(r.get(0)));
+                    match id {
+                        Some(id) => Some((k, load_export(&tx, t, cid, &c, &id).await?)),
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some((k, p)) = &earlier {
+                c.not_deleted()?;
+                let lease = load_lease(&tx, t, cid, p.lease_id, true).await?;
+                match logic::plan_export_retry(p, lease.as_ref(), k, input.now_ms)? {
+                    logic::ExportRetry::Join => return Ok(p.clone()),
+                    logic::ExportRetry::Again => {}
+                }
+            } else if opt_row(
                 &tx,
                 "SELECT 1 FROM exports WHERE tenant_id = $1 AND collection_id = $2 \
                  AND export_id = $3",
@@ -3778,16 +4006,40 @@ impl StateStore for PgStore {
             {
                 return Err(TxErr::Sec(err::exists("export already exists")));
             }
+            if self.cfg.quotas.max_concurrent_exports.is_some() {
+                logic::check_quota(
+                    producing_exports(&tx, t, input.now_ms).await?,
+                    self.cfg.quotas.max_concurrent_exports,
+                    logic::EXPORT_QUOTA,
+                )?;
+            }
             let open = open_exists(&tx, t, cid).await?;
             let has_unresolved = !unresolved(&tx, t, cid).await?.is_empty();
-            let (pin, lease) = logic::plan_export(&c, &input, open, has_unresolved, &self.cfg)?;
+            let (pin, lease) = match &earlier {
+                Some((_, p)) => {
+                    logic::plan_export_again(&c, &input, p, open, has_unresolved, &self.cfg)?
+                }
+                None => logic::plan_export(&c, &input, open, has_unresolved, &self.cfg)?,
+            };
+            if let Some((_, p)) = &earlier {
+                exec(
+                    &tx,
+                    "DELETE FROM read_leases WHERE tenant_id = $1 AND collection_id = $2 \
+                     AND lease_id = $3",
+                    &[&t.as_str(), &cid.0, &p.lease_id],
+                )
+                .await?;
+            }
             insert_lease(&tx, &lease).await?;
             exec(
                 &tx,
                 "INSERT INTO exports (tenant_id, collection_id, export_id, status, \
                    data_generation, access_revision, root_set, checkpoint_commitment, lease_id, \
-                   freezes_sessions, created_at_ms) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                   freezes_sessions, created_at_ms, request_id, request_digest, manifest_digest) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                 ON CONFLICT (tenant_id, collection_id, export_id) DO UPDATE SET \
+                   status = EXCLUDED.status, lease_id = EXCLUDED.lease_id, \
+                   finished_at_ms = NULL",
                 &[
                     &t.as_str(),
                     &cid.0,
@@ -3800,6 +4052,9 @@ impl StateStore for PgStore {
                     &pin.lease_id,
                     &pin.freezes_sessions,
                     &to_i64(pin.created_at_ms)?,
+                    &pin.request.as_ref().map(|(r, _)| r.as_str()),
+                    &pin.request.as_ref().map(|(_, d)| d.0.to_vec()),
+                    &pin.manifest_digest.map(|d| d.0.to_vec()),
                 ],
             )
             .await?;

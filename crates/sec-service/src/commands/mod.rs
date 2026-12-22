@@ -31,11 +31,13 @@ use sec_protocol::manifest::Limits;
 use sec_protocol::profile::{Distance, Operation, Profile};
 use sec_protocol::request::OperationView;
 use sec_protocol::wire::{
-    CapabilitiesResponse, CollectionView, ExportResponse, GetRecordsResponse, SearchResponse,
-    WriteResponse,
+    CapabilitiesResponse, CollectionView, ExportPageRequest, ExportPageResponse, ExportResponse,
+    FinishExportRequest, GetRecordsResponse, SearchBatchResponse, SearchResponse, WriteResponse,
 };
 use sec_protocol::{Digest32, ErrorCode, SecError};
 use serde::Serialize;
+
+use sec_state::ExportRequestKey;
 
 use crate::app::AppState;
 use crate::audit::PendingAudit;
@@ -61,6 +63,16 @@ pub enum Command {
         collection_id: CollectionId,
         export_id: ExportId,
     },
+    /// `POST /sec/v1/exports/{export_id}/page`.
+    ExportPage {
+        export_id: ExportId,
+        request: ExportPageRequest,
+    },
+    /// `POST /sec/v1/exports/{export_id}/finish`.
+    FinishExport {
+        export_id: ExportId,
+        request: FinishExportRequest,
+    },
     /// Everything validated by `sec_policy::validate`.
     Policy(sec_policy::Command),
 }
@@ -72,6 +84,8 @@ impl Command {
             Command::Capabilities => "capabilities",
             Command::CkksPublic { .. } => "ckks_public",
             Command::GetExport { .. } => "get_export",
+            Command::ExportPage { .. } => "export_page",
+            Command::FinishExport { .. } => "finish_export",
             Command::Policy(c) => c.operation().as_str(),
         }
     }
@@ -100,8 +114,10 @@ pub enum CommandOutput {
     Write(WriteResponse),
     Records(GetRecordsResponse),
     Search(SearchResponse),
+    SearchBatch(SearchBatchResponse),
     Operation(OperationView),
     Export(ExportResponse),
+    ExportPage(ExportPageResponse),
     ExportStatus(ExportStatusView),
     Import(ImportView),
     RotateKey(RotateKeyView),
@@ -194,6 +210,8 @@ async fn run(x: &mut Exec<'_>, command: Command) -> Result<CommandOutput, SecErr
             collection_id,
             export_id,
         } => export::get_export(x, collection_id, export_id).await,
+        Command::ExportPage { export_id, request } => export::page(x, export_id, request).await,
+        Command::FinishExport { export_id, request } => export::finish(x, export_id, request).await,
         Command::Policy(cmd) => run_policy(x, cmd).await,
     }
 }
@@ -346,14 +364,8 @@ async fn run_policy(x: &mut Exec<'_>, cmd: sec_policy::Command) -> Result<Comman
     }
     let nonce = request_nonce(&cmd);
     if let (Some((coll, nonce, expires)), Some(Ok((_, digest)))) = (nonce, cmd.idempotency_key()) {
-        let key = crate::app::ReplayKey::Nonce(x.principal.tenant_id.clone(), coll, nonce);
-        // Bounded by the policy's request lifetime check (validate refuses later expiries).
-        let until = expires
-            .min(
-                x.now_ms
-                    .saturating_add(x.state.config.policy.max_request_ttl_ms),
-            )
-            .saturating_add(x.state.config.policy.max_clock_skew_ms);
+        let key = crate::app::NonceKey(x.principal.tenant_id.clone(), coll, nonce);
+        let until = nonce_retention(x, expires);
         let cfg = x.state.policy_config(x.now_ms);
         // The nonce is reserved only for a request that passed scope, permission, existence
         // and lifetime validation: a refused request never occupies a cache slot.
@@ -362,7 +374,7 @@ async fn run_policy(x: &mut Exec<'_>, cmd: sec_policy::Command) -> Result<Comman
             .replay
             .lock()
             .map_err(|_| SecError::internal())?
-            .reserve(key, digest, until, x.now_ms, true)?;
+            .reserve(key, digest, until, x.now_ms)?;
         let out = dispatch(x, plan, ctx.as_ref(), resume_import).await?;
         check_response_size(&out, ctx.as_ref())?;
         return Ok(out);
@@ -385,6 +397,7 @@ fn check_response_size(
         out,
         CommandOutput::Records(_)
             | CommandOutput::Search(_)
+            | CommandOutput::SearchBatch(_)
             | CommandOutput::Export(_)
             | CommandOutput::ReadWindow(_)
     );
@@ -422,6 +435,15 @@ impl std::io::Write for ByteCounter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Until when the nonce of a request that expires at `expires_ms` must be remembered. Bounded
+/// by the policy's request lifetime check (`validate` refuses later expiries).
+pub(super) fn nonce_retention(x: &Exec<'_>, expires_ms: u64) -> u64 {
+    let policy = &x.state.config.policy;
+    expires_ms
+        .min(x.now_ms.saturating_add(policy.max_request_ttl_ms))
+        .saturating_add(policy.max_clock_skew_ms)
 }
 
 fn request_nonce(cmd: &sec_policy::Command) -> Option<(CollectionId, [u8; 16], u64)> {
@@ -507,6 +529,7 @@ async fn dispatch(
         } => records::get(x, need()?, ids, revision, decrypt).await,
         ExecutionPlan::SearchManaged(p) => search::managed(x, need()?, p).await,
         ExecutionPlan::SearchTrustedCkks(p) => search::trusted(x, need()?, p).await,
+        ExecutionPlan::SearchTrustedCkksBatch(p) => search::trusted_batch(x, need()?, p).await,
         p @ (ExecutionPlan::PrivateOpen(_)
         | ExecutionPlan::PrivateRead(_)
         | ExecutionPlan::PrivateStage(_)
@@ -537,10 +560,19 @@ async fn dispatch(
         }
         ExecutionPlan::CreateExport {
             collection_id: _,
-            request_id: _,
+            request_id,
+            request_digest,
             revision,
+            paged,
             content,
-        } => export::create(x, need()?, revision, content).await,
+        } => {
+            let request = ExportRequestKey {
+                request_id,
+                request_digest,
+                join: paged,
+            };
+            export::create(x, need()?, request, revision, content).await
+        }
         ExecutionPlan::Import(p) => export::import(x, p, resume_import).await,
         ExecutionPlan::RotateWrappingKey {
             collection_id: _,

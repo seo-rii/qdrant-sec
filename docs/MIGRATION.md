@@ -154,7 +154,7 @@ qdrant-sec-migrate check-certificate --certificate cert.json --owner-key owner-s
 
 ## 4. 제한
 
-- export paging이 없으므로 큰 목적지의 검증·export는 응답 한도에 걸릴 수 있다(SECURITY_MODEL §9).
+- 큰 목적지의 export는 한 응답 한도에 걸리므로 paged export(SDK `export_all`)로 받는다(RECOVERY §10).
 - private 재구축은 새 키·새 배치로 만들어지므로 원본과 같은 ORAM 상태가 아니다. 인증서는 계보를 묶을 뿐이다.
 - client·private 경로의 평문은 owner 주장(`owner_attested_plaintext`)이다. 레거시 client 키로 복호해 비교하는 경로는
   없다(§2.5).

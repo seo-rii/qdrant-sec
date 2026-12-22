@@ -289,6 +289,7 @@ impl ManagedFixture {
             })
             .collect();
         WriteOp {
+            nonce: None,
             tenant_id: self.tenant.clone(),
             collection_id: self.collection,
             request_id: rid(request),

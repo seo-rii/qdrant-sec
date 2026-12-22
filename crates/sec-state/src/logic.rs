@@ -1002,8 +1002,8 @@ pub(crate) fn check_open_replay(
 }
 
 /// Outcome of looking up a signed abandon: `true` for an exact retry (answered with
-/// `abandoned = 0`, nothing changes); `REPLAY_CONFLICT` when its request id was used by
-/// another signed abandon.
+/// `abandoned = 0` and the windows revealed originally, nothing changes); `REPLAY_CONFLICT`
+/// when its request id was used by another signed abandon.
 pub(crate) fn check_abandon_replay(
     consumed: Option<&OwnerRecord>,
     request_id_taken: bool,
@@ -1017,6 +1017,75 @@ pub(crate) fn check_abandon_replay(
         )),
         None => Ok(false),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-use keys, query budget and tenant quotas
+// ---------------------------------------------------------------------------------------------
+
+/// Largest single-use key (the `single_use_keys.key` bound).
+const MAX_SINGLE_USE_KEY: usize = 256;
+
+/// Whether `key` may be consumed, given the row stored under it (its digest and acceptance
+/// end). A stored key is free again once its own window ended: the authorization it belonged to
+/// is refused as expired by then. `same_ok`: the same digest again is accepted (a request
+/// nonce, whose exact retries the operations table has already answered).
+pub(crate) fn check_single_use(
+    stored: Option<(Digest32, u64)>,
+    key: &SingleUseKey,
+    same_ok: bool,
+    now_ms: u64,
+) -> StoreResult<()> {
+    if key.key.is_empty() || key.key.len() > MAX_SINGLE_USE_KEY {
+        return Err(SecError::invalid("single-use key out of range"));
+    }
+    match stored {
+        Some((d, until)) if now_ms < until && !(same_ok && d == key.digest) => {
+            Err(err::replay("single-use request key was already used"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The query window after charging `queries`: `(window start, used)`. Fixed windows; a clock
+/// behind the stored window start keeps charging that window.
+pub(crate) fn plan_query_charge(
+    usage: Option<(u64, u64)>,
+    queries: u32,
+    budget: &QueryBudget,
+    now_ms: u64,
+) -> StoreResult<(u64, u64)> {
+    if budget.window_ms == 0 {
+        return Err(SecError::invalid("query budget window must be positive"));
+    }
+    let (start, used) = match usage {
+        Some((start, used)) if now_ms < start.saturating_add(budget.window_ms) => (start, used),
+        _ => (now_ms, 0),
+    };
+    let used = used.saturating_add(u64::from(queries));
+    if used > budget.max_queries {
+        return Err(err::budget(
+            "the collection's CKKS query budget is exhausted",
+        ));
+    }
+    Ok((start, used))
+}
+
+/// A tenant quota: `count` existing entries and one more must fit under `max`.
+pub(crate) fn check_quota(count: u64, max: Option<u64>, what: &'static str) -> StoreResult<()> {
+    match max {
+        Some(m) if count >= m => Err(err::budget(what)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) const COLLECTION_QUOTA: &str = "tenant collection quota is exhausted";
+pub(crate) const OPERATION_QUOTA: &str = "tenant quota of retained operations is exhausted";
+pub(crate) const EXPORT_QUOTA: &str = "tenant quota of concurrent exports is exhausted";
+
+/// Session opens subject to the operation quota: a recovery must always be able to finish.
+pub(crate) fn open_counts_against_quota(kind: &SessionKind) -> bool {
+    !matches!(kind, SessionKind::Recovery { .. })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1991,6 +2060,69 @@ pub(crate) fn plan_renew(
 // Exports
 // ---------------------------------------------------------------------------------------------
 
+/// What an export request with an idempotency key does, given the export stored under its
+/// request id and that export's lease.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportRetry {
+    /// Still being produced: answer with it.
+    Join,
+    /// Finished, or its producer is gone: pin it again ([`plan_export_again`]).
+    Again,
+}
+
+pub(crate) fn plan_export_retry(
+    existing: &ExportPin,
+    lease: Option<&ReadLease>,
+    key: &ExportRequestKey,
+    now_ms: u64,
+) -> StoreResult<ExportRetry> {
+    if existing.request.as_ref().map(|(_, d)| d) != Some(&key.request_digest) {
+        return Err(err::replay("request id reused with a different request"));
+    }
+    if export_freeze_is_stale(Some(existing), lease, now_ms) {
+        return Ok(ExportRetry::Again);
+    }
+    if key.join {
+        Ok(ExportRetry::Join)
+    } else {
+        Err(err::pending("the export is still being produced"))
+    }
+}
+
+/// Pin `existing` again for an exact retry: same id, creation time, revision and roots, so the
+/// retry is answered with the same content. `StaleRevision` when that is no longer possible.
+pub(crate) fn plan_export_again(
+    c: &CollState,
+    input: &CreateExportInput,
+    existing: &ExportPin,
+    open_exists: bool,
+    has_unresolved: bool,
+    cfg: &StoreConfig,
+) -> StoreResult<(ExportPin, ReadLease)> {
+    let input = CreateExportInput {
+        export_id: existing.export_id,
+        data_generation: Some(existing.data_generation),
+        ..input.clone()
+    };
+    let (pin, lease) = plan_export(c, &input, open_exists, has_unresolved, cfg)?;
+    if pin.access_revision != existing.access_revision
+        || pin.root_set != existing.root_set
+        || pin.checkpoint_commitment != existing.checkpoint_commitment
+        || pin.manifest_digest != existing.manifest_digest
+    {
+        return Err(err::stale(
+            "the collection has moved past this export; request a new one",
+        ));
+    }
+    Ok((
+        ExportPin {
+            created_at_ms: existing.created_at_ms,
+            ..pin
+        },
+        lease,
+    ))
+}
+
 pub(crate) fn plan_export(
     c: &CollState,
     input: &CreateExportInput,
@@ -2051,6 +2183,11 @@ pub(crate) fn plan_export(
         freezes_sessions: freezes,
         status: ExportStatus::Producing,
         created_at_ms: input.now_ms,
+        request: input
+            .request
+            .as_ref()
+            .map(|r| (r.request_id.clone(), r.request_digest)),
+        manifest_digest: Some(c.manifest_digest),
     };
     Ok((pin, lease))
 }

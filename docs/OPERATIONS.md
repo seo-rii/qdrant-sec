@@ -162,11 +162,39 @@ DB와 floor를 같은 VM·볼륨 snapshot으로 함께 되돌리는 복원은 �
 | 감사 로그 | `audit.path`의 JSON-lines. 요청별 결과(비밀 값 없음) |
 | 경보 후보 | `/readyz` 503, `managed_writes: false`, 오류 로그 `nonce floor`·`state store clock ahead of the database clock`, 반복되는 CKKS worker kill·timeout |
 
-Prometheus 등 metrics endpoint(`/metrics`)는 **구현되지 않았다**. 지금은 `/readyz`와 로그로 감시한다.
+### Prometheus 메트릭
+
+`listen.metrics = "127.0.0.1:9090"`을 주면 별도 리스너가 `GET /metrics`(text format 0.0.4)만 제공한다. 기본은 꺼짐이다.
+인증이 없으므로 loopback이나 감시 전용 주소에 둔다. tenant·subject·collection·id label은 없다.
+
+| 메트릭 | 내용 |
+| --- | --- |
+| `qdrant_sec_requests_total{operation,result}` | 감사 로그와 같은 연산·결과(`OK` 또는 오류 코드)별 요청 수. 인증 실패는 `operation="authenticate"` |
+| `qdrant_sec_request_duration_seconds` | 연산별 소요 시간 histogram. 감사 로그와 같은 굵은 구간(10ms·100ms·1s·10s)이고 `_sum`은 없다 |
+| `qdrant_sec_admission_refusals_total{limit}` | 동시성 한도(`global`, `tenant`)로 본문을 읽기 전에 거부한 요청. 위 표에는 들어가지 않는다 |
+| `qdrant_sec_requests_in_flight`, `qdrant_sec_requests_limit` | 사용 중인 전역 permit과 `limits.global_concurrency` |
+| `qdrant_sec_ready`, `qdrant_sec_component_up{component}` | `/readyz`와 같은 값(1초 캐시 공유). `component`는 `database`·`qdrant`·`ckks`·`managed_writes`·`audit` |
+| `qdrant_sec_audit_events_lost_total` | 감사 파일에 쓰지 못한 이벤트(또는 묶음) 수 |
+| `qdrant_sec_build_info{version}` | 실행 중인 버전 |
+
+경보 예: `qdrant_sec_ready == 0`, `qdrant_sec_component_up{component="managed_writes"} == 0`,
+`increase(qdrant_sec_audit_events_lost_total[5m]) > 0`, `rate(qdrant_sec_requests_total{result="UNAVAILABLE"}[5m]) > 0`.
+Counter는 인스턴스별이고 재시작하면 0부터다. projection 지연은 메트릭이 아니다.
+
+## 8.1 할당량과 질의 예산
+
+| 설정 | 기본 | 넘으면 |
+| --- | --- | --- |
+| `quotas.max_collections_per_tenant` | 10000 | `create_collection`·`import`가 `BUDGET_EXCEEDED`. 삭제한 collection은 행이 정리될 때까지(`sessions.history_retention_ms`) 센다 |
+| `quotas.max_retained_operations_per_tenant` | 0(무제한) | 새 쓰기·세션이 `BUDGET_EXCEEDED`. commit된 private 검색의 기록은 collection과 수명이 같으므로 값을 줄 때는 collection 교체 계획이 필요하다 |
+| `quotas.max_concurrent_exports_per_tenant` | 8 | `create_export`가 `BUDGET_EXCEEDED`. 진행 중인 export가 끝나거나 만료되면 풀린다 |
+| `ckks.query_budget` | 없음 | `trusted_ckks` 검색이 창이 끝날 때까지 `BUDGET_EXCEEDED`(SECURITY_MODEL §2.6) |
+
+모두 DB에서 검사하므로 모든 인스턴스에 같은 값을 둔다. import와 키 회전은 할당량에서 멈출 수 있으며 같은 요청을 다시 보내면 이어진다.
 
 ## 9. 알려진 한계
 
-- metrics endpoint가 없다(§8).
+- projection 지연 메트릭이 없다(§8).
 - CKKS worker는 서비스와 같은 uid로 실행된다(§1).
 - 다른 호스트 사이의 nonce floor 공유가 없다(§7).
 - 컨테이너 이미지는 lock의 base image toolchain(g++ 13.3.0, cmake 3.28.3)에서만 기준 worker digest를 재현한다.

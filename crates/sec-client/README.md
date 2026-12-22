@@ -18,6 +18,8 @@
 | `records` | managed / trusted 평문 레코드, 소유자 서명 CKKS 레코드(`signed_ckks_record`, `client_ckks_storage`는 owner record version 필수: 서명 v2), 삭제 요청. `OwnerKeys::ckks_query`로 trusted_ckks 암호문 질의 서명. `get_records`·export 응답의 owner 서명을 다시 검증 |
 | `ClientCkksContext`, `LocalCkksEncryptor` | `ClientCkksContext`는 owner가 비밀 키를 가진 클라이언트 CKKS context의 공개 재료(profile·context·공개 키)와 digest. `ManifestBuilder::client_ckks_storage(owner, &ctx)`가 이것으로 매니페스트를 만든다. `LocalCkksEncryptor`는 로컬 OpenFHE 워커로 클라이언트 측 암호화. 서비스가 제공한 공개 자료(`ContextOrigin::ServiceContext`)로 만든 encryptor는 trusted_ckks용이며 `client_ckks_storage` 레코드에는 `CONTEXT_MISMATCH`(시험용 `allow_service_context_for_storage()`만 예외) |
 | `RecordFreshness` | `client_ckks_storage`의 owner 쪽 freshness 기준점(`SecClientBuilder::record_freshness`, 키 파일 옆 `0600` JSON). 논리 ID별 최고 owner version과 삭제를 기록하고 최신 revision 읽기에서 rollback·부활·다른 매니페스트를 `INTEGRITY_VIOLATION`으로 거부(명시적 `revision` 읽기에는 매니페스트 고정만 적용). 숨김·누락과 기준점이 보지 못한 상태는 탐지하지 않음(`docs/SECURITY_MODEL.md` §2.3) |
+| `HeadFreshness` | 비-private 컬렉션 상태의 freshness 기준점(`SecClientBuilder::head_freshness`, `0600` JSON). 본 것보다 오래된 revision·매니페스트, 삭제한 컬렉션의 재등장, 키 회전이 아닌 매니페스트 교체를 `INTEGRITY_VIOLATION`으로 거부. 공지된 복원 뒤에는 `forget`(`docs/SECURITY_MODEL.md` §4) |
+| `export_all`, `paged_export` → `PagedExport` | 큰 컬렉션의 export를 쪽으로 읽고, 항목 수와 content digest가 서명된 매니페스트와 같을 때만 완료. 끊긴 export는 같은 요청으로 이어 간다 |
 | `SecClientBuilder::owner_key` | `client_ckks_storage` 읽기에서 서비스가 준 매니페스트가 고정한 owner 키로 서명되어야 받아들인다(`SEC_OWNER_KEY`). 고정하지 않으면 레코드는 서비스가 준 매니페스트의 owner 키로 검증되므로 운영자가 바꾼 매니페스트를 막지 못한다 |
 | `views` | 서비스와 공유하는 응답 DTO(`sec_protocol::views` 재노출) |
 | `private::HttpPrivateTransport` | `sec-private-index`의 `PrivateTransport`를 private REST 라우트 위에 구현 |

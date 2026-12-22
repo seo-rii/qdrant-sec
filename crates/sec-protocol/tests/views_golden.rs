@@ -102,7 +102,7 @@ fn response_views_are_pinned() {
 /// The route templates the service mounts and the SDK calls are one table.
 #[test]
 fn route_templates_are_pinned() {
-    assert_eq!(routes::ALL.len(), 22);
+    assert_eq!(routes::ALL.len(), 25);
     assert_eq!(
         routes::path(
             routes::RECORDS_GET,

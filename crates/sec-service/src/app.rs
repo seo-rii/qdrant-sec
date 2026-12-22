@@ -25,29 +25,23 @@ use crate::keyring::{Keyring, ManagedSealer};
 use crate::nonce_floor::NonceFloor;
 use crate::signer::Authority;
 
-/// Single-use keys of the process: request nonces of record writes and deletes, and
-/// owner-signed CKKS query authorizations.
+/// `(tenant, collection, request nonce)` of a write/delete (spec §11).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum ReplayKey {
-    /// `(tenant, collection, request nonce)` of a write/delete (spec §11).
-    Nonce(TenantId, CollectionId, [u8; 16]),
-    /// `(tenant, collection, request id)` of an owner-signed CKKS query.
-    CkksQuery(TenantId, CollectionId, sec_protocol::ids::RequestId),
-}
+pub(crate) struct NonceKey(pub TenantId, pub CollectionId, pub [u8; 16]);
 
-/// Seen single-use keys: `key -> (request digest, retain until)`.
+/// Request nonces seen by this process: `key -> (request digest, retain until)`.
 ///
-/// Spec §11 makes the request nonce single-use within the request lifetime. Exact retries of
-/// writes are resolved by the durable operations table before this cache is consulted; the
-/// cache rejects a *different* request reusing a nonce, and any second use of a signed CKKS
-/// query before it expires. A key is reserved under the lock before the request executes, so
-/// concurrent duplicates cannot both pass. Expired entries are purged in expiry order
-/// (`O(log n)` each); the cache holds at most `limits.max_replay_entries` keys and refuses new
-/// ones with `UNAVAILABLE` when full. It is process-local (not durable across restarts or
-/// replicas): SECURITY_MODEL §4.
+/// Spec §11 makes the request nonce single-use within the request lifetime. The authoritative
+/// record is the state store's: a write consumes its nonce in its own transaction, on every
+/// instance and across restarts. This cache is the first line in front of it. It refuses a
+/// *different* request reusing a nonce before any payload is sealed or encrypted, and holds
+/// the nonce of a request that failed before its transaction as well. Exact retries are
+/// resolved by the durable operations table before the cache is consulted. Expired entries are
+/// purged in expiry order (`O(log n)` each); the cache holds at most
+/// `limits.max_replay_entries` keys and refuses new ones with `UNAVAILABLE` when full.
 pub(crate) struct ReplayCache {
-    seen: HashMap<ReplayKey, (Digest32, u64)>,
-    by_expiry: std::collections::BTreeSet<(u64, ReplayKey)>,
+    seen: HashMap<NonceKey, (Digest32, u64)>,
+    by_expiry: std::collections::BTreeSet<(u64, NonceKey)>,
     /// Keys held per tenant (each tenant is bounded by `max_per_tenant`).
     per_tenant: HashMap<TenantId, usize>,
     max_entries: usize,
@@ -58,14 +52,6 @@ impl Default for ReplayCache {
     fn default() -> Self {
         let max = crate::config::default_max_replay_entries();
         ReplayCache::new(max, max - max / 4)
-    }
-}
-
-impl ReplayKey {
-    fn tenant(&self) -> &TenantId {
-        match self {
-            ReplayKey::Nonce(t, _, _) | ReplayKey::CkksQuery(t, _, _) => t,
-        }
     }
 }
 
@@ -99,25 +85,24 @@ impl ReplayCache {
             };
             if self.seen.get(&key).is_some_and(|(_, u)| *u <= now_ms) {
                 self.seen.remove(&key);
-                self.forget_tenant_entry(key.tenant());
+                self.forget_tenant_entry(&key.0);
             }
         }
     }
 
     /// Reserve `key` for `digest` until `until_ms`. A key held by another digest is
-    /// `REPLAY_CONFLICT`; the same digest again is accepted when `allow_same` (exact retries of
-    /// idempotent writes), otherwise it is a replay too.
+    /// `REPLAY_CONFLICT`; the same digest again is accepted (exact retries of idempotent
+    /// writes).
     pub(crate) fn reserve(
         &mut self,
-        key: ReplayKey,
+        key: NonceKey,
         digest: Digest32,
         until_ms: u64,
         now_ms: u64,
-        allow_same: bool,
     ) -> Result<(), SecError> {
         self.purge(now_ms);
         if let Some((d, until)) = self.seen.get(&key).copied() {
-            if d != digest || !allow_same {
+            if d != digest {
                 return Err(SecError::new(
                     ErrorCode::ReplayConflict,
                     "single-use request key was already used",
@@ -131,14 +116,14 @@ impl ReplayCache {
             return Ok(());
         }
         if self.seen.len() >= self.max_entries
-            || self.per_tenant.get(key.tenant()).copied().unwrap_or(0) >= self.max_per_tenant
+            || self.per_tenant.get(&key.0).copied().unwrap_or(0) >= self.max_per_tenant
         {
             return Err(SecError::new(
                 ErrorCode::Unavailable,
                 "replay cache is full; retry later",
             ));
         }
-        *self.per_tenant.entry(key.tenant().clone()).or_insert(0) += 1;
+        *self.per_tenant.entry(key.0.clone()).or_insert(0) += 1;
         self.by_expiry.insert((until_ms, key.clone()));
         self.seen.insert(key, (digest, until_ms));
         Ok(())
@@ -154,12 +139,12 @@ impl ReplayCache {
 mod replay_tests {
     use super::*;
 
-    fn key(n: u8) -> ReplayKey {
+    fn key(n: u8) -> NonceKey {
         tkey("t", n)
     }
 
-    fn tkey(tenant: &str, n: u8) -> ReplayKey {
-        ReplayKey::Nonce(
+    fn tkey(tenant: &str, n: u8) -> NonceKey {
+        NonceKey(
             TenantId::new(tenant).unwrap(),
             CollectionId::new_random(),
             [n; 16],
@@ -172,16 +157,16 @@ mod replay_tests {
         let mut c = ReplayCache::new(10, 3);
         let d = sec_protocol::sha256(b"1");
         for n in 0..3 {
-            c.reserve(tkey("b", n), d, 100, 0, true).unwrap();
+            c.reserve(tkey("b", n), d, 100, 0).unwrap();
         }
         assert_eq!(
-            c.reserve(tkey("b", 9), d, 100, 0, true).unwrap_err().code,
+            c.reserve(tkey("b", 9), d, 100, 0).unwrap_err().code,
             ErrorCode::Unavailable
         );
         for n in 0..3 {
-            c.reserve(tkey("a", n), d, 100, 0, true).unwrap();
+            c.reserve(tkey("a", n), d, 100, 0).unwrap();
         }
-        c.reserve(tkey("b", 9), d, 300, 101, true).unwrap();
+        c.reserve(tkey("b", 9), d, 300, 101).unwrap();
         assert_eq!(c.per_tenant.get(&TenantId::new("b").unwrap()), Some(&1));
     }
 
@@ -191,27 +176,23 @@ mod replay_tests {
         let d1 = sec_protocol::sha256(b"1");
         let d2 = sec_protocol::sha256(b"2");
         let k = key(1);
-        c.reserve(k.clone(), d1, 100, 0, true).unwrap();
-        c.reserve(k.clone(), d1, 100, 1, true).unwrap();
+        c.reserve(k.clone(), d1, 100, 0).unwrap();
+        c.reserve(k.clone(), d1, 100, 1).unwrap();
         assert_eq!(
-            c.reserve(k.clone(), d2, 100, 1, true).unwrap_err().code,
+            c.reserve(k.clone(), d2, 100, 1).unwrap_err().code,
             ErrorCode::ReplayConflict
         );
+        c.reserve(key(2), d1, 50, 1).unwrap();
+        c.reserve(key(3), d1, 200, 1).unwrap();
         assert_eq!(
-            c.reserve(k.clone(), d1, 100, 1, false).unwrap_err().code,
-            ErrorCode::ReplayConflict
-        );
-        c.reserve(key(2), d1, 50, 1, true).unwrap();
-        c.reserve(key(3), d1, 200, 1, true).unwrap();
-        assert_eq!(
-            c.reserve(key(4), d1, 200, 1, true).unwrap_err().code,
+            c.reserve(key(4), d1, 200, 1).unwrap_err().code,
             ErrorCode::Unavailable,
             "full"
         );
         // key(2) expires first and frees a slot; key(1) is still held.
-        c.reserve(key(4), d1, 200, 60, true).unwrap();
+        c.reserve(key(4), d1, 200, 60).unwrap();
         assert_eq!(c.len(), 3);
-        c.reserve(k.clone(), d2, 300, 150, true).unwrap();
+        c.reserve(k.clone(), d2, 300, 150).unwrap();
     }
 }
 
@@ -226,6 +207,8 @@ pub struct AppState {
     pub qdrant: Option<ProjectionBuilder>,
     pub tokens: TokenTable,
     pub audit: AuditLog,
+    /// Counters of [`crate::metrics`] (shared with `audit`, which counts requests).
+    pub metrics: Arc<crate::metrics::Metrics>,
     pub clock: Clock,
     /// Wakes the projector after a managed write.
     pub projector_wake: Arc<Notify>,
@@ -278,10 +261,10 @@ impl AppState {
 
     /// Take a global concurrency permit, or `UNAVAILABLE` at once when none is free.
     pub fn admit_global(&self) -> Result<OwnedSemaphorePermit, SecError> {
-        self.concurrency
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| unavailable_at_limit())
+        self.concurrency.clone().try_acquire_owned().map_err(|_| {
+            self.metrics.refused_global();
+            unavailable_at_limit()
+        })
     }
 
     /// Take the principal's tenant permit (after authentication), or `UNAVAILABLE` at once
@@ -293,6 +276,7 @@ impl AppState {
             SecError::internal()
         })?;
         sem.clone().try_acquire_owned().map_err(|_| {
+            self.metrics.refused_tenant();
             SecError::new(ErrorCode::Unavailable, "tenant is at its concurrency limit")
         })
     }
@@ -702,6 +686,7 @@ impl ServiceBuilder {
             ckks: Arc::new(ckks),
             qdrant,
             tokens,
+            metrics: audit.metrics().clone(),
             audit,
             clock: self.clock,
             projector_wake: Arc::new(Notify::new()),
@@ -736,6 +721,7 @@ impl ServiceBuilder {
 fn store_config(config: &Config) -> StoreConfig {
     StoreConfig {
         max_clock_ahead_ms: Some(config.policy.max_clock_skew_ms),
+        quotas: config.quotas.tenant_quotas(),
         ..StoreConfig::default()
     }
 }

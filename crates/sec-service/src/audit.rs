@@ -24,6 +24,7 @@ use sec_protocol::{ErrorCode, SecError};
 use serde::Serialize;
 
 use crate::config::{AuditFailurePolicy, ConfigResult, cfg_err};
+use crate::metrics::Metrics;
 
 /// Lines that may wait for the writer thread before events are counted as lost.
 pub const AUDIT_QUEUE_CAPACITY: usize = 8192;
@@ -76,6 +77,7 @@ struct Writer {
 
 /// Append-only JSON-lines audit log (optional file) mirrored to `tracing`.
 pub struct AuditLog {
+    metrics: Arc<Metrics>,
     writer: Mutex<Option<Writer>>,
     shared: Arc<Shared>,
     policy: AuditFailurePolicy,
@@ -106,6 +108,7 @@ fn write_batch(f: &mut std::fs::File, first: Vec<u8>, rx: &Receiver<Vec<u8>>) ->
 impl AuditLog {
     pub fn disabled() -> AuditLog {
         AuditLog {
+            metrics: Arc::default(),
             writer: Mutex::new(None),
             shared: Arc::new(Shared {
                 failed: AtomicBool::new(false),
@@ -150,6 +153,7 @@ impl AuditLog {
             })
             .map_err(|_| cfg_err("cannot start the audit writer"))?;
         Ok(AuditLog {
+            metrics: Arc::default(),
             writer: Mutex::new(Some(Writer { tx, thread })),
             shared,
             policy,
@@ -184,7 +188,14 @@ impl AuditLog {
         self.shared.lost.load(Ordering::Relaxed)
     }
 
+    /// The counters every recorded event is added to ([`crate::metrics`]).
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+
     pub fn record(&self, event: &AuditEvent<'_>) {
+        self.metrics
+            .observe(event.operation, event.result, event.duration);
         tracing::info!(
             target: "qdrant_sec::audit",
             operation = event.operation,

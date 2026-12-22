@@ -213,6 +213,154 @@ async fn rest_tenant_cap_and_body_deadline() {
     h.finish().await;
 }
 
+/// The metrics listener serves `/metrics` alone: results as audited, refusals at the
+/// concurrency limits, and the readiness of the components.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_count_results_and_refusals() {
+    let h = Harness::start(Options {
+        limits_extra: "tenant_concurrency = 1\nbody_read_timeout_ms = 1500".into(),
+        ..Options::default()
+    })
+    .await
+    .expect("harness");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(sec_service::metrics::serve(
+        h.state.clone(),
+        addr,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let get = |path: &'static str| {
+        let http = h.http.clone();
+        async move {
+            for _ in 0..50 {
+                if let Ok(r) = http.get(format!("http://{addr}{path}")).send().await {
+                    let status = r.status().as_u16();
+                    let kind = r
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    return (status, kind, r.text().await.expect("text"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the metrics listener does not answer");
+        }
+    };
+
+    let mut stall = stalled_upload(&h.base, TOK_B, 1000, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (s, _) = h.get("/sec/v1/capabilities", TOK_B).await;
+    assert_eq!(s, 503);
+    let (_, _, busy) = get("/metrics").await;
+    assert!(
+        busy.contains("\nqdrant_sec_requests_in_flight 1\n"),
+        "{busy}"
+    );
+    assert_eq!(read_status(&mut stall).await, 503);
+    for _ in 0..2 {
+        let (s, _) = h.get("/sec/v1/capabilities", TOK_ADMIN).await;
+        assert_eq!(s, 200);
+    }
+    let (s, _) = h.get("/sec/v1/capabilities", "no-such-token").await;
+    assert_eq!(s, 401);
+
+    let (status, kind, text) = get("/metrics").await;
+    assert_eq!(status, 200);
+    assert!(kind.starts_with("text/plain; version=0.0.4"), "{kind}");
+    for line in [
+        "qdrant_sec_ready 1",
+        "qdrant_sec_component_up{component=\"database\"} 1",
+        "qdrant_sec_requests_limit 64",
+        "qdrant_sec_requests_in_flight 0",
+        "qdrant_sec_audit_events_lost_total 0",
+        "qdrant_sec_admission_refusals_total{limit=\"tenant\"} 1",
+        "qdrant_sec_admission_refusals_total{limit=\"global\"} 0",
+        "qdrant_sec_requests_total{operation=\"capabilities\",result=\"OK\"} 2",
+        "qdrant_sec_requests_total{operation=\"authenticate\",result=\"UNAUTHENTICATED\"} 1",
+        "qdrant_sec_request_duration_seconds_count{operation=\"capabilities\"} 2",
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line}\n{text}");
+    }
+    // Nothing else is served there, and the API listener has no metrics.
+    assert_eq!(get("/sec/v1/capabilities").await.0, 404);
+    let api = h.http.get(format!("{}/metrics", h.base)).send().await;
+    assert_eq!(api.expect("api").status().as_u16(), 404);
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    h.finish().await;
+}
+
+/// `[quotas]` reaches the state store: a tenant cannot create more collections or run more
+/// exports at once than configured, and another tenant is not affected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_quotas_are_enforced() {
+    let h = Harness::start(Options {
+        store: StoreChoice::Configured,
+        limits_extra: "\n[quotas]\nmax_collections_per_tenant = 2\n\
+                       max_concurrent_exports_per_tenant = 1"
+            .into(),
+        ..Options::default()
+    })
+    .await
+    .expect("harness");
+    let first = h
+        .create(TOK_ADMIN, &managed_manifest(&h, TENANT_A, 4), None)
+        .await;
+    h.create(TOK_ADMIN, &managed_manifest(&h, TENANT_A, 4), None)
+        .await;
+    let third = serde_json::json!({
+        "request_id": "third",
+        "manifest": managed_manifest(&h, TENANT_A, 4),
+        "owner_signature": null,
+    });
+    let (s, v) = h.post("/sec/v1/collections", TOK_ADMIN, &third).await;
+    assert_eq!(code(&v), "BUDGET_EXCEEDED", "{s} {v}");
+    h.create(TOK_B, &managed_manifest(&h, TENANT_B, 4), None)
+        .await;
+
+    let export =
+        |id: &str| serde_json::json!({"request_id": id, "tenant_id": TENANT_A, "paged": true});
+    let path = coll_path(&first, "/exports");
+    let open = h.ok(&path, TOK_ADMIN, &export("e1")).await;
+    let (s, v) = h.post(&path, TOK_ADMIN, &export("e2")).await;
+    assert_eq!(code(&v), "BUDGET_EXCEEDED", "{s} {v}");
+    let again = h.ok(&path, TOK_ADMIN, &export("e1")).await;
+    assert_eq!(
+        again["manifest"], open["manifest"],
+        "a retry is no new export"
+    );
+    let finish = sec_protocol::routes::path(
+        sec_protocol::routes::EXPORT_FINISH,
+        &[(
+            "export_id",
+            open["manifest"]["manifest"]["export_id"]
+                .as_str()
+                .expect("export id"),
+        )],
+    );
+    h.ok(
+        &finish,
+        TOK_ADMIN,
+        &serde_json::json!({
+            "tenant_id": TENANT_A,
+            "collection_id": first.manifest.manifest.collection_id,
+            "outcome": "aborted",
+        }),
+    )
+    .await;
+    h.ok(&path, TOK_ADMIN, &export("e2")).await;
+    h.finish().await;
+}
+
 /// `/readyz` answers from a short cache: a burst of unauthenticated probes runs the backend
 /// checks once, not once per call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

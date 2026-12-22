@@ -313,6 +313,7 @@ async fn managed_flow(h: &Harness, qdrant: Option<&QdrantEnv>) {
         .create_export(
             &cid,
             &CreateExportRequest {
+                paged: false,
                 tenant_id: tenant(),
                 request_id: new_request_id("export").expect("rid"),
                 revision: None,
@@ -435,6 +436,7 @@ async fn anchored_collection_id_refuses_a_manifest_of_another_profile() {
         decrypt: false,
     };
     let export = || CreateExportRequest {
+        paged: false,
         tenant_id: tenant(),
         request_id: new_request_id("export").expect("rid"),
         revision: None,

@@ -157,6 +157,7 @@ impl World {
                 let e = ExportId::new_random();
                 let r = s
                     .create_export(CreateExportInput {
+                        request: None,
                         tenant_id: mt.clone(),
                         collection_id: mc,
                         export_id: e,
@@ -305,6 +306,28 @@ async fn run(seed: u64, pg: Arc<dyn StateStore>) {
     let _ = ErrorCode::Internal;
 }
 
+/// The per-collection operation counter (tenant quota, kept by triggers) equals the rows it
+/// counts after every kind of insert and delete of the history.
+async fn counters_match_the_operations(b: &PgBackend) {
+    let rows = b
+        .client()
+        .await
+        .expect("client")
+        .query(
+            "SELECT h.retained_operations, \
+                    (SELECT count(*) FROM operations o WHERE o.tenant_id = h.tenant_id \
+                        AND o.collection_id = h.collection_id) \
+             FROM collection_heads h",
+            &[],
+        )
+        .await
+        .expect("counters");
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!(r.get::<_, i64>(0), r.get::<_, i64>(1), "operation counter");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_rules_match_between_mem_and_pg() {
     let Some(admin) = admin_config().await else {
@@ -322,7 +345,12 @@ async fn gc_rules_match_between_mem_and_pg() {
         );
         let pg: Arc<dyn StateStore> =
             Arc::new(b.open_pg(StoreConfig::default()).await.expect("open"));
-        let outcome = tokio::spawn(run(seed, pg)).await;
+        let backend = Arc::clone(&b);
+        let outcome = tokio::spawn(async move {
+            run(seed, pg).await;
+            counters_match_the_operations(&backend).await;
+        })
+        .await;
         sec_state::conformance::Backend::cleanup(&*b)
             .await
             .expect("drop database");

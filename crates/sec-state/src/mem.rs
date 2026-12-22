@@ -3,6 +3,7 @@
 //! partial state (the same contract the PostgreSQL transactions give).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -41,6 +42,12 @@ struct MemColl {
     leases: BTreeMap<Uuid, ReadLease>,
     /// Consumed owner open/abandon replay keys by digest.
     owner_requests: BTreeMap<Digest32, logic::OwnerRecord>,
+    /// Windows revealed by consumed abandons, by the abandon's digest (exact retries).
+    abandon_windows: BTreeMap<Digest32, Vec<RecordedWindow>>,
+    /// Consumed single-use keys: `(kind, key) -> (digest, valid until)`.
+    single_use: BTreeMap<(SingleUseKind, Vec<u8>), (Digest32, u64)>,
+    /// CKKS query budget window: `(start, used)`.
+    query_usage: Option<(u64, u64)>,
     /// Creation time of each operation (retention).
     op_created: BTreeMap<RequestId, u64>,
     /// Highest owner record version ever written per logical id (`logic::plan_owner_marks`).
@@ -137,6 +144,22 @@ impl MemStore {
 pub struct MemBackup(MemState);
 
 impl MemState {
+    /// Every collection of `tenant`, deleted ones included.
+    fn tenant<'a>(&'a self, tenant: &'a TenantId) -> impl Iterator<Item = &'a MemColl> {
+        self.collections
+            .iter()
+            .filter(move |((t, _), _)| t == tenant)
+            .map(|(_, c)| c)
+    }
+
+    fn check_operation_quota(&self, tenant: &TenantId, cfg: &StoreConfig) -> StoreResult<()> {
+        let Some(max) = cfg.quotas.max_retained_operations else {
+            return Ok(());
+        };
+        let held = self.tenant(tenant).map(|c| c.ops.len() as u64).sum();
+        logic::check_quota(held, Some(max), logic::OPERATION_QUOTA)
+    }
+
     fn coll(&self, t: &TenantId, c: &CollectionId) -> StoreResult<&MemColl> {
         self.collections
             .get(&(t.clone(), *c))
@@ -151,6 +174,15 @@ impl MemState {
 }
 
 impl MemColl {
+    fn single_use(&self, kind: SingleUseKind, key: &[u8]) -> Option<(Digest32, u64)> {
+        self.single_use.get(&(kind, key.to_vec())).copied()
+    }
+
+    fn consume(&mut self, kind: SingleUseKind, k: &SingleUseKey) {
+        self.single_use
+            .insert((kind, k.key.clone()), (k.digest, k.valid_until_ms));
+    }
+
     /// Insert or overwrite an operation (`logic::check_op_overwrite`), recording its creation
     /// time on first insert. Call before mutating anything else for the same request.
     fn put_op(&mut self, op: OperationRecord, now_ms: u64) -> StoreResult<()> {
@@ -411,6 +443,15 @@ impl StateStore for MemStore {
         if st.collections.keys().any(|(_, id)| *id == m.collection_id) {
             return Err(err::exists("collection id is already in use"));
         }
+        let held = st
+            .tenant(&m.tenant_id)
+            .filter(|c| c.state.meta.purged_at_ms.is_none())
+            .count() as u64;
+        logic::check_quota(
+            held,
+            self.cfg.quotas.max_collections,
+            logic::COLLECTION_QUOTA,
+        )?;
         let view = state.view();
         st.collections.insert(
             key,
@@ -426,6 +467,9 @@ impl StateStore for MemStore {
                 exports: BTreeMap::new(),
                 leases: BTreeMap::new(),
                 owner_requests: BTreeMap::new(),
+                abandon_windows: BTreeMap::new(),
+                single_use: BTreeMap::new(),
+                query_usage: None,
                 op_created: BTreeMap::new(),
                 owner_marks: BTreeMap::new(),
             },
@@ -563,6 +607,8 @@ impl StateStore for MemStore {
             + c.exports.len()
             + c.leases.len()
             + c.owner_requests.len()
+            + c.single_use.len()
+            + usize::from(c.query_usage.is_some())
             + c.owner_marks.len();
         c.records.clear();
         c.buckets.clear();
@@ -575,6 +621,9 @@ impl StateStore for MemStore {
         c.exports.clear();
         c.leases.clear();
         c.owner_requests.clear();
+        c.abandon_windows.clear();
+        c.single_use.clear();
+        c.query_usage = None;
         c.owner_marks.clear();
         c.state.meta.purged_at_ms = Some(now_ms);
         let before = st.outbox.len();
@@ -592,15 +641,24 @@ impl StateStore for MemStore {
         signer: &dyn ReceiptSigner,
     ) -> StoreResult<SignedReceipt> {
         let mut st = self.lock()?;
+        let quota = st.check_operation_quota(&op.tenant_id, &self.cfg);
         let c = st.coll_mut(&op.tenant_id, &op.collection_id)?;
         match logic::check_existing(c.ops.get(&op.request_id), &op.request_digest)? {
             Existing::Committed(r) => return Ok(*r),
             Existing::Prepared => return Err(err::pending("operation outcome is pending")),
             Existing::None => {}
         }
+        quota?;
         let plan = logic::plan_write(&c.state, &op, signer)?;
         let marks = logic::plan_owner_marks(&c.owner_marks, &op.mutations)?;
+        if let Some(n) = &op.nonce {
+            let stored = c.single_use(SingleUseKind::RequestNonce, &n.key);
+            logic::check_single_use(stored, n, true, op.now_ms)?;
+        }
         c.put_op(plan.op, op.now_ms)?;
+        if let Some(n) = &op.nonce {
+            c.consume(SingleUseKind::RequestNonce, n);
+        }
         c.owner_marks.extend(marks);
         for m in &op.mutations {
             let content = match m {
@@ -630,6 +688,32 @@ impl StateStore for MemStore {
             );
         }
         Ok(plan.receipt)
+    }
+
+    async fn reserve_queries(&self, input: ReserveQueriesInput) -> StoreResult<()> {
+        let mut st = self.lock()?;
+        let c = st.coll_mut(&input.tenant_id, &input.collection_id)?;
+        c.state.not_deleted()?;
+        let mut batch = BTreeSet::new();
+        for k in &input.signed {
+            let stored = c.single_use(SingleUseKind::CkksQuery, &k.key);
+            logic::check_single_use(stored, k, false, input.now_ms)?;
+            if !batch.insert(&k.key) {
+                return Err(err::replay("single-use request key was already used"));
+            }
+        }
+        if let Some(b) = &input.budget {
+            c.query_usage = Some(logic::plan_query_charge(
+                c.query_usage,
+                input.queries,
+                b,
+                input.now_ms,
+            )?);
+        }
+        for k in &input.signed {
+            c.consume(SingleUseKind::CkksQuery, k);
+        }
+        Ok(())
     }
 
     async fn scan_records(
@@ -875,6 +959,7 @@ impl StateStore for MemStore {
 
     async fn open_session(&self, input: OpenSessionInput) -> StoreResult<SessionGrant> {
         let mut st = self.lock()?;
+        let quota = st.check_operation_quota(&input.tenant_id, &self.cfg);
         let c = st.coll_mut(&input.tenant_id, &input.collection_id)?;
         c.settle(input.now_ms);
         let (group, prepared) = match &input.kind {
@@ -900,6 +985,9 @@ impl StateStore for MemStore {
             prepared,
             &self.cfg,
         )?;
+        if !plan.existing && logic::open_counts_against_quota(&input.kind) {
+            quota?;
+        }
         if let (Some(r), Some(request_id)) = (&input.owner_request, &input.request_id) {
             c.owner_requests
                 .entry(r.digest)
@@ -1280,7 +1368,11 @@ impl StateStore for MemStore {
             return Ok(AbandonOutcome {
                 abandoned: 0,
                 status: c.state.status,
-                revealed: Vec::new(),
+                revealed: c
+                    .abandon_windows
+                    .get(&input.owner_request.digest)
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
         let all = c.all_sessions();
@@ -1294,6 +1386,8 @@ impl StateStore for MemStore {
                 valid_until_ms: input.owner_request.valid_until_ms,
             },
         );
+        c.abandon_windows
+            .insert(input.owner_request.digest, revealed.clone());
         for id in &ids {
             if let Some(s) = c.sessions.get_mut(id) {
                 s.status = SessionStatus::Aborted;
@@ -1668,6 +1762,11 @@ impl StateStore for MemStore {
         let before = c.owner_requests.len();
         c.owner_requests.retain(|_, r| r.valid_until_ms > cutoff);
         report.owner_requests = (before - c.owner_requests.len()) as u64;
+        let kept = &c.owner_requests;
+        c.abandon_windows.retain(|d, _| kept.contains_key(d));
+        let before = c.single_use.len();
+        c.single_use.retain(|_, (_, until)| *until > cutoff);
+        report.single_use_keys = (before - c.single_use.len()) as u64;
 
         let head_revision = c.state.head().access_revision;
         for id in logic::collectable_sessions(&c.all_sessions(), cutoff, head_revision) {
@@ -1724,18 +1823,61 @@ impl StateStore for MemStore {
 
     async fn create_export(&self, input: CreateExportInput) -> StoreResult<ExportPin> {
         let mut st = self.lock()?;
+        let producing = st
+            .tenant(&input.tenant_id)
+            .flat_map(|c| c.exports.values().map(move |p| (c, p)))
+            .filter(|(c, p)| {
+                !logic::export_freeze_is_stale(Some(p), c.leases.get(&p.lease_id), input.now_ms)
+            })
+            .count() as u64;
+        let quota = logic::check_quota(
+            producing,
+            self.cfg.quotas.max_concurrent_exports,
+            logic::EXPORT_QUOTA,
+        );
         let c = st.coll_mut(&input.tenant_id, &input.collection_id)?;
         c.settle(input.now_ms);
-        if c.exports.contains_key(&input.export_id) {
-            return Err(err::exists("export already exists"));
+        let earlier = input.request.as_ref().and_then(|k| {
+            c.exports
+                .values()
+                .find(|p| p.request.as_ref().is_some_and(|(r, _)| *r == k.request_id))
+                .cloned()
+        });
+        let (pin, lease) = match (&earlier, &input.request) {
+            (Some(p), Some(k)) => {
+                c.state.not_deleted()?;
+                match logic::plan_export_retry(p, c.leases.get(&p.lease_id), k, input.now_ms)? {
+                    logic::ExportRetry::Join => return Ok(p.clone()),
+                    logic::ExportRetry::Again => {
+                        quota?;
+                        logic::plan_export_again(
+                            &c.state,
+                            &input,
+                            p,
+                            c.open_exists(),
+                            !c.unresolved().is_empty(),
+                            &self.cfg,
+                        )?
+                    }
+                }
+            }
+            _ => {
+                if c.exports.contains_key(&input.export_id) {
+                    return Err(err::exists("export already exists"));
+                }
+                quota?;
+                logic::plan_export(
+                    &c.state,
+                    &input,
+                    c.open_exists(),
+                    !c.unresolved().is_empty(),
+                    &self.cfg,
+                )?
+            }
+        };
+        if let Some(p) = &earlier {
+            c.leases.remove(&p.lease_id);
         }
-        let (pin, lease) = logic::plan_export(
-            &c.state,
-            &input,
-            c.open_exists(),
-            !c.unresolved().is_empty(),
-            &self.cfg,
-        )?;
         if pin.freezes_sessions {
             c.state.status = CollectionStatus::Frozen;
             c.state.meta.frozen_by_export = Some(pin.export_id);
@@ -1809,12 +1951,12 @@ impl StateStore for MemStore {
         if limit == 0 || limit > self.cfg.max_scan_limit {
             return Err(SecError::invalid("limit out of range"));
         }
-        let start = after.map_or(0, |a| a + 1);
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
         let Some(per_index) = c.buckets.get(index) else {
             return Ok(Vec::new());
         };
         Ok(per_index
-            .range(start..)
+            .range((start, Bound::Unbounded))
             .filter_map(|(id, _)| c.bucket_at(index, *id, pin.access_revision))
             .take(limit as usize)
             .collect())

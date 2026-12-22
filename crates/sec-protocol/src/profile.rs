@@ -105,6 +105,7 @@ tagged_enum!(
         Import = 26 => "import",
         ManagedDecrypt = 27 => "managed_decrypt",
         RotateKey = 28 => "rotate_key",
+        SearchBatch = 29 => "search_batch",
     }
 );
 

@@ -30,10 +30,15 @@ pub enum Route {
     DeleteRecords,
     GetRecords,
     Search,
+    SearchBatch,
     GetOperation,
     AckOperation,
     CreateExport,
     GetExport,
+    /// Next items of a paged export.
+    ExportPage,
+    /// End of a paged export.
+    FinishExport,
     Import,
     RotateKey,
     PrivateOpenSession,
@@ -56,6 +61,7 @@ impl Route {
             Route::CreateCollection
                 | Route::WriteRecords
                 | Route::Search
+                | Route::SearchBatch
                 | Route::Import
                 | Route::PrivateStage
                 | Route::PrivateCommit
@@ -107,6 +113,12 @@ fn session(p: &Params) -> Result<SessionId, SecError> {
         .map_err(|_| invalid("invalid session id"))
 }
 
+fn export(p: &Params) -> Result<ExportId, SecError> {
+    param(p, "export_id")?
+        .parse()
+        .map_err(|_| invalid("invalid export id"))
+}
+
 fn request_id(p: &Params) -> Result<RequestId, SecError> {
     RequestId::new(param(p, "request_id")?).map_err(|_| invalid("invalid request id"))
 }
@@ -144,12 +156,21 @@ pub fn decode(route: Route, p: &Params, bytes: &[u8]) -> Result<Command, SecErro
         }
         Route::GetExport => {
             empty(bytes)?;
-            let export_id: ExportId = param(p, "export_id")?
-                .parse()
-                .map_err(|_| invalid("invalid export id"))?;
             return Ok(Command::GetExport {
                 collection_id: collection(p)?,
-                export_id,
+                export_id: export(p)?,
+            });
+        }
+        Route::ExportPage => {
+            return Ok(Command::ExportPage {
+                export_id: export(p)?,
+                request: body(bytes)?,
+            });
+        }
+        Route::FinishExport => {
+            return Ok(Command::FinishExport {
+                export_id: export(p)?,
+                request: body(bytes)?,
             });
         }
         Route::CreateCollection => P::CreateCollection(body(bytes)?),
@@ -184,6 +205,10 @@ pub fn decode(route: Route, p: &Params, bytes: &[u8]) -> Result<Command, SecErro
             request: body(bytes)?,
         },
         Route::Search => P::Search {
+            collection_id: collection(p)?,
+            request: body(bytes)?,
+        },
+        Route::SearchBatch => P::SearchBatch {
             collection_id: collection(p)?,
             request: body(bytes)?,
         },

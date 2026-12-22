@@ -251,9 +251,9 @@ recovery 경로의 세부 계약(window digest의 세션 binding, recovery recei
 owner는 미해결 세션을 명시적으로 포기할 수 있다(`AbandonSessionRequest`, 서명 domain `PRIVATE_ABANDON`).
 
 - 요청은 `request_id`, `baseline_revision`(= head의 access revision), `expires_at_unix_ms`를 owner 키로 서명한다. 서명이 틀리면 `SIGNATURE_INVALID`, baseline이 head와 다르면 `STALE_REVISION`, 만료가 open과 같은 창(§4.2) 밖이면 `INVALID_ARGUMENT`다.
-- 서명된 abandon은 **한 번만** 실행된다. 서버는 메시지 sha256과 `request_id`를 만료(+skew)까지 기록한다(`plan_abandon`이 `AbandonInput.request_id`와 이 digest를 묶는다). 같은 요청의 재전송은 아무것도 포기하지 않고 `abandoned: 0`과 현재 상태를 돌려준다. head가 그대로여서 baseline이 맞더라도, 가로챈 abandon으로 그 뒤에 생긴 미해결 operation을 포기시킬 수 없다. 같은 `request_id`에 다른 서명 메시지를 보내면 `REPLAY_CONFLICT`다.
+- 서명된 abandon은 **한 번만** 실행된다. 서버는 메시지 sha256과 `request_id`를 만료(+skew)까지 기록한다(`plan_abandon`이 `AbandonInput.request_id`와 이 digest를 묶는다). 같은 요청의 재전송은 아무것도 포기하지 않고 `abandoned: 0`, 현재 상태, 그리고 처음 실행 때 공개된 window(`revealed_windows`, 소비 기록과 함께 저장)를 다시 돌려준다. 첫 응답을 잃어도 클라이언트가 그 leaf를 refresh할 수 있다(conformance `owner_requests_are_single_use`). head가 그대로여서 baseline이 맞더라도, 가로챈 abandon으로 그 뒤에 생긴 미해결 operation을 포기시킬 수 없다. 같은 `request_id`에 다른 서명 메시지를 보내면 `REPLAY_CONFLICT`다.
 - 열린 세션이 있으면 `LEASE_FENCED`다(그 세션의 lease가 끝나야 한다. lease는 read마다 갱신되므로 마지막 read로부터 TTL). 예외로, 포기하는 operation의 Recovery 세션은 열려 있어도 막지 않고 함께 `aborted`가 된다. 완료할 수 없는 replay가 남긴 Recovery 세션이 lease 동안 abandon을 막지 않게 하기 위해서다(conformance `abandon_unresolved_groups`).
-- 효과: 모든 unresolved 원본 세션과 그것을 가리키는 만료되었거나 열린 Recovery 세션을 `aborted`로 바꾸고, 그 세션들의 prepared operation을 `aborted`로 바꾼다. collection이 `recovery_required`이면 `active`로 되돌린다(`frozen`이면 그대로 둔다). 응답은 포기한 세션 수, collection 상태, 그리고 포기한 세션들이 기록한 read window 전체(`revealed_windows`: seq, index, leaves, digest)다. 포기할 것이 없거나 같은 서명 요청의 재전송이면 0과 빈 목록이다(`logic.rs`의 `plan_abandon`, `abandoned_windows`, `check_abandon_replay`).
+- 효과: 모든 unresolved 원본 세션과 그것을 가리키는 만료되었거나 열린 Recovery 세션을 `aborted`로 바꾸고, 그 세션들의 prepared operation을 `aborted`로 바꾼다. collection이 `recovery_required`이면 `active`로 되돌린다(`frozen`이면 그대로 둔다). 응답은 포기한 세션 수, collection 상태, 그리고 포기한 세션들이 기록한 read window 전체(`revealed_windows`: seq, index, leaves, digest)다. 포기할 것이 없으면 0과 빈 목록이고, 같은 서명 요청의 재전송이면 0과 처음의 window 목록이다(`logic.rs`의 `plan_abandon`, `abandoned_windows`, `check_abandon_replay`).
 - 클라이언트 API: `sec-client`의 `PrivateCollection::abandon_unresolved()`(엔진은 `PrivateIndexClient::abandon_unresolved`). 순서는 다음과 같다.
   1. 로컬 journal이 있으면 먼저 `recover()`를 시도한다. 일시적 오류(`UNAVAILABLE`, `OUTCOME_PENDING`, `LEASE_FENCED`, 로컬 저장소나 서비스 실패인 `INTERNAL`)이면 그 오류를 돌려주고 아무것도 포기하지 않는다. 그 밖의 오류(예: writeback 상한 `LIMIT_EXCEEDED`, replay가 journal과 어긋나는 `RECOVERY_REQUIRED`)는 결정적 replay가 매번 반복하는 실패이므로 operation을 포기 대상으로 삼는다. 예전에는 이 오류를 그대로 돌려주어 abandon이 영원히 불가능했다. receipt가 있거나 서비스가 `committed`로 보고하는 operation, bulk load는 포기하지 않는다.
   2. 현재 checkpoint의 `access_revision`으로 abandon을 서명하고, 포기한 journal의 window를 담은 refresh journal(`JournalOp::Refresh`, `abandon` 필드)로 기존 journal을 원자적으로 교체한 뒤 보낸다. 응답의 `revealed_windows`를 refresh에 합치고 abandon이 끝났음을 journal에 기록한다.
@@ -278,7 +278,7 @@ refresh는 검색과 같은 모양(window 수, window당 경로 수)의 Search �
 한계:
 
 - journal을 잃은 경우 공개된 leaf 목록은 서버가 보고한 `revealed_windows`뿐이다(honest-but-curious 가정). 서버가 일부를 빼고 보고하면 그 leaf의 block은 재무작위화되지 않는다. journal이 있는 경우에는 journal의 window를 함께 쓰므로 서버 보고와 무관하다.
-- abandon 응답이 유실되면 재전송(같은 서명 요청이든, 만료가 가까워 새 `request_id`로 다시 서명한 요청이든)은 첫 abandon이 이미 실행된 경우 `abandoned: 0`과 빈 목록을 받는다. 서버는 소비한 abandon에 포기한 세션을 묶어 저장하지 않기 때문이다. 이 경우 journal이 없는 operation의 window는 refresh에서 빠진다(journal에 있는 window는 그대로 refresh된다). §14 미해결 위험 6번.
+- abandon 응답이 유실되면 같은 서명 요청을 재전송해 처음 공개된 window를 다시 받는다. 만료가 가까워 새 `request_id`로 다시 서명한 요청은 다른 abandon이므로 `abandoned: 0`과 빈 목록을 받고, 이때 journal이 없는 operation의 window는 refresh에서 빠진다(journal에 있는 window는 그대로 refresh된다). §14 미해결 위험 6번.
 - 포기한 transcript 자체(어떤 leaf를 읽었는지)는 서버에 남는다. refresh는 이후 query와의 연결만 끊는다.
 검색 중 stash가 `max_stash_blocks`를 넘는 것은 더 이상 완료 불가 원인이 아니다. 검색은 commit되고 checkpoint만 padding 없이 커진다(`docs/PRIVATE_INDEX.md` §9).
 
@@ -429,7 +429,13 @@ PostgreSQL HA(동기 복제·승격)를 통한 무손실 복구는 지원 범위
 - 생산자가 멈췄지만 lease가 아직 살아 있으면 `qdrant-sec admin export-abort --config <cfg> --tenant <t> --collection <id> --export <export_id>`로 즉시 종료한다(멱등). 모르는 export id는 `NOT_FOUND`다.
 - 서비스는 export 완료 시 `finish_export`를 항상 호출한다(성공이면 `Completed`, 오류·취소면 `Aborted`).
 - 클라이언트(`sec-client`의 `create_export`)는 응답의 항목 수와 content digest(`EXPORT_ITEM`/content digest, `docs/CRYPTO_PROFILES.md` §3)를 검증한다. 다르면 `INTEGRITY_VIOLATION`이다.
-- export는 한 응답으로 반환되며 paging이 없다. 응답 크기는 매니페스트의 `limits.max_response_bytes`와 클라이언트 `max_response_bytes`(기본 256 MiB)에 묶인다. 넘으면 `LIMIT_EXCEEDED`다.
+- `paged`가 없는 export는 한 응답으로 반환된다. 응답 크기는 매니페스트의 `limits.max_response_bytes`와 클라이언트 `max_response_bytes`(기본 256 MiB)에 묶이고 넘으면 `LIMIT_EXCEEDED`다. 큰 collection은 `paged: true`로 받는다(SDK `export_all`, `paged_export`):
+  1. `POST .../exports`가 고정된 상태 전체의 서명된 매니페스트와 첫 cursor(`next`)를 돌려준다.
+  2. `POST /sec/v1/exports/{id}/page`를 `next`가 없을 때까지 부른다. 쪽마다 export lease를 갱신하므로 진행하는 동안 고정과 동결이 유지된다. 같은 cursor는 같은 쪽을 돌려준다.
+  3. `POST /sec/v1/exports/{id}/finish`(`completed` 또는 `aborted`)로 고정을 푼다. 부르지 않으면 `limits.export_ttl_ms` 뒤 `aborted`되고 동결이 풀린다.
+  쪽은 매니페스트에 이미 서명된 항목의 일부이므로 SDK는 마지막 쪽까지 읽어 항목 수와 content digest가 매니페스트와 같을 때만 완료로 본다.
+- 끝났거나 lease가 만료된 export의 쪽 요청은 `LEASE_FENCED`다. **같은 `create_export` 요청**(같은 `request_id`와 본문)을 다시 보내면 상태가 그대로인 한 같은 export가 다시 고정되어 이어진다(SDK가 자동으로 한다). 고정했던 상태가 GC되었거나 매니페스트가 바뀌었으면 `STALE_REVISION`이므로 새 `request_id`로 다시 시작한다. 같은 `request_id`에 다른 요청은 `REPLAY_CONFLICT`다.
+- tenant 하나가 동시에 진행할 수 있는 export는 `quotas.max_concurrent_exports_per_tenant`(기본 8)개다. 넘으면 `BUDGET_EXCEEDED`이고, 버려진 export는 lease 만료나 `admin export-abort`로 풀린다.
 - owner는 export의 `checkpoint_commitment`와 일치하는 checkpoint를 별도로 보관한다(스펙 §19). 서버 export만으로 private 검색 상태를 복원할 수 없다.
 - export의 import는 새 collection과 incarnation을 만든다(§9).
 
@@ -583,12 +589,12 @@ PostgreSQL의 GC 규칙은 SQL로, MemStore의 규칙은 `logic.rs`의 Rust 함�
 | 큰 journal | — | journal JSON이 64 MiB(AEAD 한 메시지 상한)를 넘으면 32 MiB chunk로 봉인한다(`journal.rs`) | journal 파일 상한은 1 GiB(`MAX_JOURNAL_BYTES`) |
 | 관리자 해제 | 스펙 §15 "끝내지 못한 index는 차단" | `recovery_required`는 recovery commit으로만 풀린다. 관리 API로 강제 `active`가 불가능하다 | 스펙과 일치. 운영 탈출구는 삭제 후 재구축뿐이다 |
 | 관리자 해제 예외 | 스펙 §15 | owner 서명 abandon(§7.1)이 미해결 세션을 포기하고 collection을 `active`로 되돌린다 | owner 결정만 허용한다. 관리자 단독으로는 여전히 불가능하다 |
-| 서버 prepared 단계 | 스펙 §14.2 4단계, §15: 서버가 prepared commit을 기록하고 recovery 승인이 원래 요청·ciphertext digest를 binding | 서비스는 `prepare_commit`을 부르지 않는다. grant의 `original_commit_digest`는 항상 비어 있고 §4.4의 원본 일치 검사는 실행되지 않는다. recovery가 같은 writeback을 보내는 것은 클라이언트의 결정적 replay만 보장한다(§6) | 검증 전 prepared 기록은 서명은 맞지만 잘못된 commit으로 정상 commit을 막을 수 있어, 검증을 마친 commit만 prepared로 남기는 저장소 commit 경로 재설계가 필요하다. 이 차이를 악용할 수 있는 것은 owner 자신의 클라이언트뿐이다 |
+| 서버 prepared 단계 | 스펙 §14.2 4단계, §15: 서버가 prepared commit을 기록하고 recovery 승인이 원래 요청·ciphertext digest를 binding | 서비스는 `prepare_commit`을 부르지 않는다. grant의 `original_commit_digest`는 항상 비어 있고 §4.4의 원본 일치 검사는 실행되지 않는다. recovery가 같은 writeback을 보내는 것은 클라이언트의 결정적 replay만 보장한다(§6) | 검증 전 prepared 기록은 서명은 맞지만 잘못된 commit으로 정상 commit을 막을 수 있어, 검증을 마친 commit만 prepared로 남기는 저장소 commit 경로를 두 트랜잭션으로 나눠야 한다. commit마다 fsync가 하나 늘고 막을 상대가 owner 자신뿐이어서 도입하지 않는다. 이 차이를 악용할 수 있는 것은 owner 자신의 클라이언트뿐이다 |
 | Recovery 개시 | 스펙 §15 "원래 fence가 유효하면 동일 요청 처리" | 원래 세션이 열려 있으면 prepared 재전송은 그대로 동작한다. read만 있는 경우 `sec-state`는 원래 세션 만료 후에만 Recovery를 연다(그 전에는 `LEASE_FENCED`) | 클라이언트는 TTL만큼 기다린다. lease는 read·stage마다 갱신되므로(§4.1) 마지막 진행으로부터 TTL이다 |
 | nonce floor | 설계 §14(c) | 복원·외부 writer·floor 없음·실행 중 high water 감지와 durable 정지(§8). 새 writer epoch는 floor 위에서 할당되고 nonce counter는 등록별 무작위 base로 갈린다 | floor는 한 호스트의 파일이다. 다른 호스트 인스턴스끼리의 관리형 쓰기는 공유 floor 없이는 멈춘다. floor를 DB와 함께 snapshot 복원하면 감지하지 못한다(nonce 분리는 확률적 2차 방어선뿐) |
-| 요청 binding·멱등성 | 스펙 §11: 일반 요청이 expected revision·policy digest를 묶고, 커밋된 요청의 정확한 재시도는 만료 뒤에도 원래 receipt | `RequestMeta`는 `write_records`·`delete_records`와 private 경로만 받는다. `delete_collection`은 `request_id`로 멱등이다(§11.3). `create_export`는 멱등이 아니고 `rotate_key`와 함께 expected revision·policy digest·만료·nonce를 묶지 않는다. 비-private committed operation의 receipt는 `history_retention_ms` 뒤 GC된다(§11.2) | 보존 기간이 요청 수명보다 길게 강제되므로 만료 창 안의 재시도는 항상 receipt를 찾는다. 그 뒤의 재시도는 receipt 대신 만료 오류다. 관리 연산의 응답이 유실되면 컬렉션·export 상태를 조회해 결과를 확인한다(SECURITY_MODEL §9 "요청 binding") |
+| 요청 binding·멱등성 | 스펙 §11: 일반 요청이 expected revision·policy digest를 묶고, 커밋된 요청의 정확한 재시도는 만료 뒤에도 원래 receipt | `RequestMeta`는 `write_records`·`delete_records`와 private 경로만 받는다. `delete_collection`은 `request_id`로 멱등이다(§11.3). `create_export`는 `request_id`와 요청 digest로 멱등이지만(§10) `rotate_key`와 함께 expected revision·policy digest·만료·nonce를 묶지 않는다. 비-private committed operation의 receipt는 `history_retention_ms` 뒤 GC된다(§11.2) | 보존 기간이 요청 수명보다 길게 강제되므로 만료 창 안의 재시도는 항상 receipt를 찾는다. 그 뒤의 재시도는 receipt 대신 만료 오류다. 관리 연산의 응답이 유실되면 컬렉션·export 상태를 조회해 결과를 확인한다(SECURITY_MODEL §9 "요청 binding") |
 | 요청 시한 | 스펙 §18 | 요청 전체 `limits.request_timeout_ms`(기본 300초), 본문 읽기 `body_read_timeout_ms`(기본 30초), PostgreSQL `statement_timeout`·`lock_timeout`·`idle_in_transaction_session_timeout`·pool 대기 시한. 실행 중에 요청 시한으로 끊기면 `OUTCOME_PENDING`(감사 로그에도 `OUTCOME_PENDING`·`detail = "cut_off"`로 남음), DB 시한은 `UNAVAILABLE` | 저장소 transaction은 원자적이므로 끊긴 요청은 커밋됐거나 아니거나 둘 중 하나다. 클라이언트는 같은 `request_id`로 재시도해 원래 결과를 받는다. `db migrate`는 시한 없이 실행되므로 서비스 시작 전에 따로 실행한다 |
-| export paging | 스펙 §19 | export는 한 응답이다. 서버는 레코드를 쪽 단위로 읽으며 응답 크기를 누적하고 `max_response_bytes`를 넘는 즉시 `LIMIT_EXCEEDED`로 끝낸다(메모리는 한도 안) | 큰 collection은 응답 한도에 걸린다(§10). paging은 미구현 |
+| export paging | 스펙 §19 | `paged: true` export는 서명된 매니페스트 → 쪽 → 종료로 나뉜다(§10). 한 응답 export는 `max_response_bytes`를 넘는 즉시 `LIMIT_EXCEEDED`로 끝난다(메모리는 한도 안) | 매니페스트를 먼저 서명하려고 서버가 고정된 상태를 두 번 읽는다(digest 계산, 쪽 응답) |
 
 ### 미해결 위험
 
@@ -597,4 +603,4 @@ PostgreSQL의 GC 규칙은 SQL로, MemStore의 규칙은 `logic.rs`의 Rust 함�
 3. **장치 간 동기화 없음:** owner가 여러 장치에서 같은 collection을 검색하면 뒤처진 장치는 `STALE_REVISION`이다. 스펙 §13.2의 단일 checkpoint owner 원칙대로 owner 측 coordinator가 직렬화해야 한다.
 4. **journal 삭제:** ACK 뒤 journal은 unlink된다. 내용은 암호화되어 있지만 디스크에서 안전하게 지워지지는 않는다.
 5. **창 없는 만료 검색 뒤 head 이동:** read window가 하나도 기록되지 않은 채 만료된 Search 세션을 원본으로 한 recovery는 head가 그 세션의 baseline과 같을 때만 열린다(`logic::is_recoverable_original`). 그 사이 다른 commit으로 head가 움직였는데 클라이언트 journal에는 그 세션의 read가 남아 있다면, recovery open은 `INTEGRITY_VIOLATION`으로 거부되고 owner abandon(§7.1)까지 막힌다. 단일 checkpoint owner 원칙(위 3번)을 지키면 발생하지 않는다.
-6. **유실된 abandon 응답:** journal이 없는 operation을 포기한 abandon의 응답이 유실되면 재전송은 빈 `revealed_windows`를 받는다(§7.2). 그 operation이 공개한 leaf는 refresh되지 않고 다음 검색과 연결될 수 있다. 서버가 소비한 abandon에 포기한 세션 목록을 저장하면 해결된다.
+6. **유실된 abandon 응답:** 같은 서명 요청의 재전송은 처음 공개된 `revealed_windows`를 다시 돌려준다(§7.1). migration 0006 전에 소비된 abandon은 저장된 목록이 없어 빈 목록이고, 클라이언트가 서명 요청 자체를 잃으면(재전송 전 종료) 새 abandon은 이미 포기된 operation을 다시 보고하지 않는다.

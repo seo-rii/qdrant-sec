@@ -78,6 +78,12 @@ fn rest_target(rpc: &str, p: &HashMap<String, String>) -> (reqwest::Method, Stri
         "delete_records" => (M::POST, coll("/records:delete")),
         "get_records" => (M::POST, coll("/records:get")),
         "search" => (M::POST, coll("/search")),
+        "search_batch" => (M::POST, coll("/search:batch")),
+        "get_export_page" => (M::POST, format!("/sec/v1/exports/{}/page", p["export_id"])),
+        "finish_export" => (
+            M::POST,
+            format!("/sec/v1/exports/{}/finish", p["export_id"]),
+        ),
         "open_private_session" => (M::POST, coll("/private/sessions")),
         "read_private_window" => (M::POST, sess("/read")),
         "stage_private_buckets" => (M::POST, sess("/stage")),
@@ -193,6 +199,9 @@ impl Dual {
             "delete_records" => c.delete_records(req).await,
             "get_records" => c.get_records(req).await,
             "search" => c.search(req).await,
+            "search_batch" => c.search_batch(req).await,
+            "get_export_page" => c.get_export_page(req).await,
+            "finish_export" => c.finish_export(req).await,
             "open_private_session" => c.open_private_session(req).await,
             "read_private_window" => c.read_private_window(req).await,
             "stage_private_buckets" => c.stage_private_buckets(req).await,
@@ -554,18 +563,70 @@ async fn rest_and_grpc_are_equivalent() {
         Some(TOK_ADMIN),
     )
     .await;
-    // Export (gRPC first; the replay over REST pins a new export, so compare the status).
+    // Batch search: refused for this profile on both transports (trusted_ckks answers it in
+    // `batch_export_replay.rs`).
+    expect_err(
+        &d.both(
+            "search_batch",
+            &[cid(&view)],
+            &json!({"tenant_id": TENANT_A, "searches": []}),
+            Some(TOK_ADMIN),
+        )
+        .await,
+        "UNSUPPORTED_CAPABILITY",
+    );
+    // Export: the retry over the other transport is answered with the same export.
     let exp = d
-        .grpc_only(
+        .both(
             "create_export",
             &[cid(&view)],
             &json!({"tenant_id": TENANT_A, "request_id": "p-exp"}),
+            Some(TOK_ADMIN),
         )
-        .await;
+        .await
+        .json();
     let export_id = exp["manifest"]["manifest"]["export_id"]
         .as_str()
         .expect("export id")
         .to_owned();
+    // The same in pages.
+    let paged = d
+        .both(
+            "create_export",
+            &[cid(&view)],
+            &json!({"tenant_id": TENANT_A, "request_id": "p-exp-paged", "paged": true}),
+            Some(TOK_ADMIN),
+        )
+        .await
+        .json();
+    let paged_id = [(
+        "export_id",
+        paged["manifest"]["manifest"]["export_id"]
+            .as_str()
+            .expect("export id")
+            .to_owned(),
+    )];
+    let coll_id = view.manifest.manifest.collection_id;
+    let page = d
+        .both(
+            "get_export_page",
+            &paged_id,
+            &json!({"tenant_id": TENANT_A, "collection_id": coll_id, "cursor": paged["next"]}),
+            Some(TOK_ADMIN),
+        )
+        .await
+        .json();
+    assert_eq!(page["items"], exp["items"]);
+    let ended = d
+        .both(
+            "finish_export",
+            &paged_id,
+            &json!({"tenant_id": TENANT_A, "collection_id": coll_id, "outcome": "completed"}),
+            Some(TOK_ADMIN),
+        )
+        .await
+        .json();
+    assert_eq!(ended["status"], "completed");
     d.both(
         "get_export",
         &[("export_id", export_id), cid(&view)],

@@ -29,6 +29,7 @@ pub mod config;
 pub mod error;
 pub mod grpc;
 pub mod keyring;
+pub mod metrics;
 pub mod nonce_floor;
 pub mod projector;
 /// Generated gRPC types (`proto/qdrant_sec/v1/sec.proto`).
