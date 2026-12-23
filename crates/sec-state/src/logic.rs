@@ -2071,6 +2071,7 @@ pub(crate) enum ExportRetry {
 }
 
 pub(crate) fn plan_export_retry(
+    c: &CollState,
     existing: &ExportPin,
     lease: Option<&ReadLease>,
     key: &ExportRequestKey,
@@ -2078,6 +2079,10 @@ pub(crate) fn plan_export_retry(
 ) -> StoreResult<ExportRetry> {
     if existing.request.as_ref().map(|(_, d)| d) != Some(&key.request_digest) {
         return Err(err::replay("request id reused with a different request"));
+    }
+    // The answer is signed over the manifest the export was pinned under.
+    if existing.manifest_digest != Some(c.manifest_digest) {
+        return Err(export_moved_on());
     }
     if export_freeze_is_stale(Some(existing), lease, now_ms) {
         return Ok(ExportRetry::Again);
@@ -2087,6 +2092,10 @@ pub(crate) fn plan_export_retry(
     } else {
         Err(err::pending("the export is still being produced"))
     }
+}
+
+fn export_moved_on() -> SecError {
+    err::stale("the collection has moved past this export; request a new one")
 }
 
 /// Pin `existing` again for an exact retry: same id, creation time, revision and roots, so the
@@ -2110,9 +2119,7 @@ pub(crate) fn plan_export_again(
         || pin.checkpoint_commitment != existing.checkpoint_commitment
         || pin.manifest_digest != existing.manifest_digest
     {
-        return Err(err::stale(
-            "the collection has moved past this export; request a new one",
-        ));
+        return Err(export_moved_on());
     }
     Ok((
         ExportPin {
@@ -2197,8 +2204,9 @@ pub(crate) fn check_export_live(
     lease: Option<&ReadLease>,
     now_ms: u64,
 ) -> StoreResult<()> {
+    // Like an expired lease: the export's request pins it again.
     if pin.status != ExportStatus::Producing {
-        return Err(SecError::invalid("export is finished"));
+        return Err(err::fenced("the export has ended"));
     }
     match lease {
         Some(l) if l.is_live(now_ms) => Ok(()),

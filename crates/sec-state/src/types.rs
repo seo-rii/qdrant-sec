@@ -786,6 +786,15 @@ pub struct CreateExportInput {
     pub now_ms: u64,
 }
 
+/// Outcome of [`crate::StateStore::create_export`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedExport {
+    pub pin: ExportPin,
+    /// The export was already being produced for an earlier request, which owns it. `false`:
+    /// this request pinned it (again), so it has to finish or abort it.
+    pub joined: bool,
+}
+
 /// Idempotency key of an export request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportRequestKey {

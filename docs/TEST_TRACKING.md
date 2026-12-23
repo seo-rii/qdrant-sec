@@ -140,6 +140,8 @@ compat 감사 이벤트의 연산 분류와 대상 pseudonym은 `compat_proxy.rs
 | `sec-ckks` `scan.rs` `shared_scan_answers_like_single_scans`, `shared_scan_rejects_bad_arguments_and_sources` | 한 스캔을 나눠 쓰는 각 질의의 결과·횟수가 혼자 스캔했을 때와 같다(batch 크기 무관). 다른 revision·중복 id·만료된 lease는 오류 |
 | `sec-service/tests/batch_export_replay.rs` `batch_search_*` | batch 결과가 단일 검색과 같고, 하나라도 거부되면 전체가 거부된다(Mem·PG) |
 | `batch_export_replay.rs` `single_use_survives_a_restart_*` | 서명된 질의·요청 nonce의 재사용이 서비스 재시작 뒤에도 `REPLAY_CONFLICT`, 질의 예산이 재시작을 넘어 유지된다(Mem·PG) |
+| `batch_export_replay.rs` `slow_batch_*` | 한 쪽의 채점이 scan lease보다 오래 걸려도 batch가 끝난다(Mem·PG) |
+| `batch_export_replay.rs` `dropped_paged_exports_do_not_block_their_retry_pg` | 끊긴 요청이 다시 고정한 export는 중단되고, 끊긴 요청에 합류한 재시도는 성공한다(PG) |
 | `batch_export_replay.rs` `paged_export_*` | 쪽을 합치면 고정된 상태 전체이고 응답 한도 안이다. 같은 요청은 같은 export를 잇고, 끝난 export의 쪽은 `LEASE_FENCED`, 다른 요청은 `REPLAY_CONFLICT`(Mem·PG) |
 | `sec-client/tests/freshness_export.rs` | `HeadFreshness`가 옛 상태·삭제 부활·바뀐 매니페스트를 거부하고 정당한 재시도·키 회전은 받아들인다. 빠지거나 바뀐 쪽은 완료되지 않는다. private paged export는 끝날 때까지 동결한다 |
 | `sec-state` conformance(할당량, `single_use_*`, 멱등 export, abandon 재전송) | 두 저장소가 같은 규칙을 지킨다 |

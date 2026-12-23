@@ -132,7 +132,7 @@ cpu_seconds = 3600
 open_files = 64
 # 평문 fake backend 허용. 시험 전용이며 dev_mode = true가 아니면 시작이 거부된다.
 allow_fake = false
-# trusted CKKS 전체 스캔이 revision을 고정하는 read lease의 TTL(ms). 쪽마다 갱신된다. 0은 거부.
+# trusted CKKS 전체 스캔이 revision을 고정하는 read lease의 TTL(ms). 스캔하는 동안 계속 갱신된다. 0은 거부.
 scan_lease_ttl_ms = 60000
 
 # 컬렉션 하나에서 채점하는 CKKS 질의 수의 상한(search, search:batch의 검색마다 1). 모든 인스턴스를 합쳐 DB에서 세며,

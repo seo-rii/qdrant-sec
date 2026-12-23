@@ -1821,7 +1821,7 @@ impl StateStore for MemStore {
         Ok(doomed.len() as u64)
     }
 
-    async fn create_export(&self, input: CreateExportInput) -> StoreResult<ExportPin> {
+    async fn create_export(&self, input: CreateExportInput) -> StoreResult<CreatedExport> {
         let mut st = self.lock()?;
         let producing = st
             .tenant(&input.tenant_id)
@@ -1846,8 +1846,14 @@ impl StateStore for MemStore {
         let (pin, lease) = match (&earlier, &input.request) {
             (Some(p), Some(k)) => {
                 c.state.not_deleted()?;
-                match logic::plan_export_retry(p, c.leases.get(&p.lease_id), k, input.now_ms)? {
-                    logic::ExportRetry::Join => return Ok(p.clone()),
+                let lease = c.leases.get(&p.lease_id);
+                match logic::plan_export_retry(&c.state, p, lease, k, input.now_ms)? {
+                    logic::ExportRetry::Join => {
+                        return Ok(CreatedExport {
+                            pin: p.clone(),
+                            joined: true,
+                        });
+                    }
                     logic::ExportRetry::Again => {
                         quota?;
                         logic::plan_export_again(
@@ -1884,7 +1890,7 @@ impl StateStore for MemStore {
         }
         c.leases.insert(lease.lease_id, lease);
         c.exports.insert(pin.export_id, pin.clone());
-        Ok(pin)
+        Ok(CreatedExport { pin, joined: false })
     }
 
     async fn get_export(

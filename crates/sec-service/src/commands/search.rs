@@ -313,13 +313,42 @@ async fn scan(
             now_ms: x.state.clock.now_ms(),
         })
         .await?;
-    let result = scan_pinned(x, ctx, plans, &lease, ttl_ms).await;
+    // Scoring takes as long as the queries and records need: the lease is renewed meanwhile, not
+    // only when a page is fetched.
+    let result = tokio::select! {
+        r = scan_pinned(x, ctx, plans, &lease, ttl_ms) => r,
+        e = keep_alive(x, coll, &lease, ttl_ms) => Err(e),
+    };
     let _ = x
         .state
         .store
         .release_read_lease(tenant, &coll, lease.lease_id)
         .await;
     result
+}
+
+/// Renew `lease` until it cannot be renewed any more. Another failure is tried again: the scan
+/// itself checks the lease before it answers.
+async fn keep_alive(x: &Exec<'_>, coll: CollectionId, lease: &ReadLease, ttl_ms: u64) -> SecError {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis((ttl_ms / 3).max(1))).await;
+        let renewed = x
+            .state
+            .store
+            .renew_read_lease(
+                &x.principal.tenant_id,
+                &coll,
+                lease.lease_id,
+                ttl_ms,
+                x.state.clock.now_ms(),
+            )
+            .await;
+        if let Err(e) = renewed
+            && e.code == ErrorCode::LeaseFenced
+        {
+            return e;
+        }
+    }
 }
 
 /// Consume the owner authorizations of `plans` and charge them to the query budget (spec

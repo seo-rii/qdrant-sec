@@ -434,7 +434,7 @@ PostgreSQL HA(동기 복제·승격)를 통한 무손실 복구는 지원 범위
   2. `POST /sec/v1/exports/{id}/page`를 `next`가 없을 때까지 부른다. 쪽마다 export lease를 갱신하므로 진행하는 동안 고정과 동결이 유지된다. 같은 cursor는 같은 쪽을 돌려준다.
   3. `POST /sec/v1/exports/{id}/finish`(`completed` 또는 `aborted`)로 고정을 푼다. 부르지 않으면 `limits.export_ttl_ms` 뒤 `aborted`되고 동결이 풀린다.
   쪽은 매니페스트에 이미 서명된 항목의 일부이므로 SDK는 마지막 쪽까지 읽어 항목 수와 content digest가 매니페스트와 같을 때만 완료로 본다.
-- 끝났거나 lease가 만료된 export의 쪽 요청은 `LEASE_FENCED`다. **같은 `create_export` 요청**(같은 `request_id`와 본문)을 다시 보내면 상태가 그대로인 한 같은 export가 다시 고정되어 이어진다(SDK가 자동으로 한다). 고정했던 상태가 GC되었거나 매니페스트가 바뀌었으면 `STALE_REVISION`이므로 새 `request_id`로 다시 시작한다. 같은 `request_id`에 다른 요청은 `REPLAY_CONFLICT`다.
+- 끝났거나 lease가 만료된 export의 쪽 요청은 `LEASE_FENCED`다. **같은 `create_export` 요청**(같은 `request_id`와 본문)을 다시 보내면 상태가 그대로인 한 같은 export가 다시 고정되어 이어진다(SDK가 자동으로 한다). 고정했던 상태가 GC되었거나 매니페스트가 바뀌었으면(키 회전) `STALE_REVISION`이므로 새 `request_id`로 다시 시작한다. `RecordFreshness` 기준점을 쓰는 클라이언트는 export를 요청할 때의 기준점과 비교하므로 읽는 동안의 쓰기는 문제가 없지만, 그 사이 레코드를 쓴 뒤 새 `PagedExport`로 옛 요청을 이으면 옛 레코드가 거부된다. 이때도 새 `request_id`를 쓴다. 같은 `request_id`에 다른 요청은 `REPLAY_CONFLICT`다.
 - tenant 하나가 동시에 진행할 수 있는 export는 `quotas.max_concurrent_exports_per_tenant`(기본 8)개다. 넘으면 `BUDGET_EXCEEDED`이고, 버려진 export는 lease 만료나 `admin export-abort`로 풀린다.
 - owner는 export의 `checkpoint_commitment`와 일치하는 checkpoint를 별도로 보관한다(스펙 §19). 서버 export만으로 private 검색 상태를 복원할 수 없다.
 - export의 import는 새 collection과 incarnation을 만든다(§9).

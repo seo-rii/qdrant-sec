@@ -81,34 +81,41 @@ pub(super) async fn create(
     revision: Option<u64>,
     content: ExportContent,
 ) -> Result<CommandOutput, SecError> {
+    let (joined, result) = produce_pinned(x, ctx, request.clone(), revision, content).await?;
+    let result = match result {
+        // The export this request joined ended meanwhile (its own request was dropped, for
+        // example): pin it again and own it.
+        Err(e) if joined && e.code == ErrorCode::LeaseFenced => {
+            produce_pinned(x, ctx, request, revision, content).await?.1
+        }
+        r => r,
+    };
+    result.map(CommandOutput::Export)
+}
+
+/// Pin the export of `request`, or join it, and answer it: whether it was joined, and the
+/// response. An export this request pinned is over when the response fails.
+async fn produce_pinned(
+    x: &Exec<'_>,
+    ctx: &CollectionContext,
+    request: ExportRequestKey,
+    revision: Option<u64>,
+    content: ExportContent,
+) -> Result<(bool, Result<ExportResponse, SecError>), SecError> {
     let tenant = x.principal.tenant_id.clone();
     let coll = ctx.collection_id();
-    let new_id = ExportId::new_random();
     let paged = request.join;
-    let pin = x
-        .state
-        .store
-        .create_export(CreateExportInput {
-            tenant_id: tenant.clone(),
-            collection_id: coll,
-            export_id: new_id,
-            request: Some(request),
-            data_generation: revision,
-            ttl_ms: x.state.config.limits.export_ttl_ms,
-            now_ms: x.now_ms,
-        })
-        .await?;
-    let export_id = pin.export_id;
-    // A retry that joined a paged export must not end it: the client may be reading its pages.
-    let owned = !paged || export_id == new_id;
-    let mut guard = FinishGuard {
-        store: x.state.store.clone(),
-        clock: x.state.clock.clone(),
-        tenant: tenant.clone(),
-        collection: coll,
-        export_id,
-        armed: owned,
+    let input = CreateExportInput {
+        tenant_id: tenant.clone(),
+        collection_id: coll,
+        export_id: ExportId::new_random(),
+        request: Some(request),
+        data_generation: revision,
+        ttl_ms: x.state.config.limits.export_ttl_ms,
+        now_ms: x.state.clock.now_ms(),
     };
+    let (pin, mut guard) = pin_guarded(x, input).await?;
+    let (export_id, joined) = (pin.export_id, !guard.armed);
     let produced = produce(x, ctx, &pin, content, paged).await;
     let status = match &produced {
         Ok(_) if paged => {
@@ -116,7 +123,7 @@ pub(super) async fn create(
             None
         }
         Ok(_) => Some(ExportStatus::Completed),
-        Err(_) => owned.then_some(ExportStatus::Aborted),
+        Err(_) => (!joined).then_some(ExportStatus::Aborted),
     };
     let finished = match status {
         Some(status) => {
@@ -132,9 +139,35 @@ pub(super) async fn create(
         None => Ok(()),
     };
     drop(guard);
-    let response = produced?;
-    finished?;
-    Ok(CommandOutput::Export(response))
+    Ok((joined, produced.and_then(|r| finished.map(|()| r))))
+}
+
+/// Pin an export together with the guard that ends it, armed unless the export was joined. The
+/// pin is taken in a task of its own: a request dropped while the store commits the pin would
+/// otherwise leave it without a guard.
+async fn pin_guarded(
+    x: &Exec<'_>,
+    input: CreateExportInput,
+) -> Result<(ExportPin, FinishGuard), SecError> {
+    let (store, clock) = (x.state.store.clone(), x.state.clock.clone());
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let created = store.create_export(input).await.map(|created| {
+            let guard = FinishGuard {
+                store,
+                clock,
+                tenant: created.pin.tenant_id.clone(),
+                collection: created.pin.collection_id,
+                export_id: created.pin.export_id,
+                // The client of the request that owns a joined export may be reading its pages.
+                armed: !created.joined,
+            };
+            (created.pin, guard)
+        });
+        // Nobody receives it: the guard is dropped here and ends the export.
+        let _ = send.send(created);
+    });
+    receive.await.map_err(|_| SecError::internal())?
 }
 
 /// First position of an export of `content`.

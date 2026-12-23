@@ -22,6 +22,14 @@ use crate::{DurableNonceAllocator, StateStore, types::*};
 
 use ErrorCode::*;
 
+/// The pin of a created export, for cases that do not look at who owns it.
+async fn create_export(
+    s: &dyn StateStore,
+    input: CreateExportInput,
+) -> crate::StoreResult<ExportPin> {
+    Ok(s.create_export(input).await?.pin)
+}
+
 async fn store(b: &Arc<dyn Backend>) -> Arc<dyn StateStore> {
     ok(b.open(StoreConfig::default()).await, "open store")
 }
@@ -2489,15 +2497,18 @@ pub async fn expired_session_requires_recovery(b: Arc<dyn Backend>) {
         "clear recovery_required",
     );
     expect_code(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: ExportId::new_random(),
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: later,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: ExportId::new_random(),
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: later,
+            },
+        )
         .await,
         RecoveryRequired,
         "export while recovery is required",
@@ -2874,8 +2885,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     };
     let g = fx.open(&*s, SessionKind::Search, now).await;
     expect_code(
-        s.create_export(input(ExportId::new_random(), 10 * MIN, now))
-            .await,
+        create_export(&*s, input(ExportId::new_random(), 10 * MIN, now)).await,
         LeaseFenced,
         "export during a session",
     );
@@ -2886,7 +2896,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     );
 
     let e1 = ExportId::new_random();
-    let pin = ok(s.create_export(input(e1, 10 * MIN, now)).await, "export");
+    let pin = ok(create_export(&*s, input(e1, 10 * MIN, now)).await, "export");
     assert!(pin.freezes_sessions);
     assert_eq!((pin.data_generation, pin.access_revision), (1, 2));
     assert_eq!(pin.root_set, fx.head.root_set);
@@ -2915,13 +2925,12 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
         "unfreeze held by export",
     );
     expect_code(
-        s.create_export(input(e1, MIN, now)).await,
+        create_export(&*s, input(e1, MIN, now)).await,
         AlreadyExists,
         "duplicate export",
     );
     expect_code(
-        s.create_export(input(ExportId::new_random(), MIN, now))
-            .await,
+        create_export(&*s, input(ExportId::new_random(), MIN, now)).await,
         Unavailable,
         "second freezing export",
     );
@@ -2971,7 +2980,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     );
     expect_code(
         s.export_buckets(&t, &c, &e1, &hnsw, None, 4, now).await,
-        InvalidArgument,
+        LeaseFenced,
         "finished export",
     );
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
@@ -2984,7 +2993,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
 
     // An export whose lease expired cannot be read; aborting it lifts the freeze.
     let e2 = ExportId::new_random();
-    ok(s.create_export(input(e2, MIN, now)).await, "export 2");
+    ok(create_export(&*s, input(e2, MIN, now)).await, "export 2");
     expect_code(
         s.export_buckets(&t, &c, &e2, &hnsw, None, 4, now + 2 * MIN)
             .await,
@@ -3023,7 +3032,10 @@ pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
         ttl_ms: MIN,
         now_ms: now,
     };
-    let first = ok(s.create_export(input("x1", "x1", true, T0)).await, "export");
+    let first = ok(
+        create_export(&*s, input("x1", "x1", true, T0)).await,
+        "export",
+    );
     assert_eq!(first.request, Some((rid("x1"), dg("x1"))));
     assert_eq!(
         first.manifest_digest,
@@ -3035,18 +3047,18 @@ pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
     );
     assert_eq!(
         ok(
-            s.create_export(input("x1", "x1", true, T0 + 1)).await,
+            create_export(&*s, input("x1", "x1", true, T0 + 1)).await,
             "join"
         ),
         first
     );
     expect_code(
-        s.create_export(input("x1", "x1", false, T0 + 1)).await,
+        create_export(&*s, input("x1", "x1", false, T0 + 1)).await,
         OutcomePending,
         "retry of a single-response export still being produced",
     );
     expect_code(
-        s.create_export(input("x1", "other", true, T0 + 1)).await,
+        create_export(&*s, input("x1", "other", true, T0 + 1)).await,
         ReplayConflict,
         "request id reused for another export",
     );
@@ -3062,7 +3074,7 @@ pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
         "finish",
     );
     let again = ok(
-        s.create_export(input("x1", "x1", false, T0 + 4)).await,
+        create_export(&*s, input("x1", "x1", false, T0 + 4)).await,
         "retry after the finish",
     );
     assert_eq!(again.export_id, first.export_id);
@@ -3092,7 +3104,7 @@ pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
     // Its producer died (the lease ran out): a retry takes over; the old lease is gone.
     let later = T0 + 2 * MIN;
     let third = ok(
-        s.create_export(input("x1", "x1", false, later)).await,
+        create_export(&*s, input("x1", "x1", false, later)).await,
         "retry after the lease expired",
     );
     assert_eq!(third.export_id, first.export_id);
@@ -3109,16 +3121,32 @@ pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
     // Once the exported generation was collected, the retry cannot be answered any more.
     ok(s.gc_record_versions(&t, &c, later).await, "gc");
     expect_code(
-        s.create_export(input("x1", "x1", false, later)).await,
+        create_export(&*s, input("x1", "x1", false, later)).await,
         StaleRevision,
         "retry of a collected generation",
     );
     // Other request ids, and requests without one, are exports of their own.
     let other = ok(
-        s.create_export(input("x2", "x2", true, later)).await,
+        create_export(&*s, input("x2", "x2", true, later)).await,
         "other request",
     );
     assert_ne!(other.export_id, first.export_id);
+    // Only a request that found the export running leaves it to its owner.
+    for (what, finish, joined) in [("running", false, true), ("finished", true, false)] {
+        if finish {
+            ok(
+                s.finish_export(&t, &c, &other.export_id, ExportStatus::Completed, later)
+                    .await,
+                "finish",
+            );
+        }
+        let r = ok(s.create_export(input("x2", "x2", true, later)).await, what);
+        assert_eq!(
+            (r.pin.export_id, r.joined),
+            (other.export_id, joined),
+            "{what}"
+        );
+    }
 }
 
 /// A private export's retry is answered only while the head it exported is still current.
@@ -3140,13 +3168,13 @@ pub async fn private_export_retry_needs_the_same_head(b: Arc<dyn Backend>) {
         ttl_ms: MIN,
         now_ms: now,
     };
-    let first = ok(s.create_export(input(now)).await, "export");
+    let first = ok(create_export(&*s, input(now)).await, "export");
     ok(
         s.finish_export(&t, &c, &first.export_id, ExportStatus::Completed, now)
             .await,
         "finish",
     );
-    let again = ok(s.create_export(input(now)).await, "retry");
+    let again = ok(create_export(&*s, input(now)).await, "retry");
     assert_eq!(again.export_id, first.export_id);
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Frozen);
     ok(
@@ -3157,7 +3185,7 @@ pub async fn private_export_retry_needs_the_same_head(b: Arc<dyn Backend>) {
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
     fx.search(&*s, "moves-the-head", now + 1).await;
     expect_code(
-        s.create_export(input(now + 2)).await,
+        create_export(&*s, input(now + 2)).await,
         StaleRevision,
         "retry after the head moved",
     );
@@ -3417,19 +3445,19 @@ pub async fn tenant_quotas(b: Arc<dyn Backend>) {
         ttl_ms: MIN,
         now_ms: now,
     };
-    let e1 = ok(one.create_export(input("e1", now)).await, "export 1");
+    let e1 = ok(create_export(&*one, input("e1", now)).await, "export 1");
     expect_code(
-        one.create_export(input("e2", now)).await,
+        create_export(&*one, input("e2", now)).await,
         BudgetExceeded,
         "second concurrent export",
     );
     assert_eq!(
-        ok(one.create_export(input("e1", now)).await, "join"),
+        ok(create_export(&*one, input("e1", now)).await, "join"),
         e1,
         "a retry is not a second export"
     );
     ok(
-        one.create_export(input("e2", now + 2 * MIN)).await,
+        create_export(&*one, input("e2", now + 2 * MIN)).await,
         "an export whose lease expired does not count",
     );
 }
@@ -3453,15 +3481,18 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     let e = ExportId::new_random();
     let pin = ok(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: 10 * MIN,
-            now_ms: T0,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: 10 * MIN,
+                now_ms: T0,
+            },
+        )
         .await,
         "export",
     );
@@ -3510,7 +3541,7 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     expect_code(
         s.export_records(&t, &c, &e, None, 2, T0 + 2).await,
-        InvalidArgument,
+        LeaseFenced,
         "finished export",
     );
     let gc = ok(
@@ -3519,15 +3550,18 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     assert_eq!(gc.floor, 4);
     expect_code(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: ExportId::new_random(),
-            data_generation: Some(1),
-            ttl_ms: MIN,
-            now_ms: T0 + 3,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: ExportId::new_random(),
+                data_generation: Some(1),
+                ttl_ms: MIN,
+                now_ms: T0 + 3,
+            },
+        )
         .await,
         StaleRevision,
         "export below the floor",
@@ -4225,15 +4259,18 @@ pub async fn history_is_collected_after_retention(b: Arc<dyn Backend>) {
     );
     let e = ExportId::new_random();
     ok(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: T0,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: T0,
+            },
+        )
         .await,
         "export",
     );
@@ -4563,15 +4600,18 @@ pub async fn stale_export_freeze_is_lifted(b: Arc<dyn Backend>) {
     let now = T0 + MIN;
     let e = ExportId::new_random();
     let pin = ok(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: now,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: now,
+            },
+        )
         .await,
         "export",
     );
@@ -4595,15 +4635,18 @@ pub async fn stale_export_freeze_is_lifted(b: Arc<dyn Backend>) {
     let t2 = later + 11 * MIN;
     assert_eq!(ok(s.expire_sessions(t2).await, "expire"), 1);
     ok(
-        s.create_export(CreateExportInput {
-            request: None,
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e2,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: t2,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e2,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: t2,
+            },
+        )
         .await,
         "export 2",
     );
@@ -4625,6 +4668,21 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         "write",
     );
     let before = ok(s.get_collection(t, c).await, "get");
+    // An export pinned before the rotation: its items are sealed under the old key epoch.
+    let export = |now: u64| CreateExportInput {
+        request: Some(ExportRequestKey {
+            request_id: rid("x"),
+            request_digest: dg("x"),
+            join: true,
+        }),
+        tenant_id: t.clone(),
+        collection_id: *c,
+        export_id: ExportId::new_random(),
+        data_generation: None,
+        ttl_ms: MIN,
+        now_ms: now,
+    };
+    let pinned = ok(create_export(&*s, export(T0)).await, "export");
     // A write planned (and sealed) against the pre-rotation manifest, committed only after the
     // rotation below: it must not land under the superseded key epoch.
     let mut slow = fx.put("slow", None, &[("b", "en")], T0);
@@ -4672,6 +4730,20 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         after.head.head.access_revision,
         before.head.head.access_revision + 1
     );
+    // The running export stays readable; a retry of its request is not answered with the new
+    // manifest, neither while it runs nor later.
+    ok(
+        s.export_records(t, c, &pinned.export_id, None, 10, T0 + 1)
+            .await,
+        "page of the export",
+    );
+    for now in [T0 + 1, T0 + 2 * MIN] {
+        expect_code(
+            s.create_export(export(now)).await,
+            StaleRevision,
+            "export retry after a rotation",
+        );
+    }
     // Records remain readable at the new head.
     let page = ok(
         s.scan_records(t, c, after.head.head.data_generation, None, 10)

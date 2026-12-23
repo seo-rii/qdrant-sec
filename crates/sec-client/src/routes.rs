@@ -22,6 +22,7 @@ use serde::Deserialize;
 
 use crate::client::{Method, PreparedRequest, SecClient, decode};
 use crate::error::{Result, err, integrity, invalid};
+use crate::freshness::RecordFloor;
 use crate::head_freshness::{HeadFloor, follows};
 use crate::meta::RequestMetaBuilder;
 use crate::verify::{ExpectedReceipt, Verifier};
@@ -72,6 +73,15 @@ impl ReceiptBody {
             ReceiptBody::Bare(r) => r,
         }
     }
+}
+
+/// A created export: the collection view it was checked against, the answer, and the record
+/// marks from before the request ([`crate::RecordFreshness::floor`]; `None` without an anchor
+/// or for an explicit revision).
+pub(crate) struct StartedExport {
+    pub(crate) view: CollectionView,
+    pub(crate) response: ExportResponse,
+    pub(crate) floor: Option<RecordFloor>,
 }
 
 /// An authoritative search of the latest revision must not answer from an older generation
@@ -569,11 +579,11 @@ impl SecClient {
         if req.paged {
             return Err(invalid("use paged_export for an export in pages"));
         }
-        let (view, e) = self.start_export(id, req).await?;
-        crate::verify::verify_export_content(&e)?;
-        self.check_export_items(&view, req.revision, &e.items)
+        let e = self.start_export(id, req).await?;
+        crate::verify::verify_export_content(&e.response)?;
+        self.check_export_items(&e.view, e.floor.as_ref(), &e.response.items)
             .await?;
-        Ok(e)
+        Ok(e.response)
     }
 
     /// Send an export request; the signature and identity of the returned manifest are
@@ -583,11 +593,15 @@ impl SecClient {
         &self,
         id: &CollectionId,
         req: &CreateExportRequest,
-    ) -> Result<(CollectionView, ExportResponse)> {
+    ) -> Result<StartedExport> {
         let view = if self.head_freshness().is_some() {
             self.get_collection(id).await?
         } else {
             self.collection(id).await?
+        };
+        let floor = match self.record_freshness() {
+            Some(a) if req.revision.is_none() => Some(a.floor(&view.manifest.manifest)?),
+            _ => None,
         };
         let p = PreparedRequest::json(
             Method::Post,
@@ -595,9 +609,14 @@ impl SecClient {
             Some(req.request_id.clone()),
             req,
         )?;
-        let e: ExportResponse = self.send_json(&p).await?;
-        self.check_export_manifest(&view, req, &e.manifest).await?;
-        Ok((view, e))
+        let response: ExportResponse = self.send_json(&p).await?;
+        self.check_export_manifest(&view, req, &response.manifest)
+            .await?;
+        Ok(StartedExport {
+            view,
+            response,
+            floor,
+        })
     }
 
     async fn check_export_manifest(
@@ -624,11 +643,12 @@ impl SecClient {
     }
 
     /// Checks of exported items besides the signed content digest: like the records of
-    /// [`Self::get_records`]. `items` hold every logical id at most once.
+    /// [`Self::get_records`]. `items` hold every logical id at most once. `floor`: the record
+    /// marks from before the export was requested (`None` for an explicit past revision).
     pub(crate) async fn check_export_items(
         &self,
         view: &CollectionView,
-        revision: Option<u64>,
+        floor: Option<&RecordFloor>,
         items: &[ExportItem],
     ) -> Result<()> {
         let cm = &view.manifest.manifest;
@@ -646,9 +666,9 @@ impl SecClient {
             checked.push(r.clone());
         }
         if let Some(anchor) = self.record_freshness() {
-            match revision {
-                None => anchor.check_read(cm, &checked)?,
-                Some(_) => anchor.check_manifest(cm)?,
+            match floor {
+                Some(floor) => anchor.check_read_since(floor, cm, &checked)?,
+                None => anchor.check_manifest(cm)?,
             }
         }
         Ok(())

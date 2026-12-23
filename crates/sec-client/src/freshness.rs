@@ -86,6 +86,10 @@ pub struct RecordFreshness {
     file: AnchorFile<FreshnessFile>,
 }
 
+/// The marks a collection had before a request was sent ([`RecordFreshness::floor`]).
+#[derive(Debug, Clone, Default)]
+pub struct RecordFloor(BTreeMap<LogicalId, Mark>);
+
 /// Current Unix time in microseconds (default owner record versions).
 fn unix_micros() -> u64 {
     std::time::SystemTime::now()
@@ -230,13 +234,46 @@ impl RecordFreshness {
         })
     }
 
+    /// The marks of `manifest`'s collection now: take them before a request whose answer is
+    /// checked with [`Self::check_read_since`].
+    pub fn floor(&self, manifest: &SecurityManifest) -> Result<RecordFloor> {
+        let mut file = self.file.read()?;
+        Ok(RecordFloor(
+            file.collections
+                .remove(&manifest.collection_id)
+                .map(|a| a.records)
+                .unwrap_or_default(),
+        ))
+    }
+
     /// Check records read at the latest revision against the anchor and raise the marks.
     /// Every record must carry an owner version (verified by its signature beforehand), and a
     /// logical id may appear only once: a latest-revision read holds one version per id, and a
     /// repeated id would let a lower duplicate pass next to a higher one and lower the mark.
     pub fn check_read(&self, manifest: &SecurityManifest, records: &[RecordView]) -> Result<()> {
+        self.check(manifest, None, records)
+    }
+
+    /// Like [`Self::check_read`] for records of a state that was the latest when `floor` was
+    /// taken: writes and deletions made since then do not make them look rolled back.
+    pub fn check_read_since(
+        &self,
+        floor: &RecordFloor,
+        manifest: &SecurityManifest,
+        records: &[RecordView],
+    ) -> Result<()> {
+        self.check(manifest, Some(floor), records)
+    }
+
+    fn check(
+        &self,
+        manifest: &SecurityManifest,
+        floor: Option<&RecordFloor>,
+        records: &[RecordView],
+    ) -> Result<()> {
         self.file.update(|f| {
             let a = Self::anchor(f, manifest)?;
+            let marks = floor.map_or(&a.records, |f| &f.0);
             let mut seen = BTreeSet::new();
             for r in records {
                 if !seen.insert(&r.logical_id) {
@@ -245,7 +282,7 @@ impl RecordFreshness {
                 let Some(v) = r.owner_version else {
                     return Err(integrity("record carries no owner record version"));
                 };
-                if let Some(m) = a.records.get(&r.logical_id) {
+                if let Some(m) = marks.get(&r.logical_id) {
                     if v < m.version {
                         return Err(integrity(
                             "the service returned an older version of a record (rollback)",
@@ -262,8 +299,8 @@ impl RecordFreshness {
                         version: 0,
                         deleted: false,
                     });
-                    // Marks only rise.
-                    if v >= m.version {
+                    // Marks only rise, and a deletion stands against the version it covered.
+                    if v > m.version {
                         *m = Mark {
                             version: v,
                             deleted: false,

@@ -3965,7 +3965,7 @@ impl StateStore for PgStore {
         })
     }
 
-    async fn create_export(&self, input: CreateExportInput) -> StoreResult<ExportPin> {
+    async fn create_export(&self, input: CreateExportInput) -> StoreResult<CreatedExport> {
         let t = &input.tenant_id;
         let cid = &input.collection_id;
         self.expire_coll(t, cid, input.now_ms).await?;
@@ -3991,8 +3991,13 @@ impl StateStore for PgStore {
             if let Some((k, p)) = &earlier {
                 c.not_deleted()?;
                 let lease = load_lease(&tx, t, cid, p.lease_id, true).await?;
-                match logic::plan_export_retry(p, lease.as_ref(), k, input.now_ms)? {
-                    logic::ExportRetry::Join => return Ok(p.clone()),
+                match logic::plan_export_retry(&c, p, lease.as_ref(), k, input.now_ms)? {
+                    logic::ExportRetry::Join => {
+                        return Ok(CreatedExport {
+                            pin: p.clone(),
+                            joined: true,
+                        });
+                    }
                     logic::ExportRetry::Again => {}
                 }
             } else if opt_row(
@@ -4063,7 +4068,7 @@ impl StateStore for PgStore {
                 c.meta.frozen_by_export = Some(pin.export_id);
                 save_coll(&tx, t, cid, &c).await?;
             }
-            Ok(pin)
+            Ok(CreatedExport { pin, joined: false })
         })
     }
 

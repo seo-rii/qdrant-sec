@@ -4,14 +4,19 @@
 
 mod common;
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::suite::{expect_err, fake_backend, search, view, write_req};
 use common::*;
 use sec_ckks::CkksBackend;
 use sec_ckks::fake::encode_fake_ciphertext;
 use sec_crypto::sign::{CkksQueryAuthorization, sign_ckks_query, verify_export_manifest};
+use sec_policy::Principal;
+use sec_protocol::SecError;
 use sec_protocol::manifest::SecurityManifest;
+use sec_protocol::profile::Permission;
 use sec_protocol::routes;
 use sec_protocol::sha256;
 use sec_protocol::wire::{
@@ -19,6 +24,8 @@ use sec_protocol::wire::{
     ExportPageResponse, ExportResponse, MAX_SEARCH_BATCH, PublicFilter, SearchBatchRequest,
     SearchQuery, SearchRequest, export_content_digest, export_item_digest, public_filter_digest,
 };
+use sec_service::{Command, CommandOutput, execute};
+use sec_state::ExportStatus;
 use serde_json::{Value, json};
 
 /// Run `$body` on both stores; PostgreSQL is skipped when it is not configured.
@@ -42,6 +49,157 @@ macro_rules! on_both_stores {
 on_both_stores!(batch_search_mem, batch_search_pg, batch_search);
 on_both_stores!(single_use_mem, single_use_pg, single_use_survives_a_restart);
 on_both_stores!(paged_export_mem, paged_export_pg, paged_export);
+on_both_stores!(slow_batch_mem, slow_batch_pg, a_slow_batch_keeps_its_lease);
+
+/// Scores like the fake backend, but takes its time.
+struct SlowBackend(Arc<sec_ckks::fake::FakeBackend>);
+
+#[async_trait::async_trait]
+impl CkksBackend for SlowBackend {
+    async fn context_info(&self) -> Result<sec_ckks::ContextInfo, SecError> {
+        self.0.context_info().await
+    }
+
+    async fn export_public(&self) -> Result<sec_ckks::protocol::PublicMaterial, SecError> {
+        self.0.export_public().await
+    }
+
+    async fn encrypt(&self, vectors: &[Vec<f64>]) -> Result<Vec<Vec<u8>>, SecError> {
+        self.0.encrypt(vectors).await
+    }
+
+    async fn score_batch(
+        &self,
+        plan: &sec_ckks::protocol::EvalPlan,
+        query_ct: &[u8],
+        record_cts: &[&[u8]],
+    ) -> Result<Vec<f64>, SecError> {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.0.score_batch(plan, query_ct, record_cts).await
+    }
+}
+
+/// Scoring one fetched page for every query of a batch takes longer than the scan lease.
+async fn a_slow_batch_keeps_its_lease(store: StoreChoice) {
+    let fake = fake_backend();
+    let Some(h) = Harness::start(Options {
+        store,
+        ckks_backends: vec![Arc::new(SlowBackend(fake.clone())) as Arc<dyn CkksBackend>],
+        ckks_extra: "scan_lease_ttl_ms = 1500".into(),
+        ..Options::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let t = trusted_corpus(&h, &fake).await;
+    let queries = (0..6)
+        .map(|i| signed_query(&h, &t.manifest, &t.owner, &format!("q{i}"), [1.0; 4], None))
+        .collect();
+    let r = h
+        .ok(
+            &coll_path(&t.view, "/search:batch"),
+            TOK_READER,
+            &batch(queries),
+        )
+        .await;
+    assert_eq!(r["results"].as_array().expect("results").len(), 6);
+    h.finish().await;
+}
+
+/// Poll `f` for at most `d`; whether it is done.
+async fn drive<F: Future + Unpin>(f: &mut F, d: Duration) -> bool {
+    tokio::time::timeout(d, f).await.is_ok()
+}
+
+/// Requests cut off while they produce a paged export (on PostgreSQL, where producing takes
+/// several round trips).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_paged_exports_do_not_block_their_retry_pg() {
+    let Some(h) = Harness::start(Options {
+        store: StoreChoice::Pg,
+        ..Options::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let mut m = managed_manifest(&h, TENANT_A, 4);
+    m.limits.max_batch_records = 64;
+    let created = h.create(TOK_ADMIN, &m, None).await;
+    let v = view(&h, &created).await;
+    let records = (0..40)
+        .map(|i| managed_record(&format!("r{i:02}"), vec![1.0; 4], "secret", "en", i))
+        .collect();
+    h.ok(
+        &coll_path(&v, "/records:write"),
+        TOK_ADMIN,
+        &write_req(meta(&h, &v, "w", None), records),
+    )
+    .await;
+    let (t, c) = (tenant(TENANT_A), v.manifest.manifest.collection_id);
+    let admin = Principal::new("admin", t.clone(), Permission::ALL.iter().copied());
+    let command = |id: &str| {
+        Command::Policy(sec_policy::Command::CreateExport {
+            collection_id: c,
+            request: CreateExportRequest {
+                tenant_id: t.clone(),
+                request_id: rid(id),
+                revision: None,
+                paged: true,
+            },
+        })
+    };
+    let store = &h.state.store;
+    let export_id = |out: CommandOutput| match out {
+        CommandOutput::Export(e) => e.manifest.manifest.export_id,
+        _ => panic!("not an export"),
+    };
+
+    // A finished export is pinned again by a request that is then dropped: it is aborted.
+    let first = execute(&h.state, &admin, command("again"))
+        .await
+        .expect("export");
+    let first = export_id(first);
+    let now = h.state.clock.now_ms();
+    store
+        .finish_export(&t, &c, &first, ExportStatus::Completed, now)
+        .await
+        .expect("finish");
+    let status = || async { store.get_export(&t, &c, &first).await.expect("get").status };
+    {
+        let mut again = Box::pin(execute(&h.state, &admin, command("again")));
+        while status().await != ExportStatus::Producing {
+            assert!(
+                !drive(&mut again, Duration::from_micros(300)).await,
+                "too fast"
+            );
+        }
+    }
+    for _ in 0..200 {
+        if status().await == ExportStatus::Aborted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status().await, ExportStatus::Aborted);
+
+    // A request is dropped while its retry is at any point of joining it: the retry succeeds.
+    for steps in 0..24u64 {
+        let id = format!("race-{steps}");
+        let mut dropped = Box::pin(execute(&h.state, &admin, command(&id)));
+        drive(&mut dropped, Duration::from_micros(3_000 + 250 * steps)).await;
+        let mut retry = Box::pin(execute(&h.state, &admin, command(&id)));
+        let done = drive(&mut retry, Duration::from_micros(400 * steps)).await;
+        drop(dropped);
+        if !done {
+            retry
+                .await
+                .unwrap_or_else(|e| panic!("retry {steps}: {e:?}"));
+        }
+    }
+    h.finish().await;
+}
 
 fn batch(searches: Vec<SearchRequest>) -> SearchBatchRequest {
     SearchBatchRequest {

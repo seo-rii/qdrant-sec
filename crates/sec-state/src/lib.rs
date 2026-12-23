@@ -521,8 +521,9 @@ pub trait StateStore: Send + Sync {
     /// request joins (`OutcomePending` otherwise); once it is finished or its lease expired,
     /// the same export is pinned again at the same revision, or `StaleRevision` when that
     /// revision, root set or manifest is no longer the one it was produced from. The request
-    /// id with another digest is `ReplayConflict`.
-    async fn create_export(&self, input: CreateExportInput) -> StoreResult<ExportPin>;
+    /// id with another digest is `ReplayConflict`. A managed key rotation makes the manifest
+    /// another one, also while the export is still being produced.
+    async fn create_export(&self, input: CreateExportInput) -> StoreResult<CreatedExport>;
 
     async fn get_export(
         &self,

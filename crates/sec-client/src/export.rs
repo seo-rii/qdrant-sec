@@ -11,6 +11,11 @@
 //! export is **complete and exactly what the service signed** is only known at the end:
 //! [`PagedExport::finish`] compares the item count and the content digest with the signed
 //! manifest. Do not act on a partial export.
+//!
+//! With a [`crate::RecordFreshness`] anchor the items are compared with the versions the anchor
+//! knew when the export was requested, so writes made while it is read are no rollback. An
+//! export that another [`PagedExport`] started and this one continues (same request id) is
+//! older than that when records were written in between, and is refused; request a new one.
 
 use sec_protocol::ids::{CollectionId, ExportId, RequestId};
 use sec_protocol::wire::{
@@ -22,6 +27,8 @@ use sec_protocol::{Digest32, ErrorCode};
 
 use crate::client::SecClient;
 use crate::error::{Result, integrity};
+use crate::freshness::RecordFloor;
+use crate::routes::StartedExport;
 use crate::views::ExportStatusView;
 
 /// A paged export being read ([`SecClient::paged_export`]). Dropping it without
@@ -32,6 +39,7 @@ pub struct PagedExport {
     client: SecClient,
     request: CreateExportRequest,
     view: CollectionView,
+    floor: Option<RecordFloor>,
     manifest: SignedExportManifest,
     next: Option<ExportCursor>,
     digests: Vec<Digest32>,
@@ -59,15 +67,15 @@ impl PagedExport {
     pub(crate) fn new(
         client: SecClient,
         request: CreateExportRequest,
-        view: CollectionView,
-        created: ExportResponse,
+        created: StartedExport,
     ) -> PagedExport {
         PagedExport {
             client,
             request,
-            view,
-            manifest: created.manifest,
-            next: created.next,
+            view: created.view,
+            floor: created.floor,
+            manifest: created.response.manifest,
+            next: created.response.next,
             digests: Vec::new(),
             last: None,
         }
@@ -112,30 +120,39 @@ impl PagedExport {
         if page.items.is_empty() && page.next.is_some() {
             return Err(integrity("the service returned an empty export page"));
         }
+        let mut last = None;
         for item in &page.items {
             let at = Position::of(item);
-            if self.last.as_ref().is_some_and(|last| *last >= at) {
+            if last
+                .as_ref()
+                .or(self.last.as_ref())
+                .is_some_and(|l| *l >= at)
+            {
                 return Err(integrity("export items are out of order"));
             }
-            self.last = Some(at);
-            self.digests.push(export_item_digest(item));
+            last = Some(at);
         }
-        if self.items_read() > self.manifest.manifest.item_count {
+        if self.items_read() + page.items.len() as u64 > self.manifest.manifest.item_count {
             return Err(integrity("export item count does not match its manifest"));
         }
         self.client
-            .check_export_items(&self.view, self.request.revision, &page.items)
+            .check_export_items(&self.view, self.floor.as_ref(), &page.items)
             .await?;
+        // Only a page that passed counts as read: after a failure the same page is next.
+        self.digests
+            .extend(page.items.iter().map(export_item_digest));
+        self.last = last.or(self.last.take());
         self.next = page.next;
         Ok(Some(page.items))
     }
 
     /// The lease expired: the same request pins the same export again.
     async fn pin_again(&self) -> Result<()> {
-        let (_, again) = self
+        let again = self
             .client
             .start_export(&self.collection(), &self.request)
-            .await?;
+            .await?
+            .response;
         if again.manifest != self.manifest {
             return Err(integrity("the export changed while it was read"));
         }
@@ -204,13 +221,12 @@ impl SecClient {
             revision,
             paged: true,
         };
-        let (view, created) = self.start_export(id, &request).await?;
-        if !created.items.is_empty()
-            || created.next.is_none() != (created.manifest.manifest.item_count == 0)
-        {
+        let created = self.start_export(id, &request).await?;
+        let r = &created.response;
+        if !r.items.is_empty() || r.next.is_none() != (r.manifest.manifest.item_count == 0) {
             return Err(integrity("malformed paged export"));
         }
-        Ok(PagedExport::new(self.clone(), request, view, created))
+        Ok(PagedExport::new(self.clone(), request, created))
     }
 
     /// A whole export read in pages: like [`Self::create_export`], without its limit of one

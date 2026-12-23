@@ -260,14 +260,20 @@ impl HeadFreshness {
         Ok(raised)
     }
 
-    /// The service confirmed this client's deletion of the collection.
+    /// The service confirmed this client's deletion of the collection. Collection ids are never
+    /// reused, so this holds for a collection the anchor had not seen before as well.
     pub fn observe_deleted(&self, id: &CollectionId) -> Result<()> {
-        self.file.update(|f| match f.collections.get_mut(id) {
-            Some(m) if !m.deleted => {
-                m.deleted = true;
-                Ok(true)
-            }
-            _ => Ok(false),
+        self.file.update(|f| {
+            // Nothing else of a deleted mark is looked at.
+            let m = f.collections.entry(*id).or_insert(Mark {
+                incarnation_id: IncarnationId(uuid::Uuid::nil()),
+                access_revision: 0,
+                data_generation: 0,
+                head_digest: None,
+                manifest: None,
+                deleted: false,
+            });
+            Ok(!std::mem::replace(&mut m.deleted, true))
         })
     }
 
@@ -463,8 +469,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = HeadFreshness::at(dir.path().join("heads"));
         let m = manifest();
-        // Deleting a collection this anchor never saw records nothing.
-        a.observe_deleted(&m.collection_id).unwrap();
+        // Deleting a collection this anchor never saw is remembered too.
+        let unseen = manifest();
+        a.observe_deleted(&unseen.collection_id).unwrap();
+        refused(check(&a, &view(&unseen, 1, 1, b"x")), DELETED);
+        a.forget(&unseen.collection_id).unwrap();
+        check(&a, &view(&unseen, 1, 1, b"x")).unwrap();
         check(&a, &view(&m, 1, 1, b"x")).unwrap();
         a.observe_deleted(&m.collection_id).unwrap();
         a.observe_deleted(&m.collection_id).unwrap();
