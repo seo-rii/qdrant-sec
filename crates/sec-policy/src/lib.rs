@@ -80,7 +80,8 @@ use sec_protocol::ids::CollectionId;
 use sec_protocol::profile::{Consistency, Operation, Permission, Profile};
 use sec_protocol::request::request_digest;
 use sec_protocol::wire::{
-    CollectionStatus, SearchQuery, SearchRequest, SessionKind, public_filter_digest,
+    CollectionStatus, MAX_SEARCH_BATCH, SearchBatchRequest, SearchQuery, SearchRequest,
+    SessionKind, public_filter_digest,
 };
 use sec_protocol::{ErrorCode, SecError, sha256};
 
@@ -237,6 +238,10 @@ pub fn validate(
             collection_id,
             request,
         } => plan_search(collection_id, request, required(ctx)?, cfg),
+        Command::SearchBatch {
+            collection_id,
+            request,
+        } => plan_search_batch(collection_id, request, required(ctx)?, cfg),
         Command::Advanced { operation, .. } => {
             if command::ADVANCED_OPERATIONS.contains(&operation) {
                 fail(
@@ -331,8 +336,10 @@ pub fn validate(
             let ctx = required(ctx)?;
             Ok(ExecutionPlan::CreateExport {
                 collection_id,
+                request_digest: request.request_digest(&collection_id),
                 request_id: request.request_id,
                 revision: request.revision,
+                paged: request.paged,
                 content: if ctx.profile().is_private() {
                     ExportContent::OramBuckets
                 } else {
@@ -550,6 +557,55 @@ fn plan_search(
             "profile has no server-side search",
         ),
     }
+}
+
+/// Every search of the batch passes the checks of a single search; the batch adds only what
+/// they must share.
+fn plan_search_batch(
+    collection_id: CollectionId,
+    request: SearchBatchRequest,
+    ctx: &CollectionContext,
+    cfg: &PolicyConfig,
+) -> Result<ExecutionPlan, SecError> {
+    if request.searches.is_empty() {
+        return fail(ErrorCode::InvalidArgument, "a batch needs a search");
+    }
+    if request.searches.len() > MAX_SEARCH_BATCH {
+        return fail(ErrorCode::LimitExceeded, "too many searches in one batch");
+    }
+    let revision = request.searches[0].revision;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut plans = Vec::with_capacity(request.searches.len());
+    for search in request.searches {
+        if search.tenant_id != request.tenant_id {
+            return fail(
+                ErrorCode::PermissionDenied,
+                "request names a different tenant",
+            );
+        }
+        if search.revision != revision {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "the searches of a batch share one revision",
+            );
+        }
+        if !ids.insert(search.request_id.clone()) {
+            return fail(
+                ErrorCode::InvalidArgument,
+                "the searches of a batch need distinct request ids",
+            );
+        }
+        match plan_search(collection_id, search, ctx, cfg)? {
+            ExecutionPlan::SearchTrustedCkks(p) => plans.push(p),
+            _ => {
+                return fail(
+                    ErrorCode::UnsupportedCapability,
+                    "profile has no batch search",
+                );
+            }
+        }
+    }
+    Ok(ExecutionPlan::SearchTrustedCkksBatch(plans))
 }
 
 fn plan_import(

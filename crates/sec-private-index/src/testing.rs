@@ -195,7 +195,8 @@ struct Inner {
     /// Consumed owner open authorizations (digest of the signed message → session opened).
     consumed_opens: BTreeMap<Digest32, SessionId>,
     /// Executed owner abandons (digest of the signed message).
-    consumed_abandons: BTreeSet<Digest32>,
+    /// Digest of an executed abandon and the windows it revealed.
+    consumed_abandons: BTreeMap<Digest32, Vec<RecordedWindow>>,
     /// Simulated transfer time: the clock advances by this much before every read.
     read_clock_step_ms: u64,
 }
@@ -263,7 +264,7 @@ impl FakeServer {
                 transcript: Vec::new(),
                 max_request_bytes: None,
                 consumed_opens: BTreeMap::new(),
-                consumed_abandons: BTreeSet::new(),
+                consumed_abandons: BTreeMap::new(),
                 read_clock_step_ms: 0,
             }),
         })
@@ -695,7 +696,8 @@ impl Inner {
     }
 
     /// Owner abandon (like the service): resolves every unresolved operation at the head
-    /// without a commit and reports the windows they recorded; an exact retry answers 0.
+    /// without a commit and reports the windows they recorded; an exact retry answers 0 and
+    /// the same windows.
     fn abandon(&mut self, req: &AbandonSessionRequest) -> Result<AbandonSessionResponse, SecError> {
         if req.tenant_id != self.tenant {
             return Err(err(ErrorCode::NotFound, "unknown collection"));
@@ -717,8 +719,8 @@ impl Inner {
             status: sec_protocol::wire::CollectionStatus::Active,
             revealed_windows,
         };
-        if self.consumed_abandons.contains(&digest) {
-            return Ok(done(0, Vec::new()));
+        if let Some(revealed) = self.consumed_abandons.get(&digest) {
+            return Ok(done(0, revealed.clone()));
         }
         let now = self.now_ms;
         // Like the service: a live session fences the abandon, except a recovery of an
@@ -751,7 +753,7 @@ impl Inner {
                 }
             }
         }
-        self.consumed_abandons.insert(digest);
+        self.consumed_abandons.insert(digest, revealed.clone());
         Ok(done(abandoned, revealed))
     }
 

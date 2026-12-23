@@ -113,6 +113,9 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// What one tenant may keep in the state store.
+    #[serde(default)]
+    pub quotas: QuotasConfig,
     #[serde(default)]
     pub audit: AuditConfig,
     #[serde(default)]
@@ -218,6 +221,9 @@ pub struct ListenConfig {
     pub rest: SocketAddr,
     #[serde(default)]
     pub grpc: Option<SocketAddr>,
+    /// Prometheus listener (`GET /metrics` only, no authentication). Absent: no metrics.
+    #[serde(default)]
+    pub metrics: Option<SocketAddr>,
     /// After SIGTERM/SIGINT, how long in-flight requests may finish before the process exits.
     #[serde(default = "default_shutdown_grace")]
     pub shutdown_grace_ms: u64,
@@ -384,6 +390,9 @@ pub struct CkksConfig {
     /// TTL of the read lease that pins a full scan; renewed per page.
     #[serde(default = "default_scan_lease")]
     pub scan_lease_ttl_ms: u64,
+    /// Absent: the number of scored queries is not bounded.
+    #[serde(default)]
+    pub query_budget: Option<QueryBudgetConfig>,
     #[serde(default)]
     pub contexts: Vec<CkksContextConfig>,
 }
@@ -399,6 +408,18 @@ fn default_ckks_timeout() -> u64 {
 }
 fn default_scan_lease() -> u64 {
     60_000
+}
+
+/// `[ckks.query_budget]`: bound on scored CKKS queries per collection (SECURITY_MODEL §2.6).
+/// Every query of `search` and `search:batch` counts, signed or not, whether or not its scan
+/// succeeds afterwards; beyond the bound queries are `BUDGET_EXCEEDED` until the window ends.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryBudgetConfig {
+    /// Queries per collection and window, over all instances and callers.
+    pub max_queries: u64,
+    /// Length of the fixed window; it starts with the first query after the previous one.
+    pub window_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -470,11 +491,11 @@ pub struct LimitsConfig {
     /// TTL of an export's pin.
     #[serde(default = "default_export_ttl")]
     pub export_ttl_ms: u64,
-    /// Single-use keys (request nonces, signed CKKS queries) held in memory; beyond this new
-    /// keys are refused with `UNAVAILABLE` until older ones expire.
+    /// Request nonces held in memory in front of the state store's durable record; beyond
+    /// this new ones are refused with `UNAVAILABLE` until older ones expire.
     #[serde(default = "default_max_replay_entries")]
     pub max_replay_entries: usize,
-    /// Single-use keys one tenant may hold (default: three quarters of `max_replay_entries`),
+    /// Request nonces one tenant may hold (default: three quarters of `max_replay_entries`),
     /// so one tenant cannot exhaust the cache for the others.
     #[serde(default)]
     pub max_replay_entries_per_tenant: Option<usize>,
@@ -510,6 +531,54 @@ impl LimitsConfig {
             .unwrap_or(self.max_replay_entries - self.max_replay_entries / 4)
             .clamp(1, self.max_replay_entries.max(1))
     }
+}
+
+/// `[quotas]`: per-tenant storage quotas (spec §18), enforced in the state store over all
+/// instances. A request beyond one is `BUDGET_EXCEEDED`; retries, private commits, recoveries,
+/// aborts, abandons and collection deletes are never refused by a quota.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotasConfig {
+    /// Collections of one tenant, deleted ones included until their rows are purged
+    /// (`sessions.history_retention_ms`). 0: unlimited.
+    #[serde(default = "default_max_collections")]
+    pub max_collections_per_tenant: u64,
+    /// Rows of the operations history of one tenant. Default 0 (unlimited): the operations of
+    /// committed private searches are kept for the life of their collection, so a finite value
+    /// eventually refuses new sessions of a busy private collection until it is replaced.
+    #[serde(default)]
+    pub max_retained_operations_per_tenant: u64,
+    /// Exports one tenant may have in production at the same time. 0: unlimited.
+    #[serde(default = "default_max_exports")]
+    pub max_concurrent_exports_per_tenant: u64,
+}
+
+impl QuotasConfig {
+    pub fn tenant_quotas(&self) -> sec_state::TenantQuotas {
+        let bound = |v: u64| (v > 0).then_some(v);
+        sec_state::TenantQuotas {
+            max_collections: bound(self.max_collections_per_tenant),
+            max_retained_operations: bound(self.max_retained_operations_per_tenant),
+            max_concurrent_exports: bound(self.max_concurrent_exports_per_tenant),
+        }
+    }
+}
+
+impl Default for QuotasConfig {
+    fn default() -> Self {
+        QuotasConfig {
+            max_collections_per_tenant: default_max_collections(),
+            max_retained_operations_per_tenant: 0,
+            max_concurrent_exports_per_tenant: default_max_exports(),
+        }
+    }
+}
+
+fn default_max_collections() -> u64 {
+    10_000
+}
+fn default_max_exports() -> u64 {
+    8
 }
 
 fn default_body_read_timeout() -> u64 {
@@ -727,6 +796,13 @@ impl Config {
         if let Some(c) = &self.ckks {
             if c.allow_fake && !self.dev_mode {
                 return Err(cfg_err("ckks.allow_fake requires dev_mode = true"));
+            }
+            if let Some(b) = &c.query_budget
+                && (b.max_queries == 0 || b.window_ms == 0)
+            {
+                return Err(cfg_err(
+                    "ckks.query_budget.max_queries and window_ms must be positive",
+                ));
             }
             if !c.contexts.is_empty() {
                 if c.worker_path.is_none() || c.worker_sha256.is_none() {

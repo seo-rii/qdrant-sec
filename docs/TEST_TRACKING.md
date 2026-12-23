@@ -28,7 +28,7 @@ v2 자체의 바이트 회귀 기준은 레거시와 별개다: `crates/sec-prot
 | --- | --- | --- | --- | --- |
 | 1 | AEAD·envelope 무결성, nonce 예산, keyring, rotation | AAD가 tenant·collection·incarnation·field·key epoch를 묶어 다른 위치로 옮긴 암호문이 열리지 않음. nonce가 키당 재사용되지 않음. rotation 뒤 새 epoch로만 봉인 | `crates/sec-crypto/src/{aead,envelope,nonce,kdf}.rs` tests, `crates/sec-crypto/tests/v2_vectors.rs`, `crates/sec-state/tests/{mem,pg}_conformance.rs`(nonce 범위·writer epoch, PG), `crates/sec-service/tests/routes_mem.rs` `rotate_key_reseals_under_the_new_epoch`, `nonce_floor_detects_restore_and_reincarnate_recovers`, `crates/sec-service/src/{keyring,nonce_floor}.rs` tests(`snapshot_restore_of_floor_and_database_never_repeats_a_nonce`, `lost_floor_and_restore_acknowledged_never_repeats_a_nonce`, `concurrent_registration_is_not_an_anomaly`, `interleaved_registrations_resolve_one_intent_each`, `failed_registration_does_not_mask_a_foreign_epoch`, `failed_or_cancelled_registration_resolves_its_intent` 등 이중 복원·floor 분실·관리 명령 가시성·실패한 등록), `crates/sec-protocol/tests/vectors.rs` `vectors_match_the_independent_implementation` | 레거시의 프로세스 내 nonce 카운터는 DB writer epoch + floor 파일 + 등록별 무작위 counter base로 대체(ADR-0007) |
 | 2 | client payload 서명, blind index, replay | owner 서명 레코드만 받음, 같은 request의 재전송 거부 | `crates/sec-crypto/tests/signatures.rs` `record_signature_binds_identity_and_contents`, `crates/sec-policy/tests/rules.rs`(`idempotency_key_matches_plan_digest`, `request_expiry`, `policy_digest_mismatch`), `crates/sec-client/tests/ckks_profiles.rs` | blind index는 v2에 없음(스펙 §9). 이전 도구는 blind index를 쓰는 컬렉션을 legacy에 남긴다(`crates/sec-migrate/tests/inventory_verify.rs`) |
-| 3 | CKKS envelope, context digest, client query 서명, nonce replay | 다른 context·다른 키 집합의 암호문 거부, 질의 서명이 request id·filter·만료를 묶음, 같은 서명 질의 1회 | `crates/sec-ckks/src/{profile,protocol}.rs` tests, `crates/sec-ckks/tests/real_openfhe.rs`(OpenFHE), `crates/sec-service/tests/trusted_openfhe.rs`(OpenFHE), `crates/sec-client/tests/ckks_profiles.rs`, `crates/sec-policy/tests/rules.rs` `ckks_context_scoped_to_other_tenants_is_refused`, `crates/sec-service/tests/routes_mem.rs` `tenant_scoped_ckks_context_is_refused_to_other_tenants` | 질의 서명 replay는 인스턴스별 캐시(SECURITY_MODEL §4) |
+| 3 | CKKS envelope, context digest, client query 서명, nonce replay | 다른 context·다른 키 집합의 암호문 거부, 질의 서명이 request id·filter·만료를 묶음, 같은 서명 질의 1회 | `crates/sec-ckks/src/{profile,protocol}.rs` tests, `crates/sec-ckks/tests/real_openfhe.rs`(OpenFHE), `crates/sec-service/tests/trusted_openfhe.rs`(OpenFHE), `crates/sec-client/tests/ckks_profiles.rs`, `crates/sec-policy/tests/rules.rs` `ckks_context_scoped_to_other_tenants_is_refused`, `crates/sec-service/tests/routes_mem.rs` `tenant_scoped_ckks_context_is_refused_to_other_tenants` | 질의 서명 replay는 DB에 예약(SECURITY_MODEL §4, `batch_export_replay.rs` `single_use_survives_a_restart_*`) |
 | 4 | OpenFHE bridge 프로세스 hardening | 실행 파일 pin, 시간·출력 한도, 크래시·garbage 시 교체, 비결과 slot 미노출 | `crates/sec-ckks/tests/pool.rs`(`executable_pin_is_enforced`, `timeout_kills_and_replaces_the_worker`, `stderr_flood_is_counted_not_logged_and_replaces_the_worker`, `worker_cannot_write_files`, `cpu_limit_kills_a_spinning_worker`, `public_only_workers_refuse_scoring` 등), `crates/sec-ckks/tests/real_openfhe.rs`(`worker_confines_itself_after_load`, `unreduced_ciphertext_coefficients_are_rejected`, `key_directory_must_be_private`, `keygen_tightens_an_existing_directory_to_0700`, OpenFHE), `workers/openfhe-ckks/tests/fixtures_test.cpp` | 레거시의 landlock은 로드 후 자기 격리(Landlock + seccomp-bpf, `confine.cpp`)로 대체. netns는 없음(배포 계층, SECURITY_MODEL §7, §9 "worker 격리") |
 | 5 | 런타임 설정·정책 검증, Debug redaction | 허용 목록 밖 설정 거부, 비밀이 Debug·로그에 나오지 않음 | `crates/sec-service/src/config.rs` tests, `crates/sec-policy/tests/unknown_fields.rs`, `crates/sec-policy/tests/rules.rs`, `crates/sec-service/tests/leakage.rs`(PG, Qdrant) | |
 | 6 | capability parity·fingerprint | REST·gRPC가 같은 의미, capability 표가 유일한 결정 근거 | `crates/sec-policy/tests/capability_table.rs`, `crates/sec-service/tests/grpc_parity.rs`, CI의 `docs/SPEC.md` 표 생성 diff | fingerprint 바이트는 v2에 없음 |
@@ -121,6 +121,9 @@ v2 자체의 바이트 회귀 기준은 레거시와 별개다: `crates/sec-prot
 | `postgres_deadlines_are_applied` | pool 대기 시한과 `statement_timeout`이 `UNAVAILABLE`로 끝난다(PG) |
 | `postgres_verify_full_never_falls_back_to_plaintext` | `database.tls = "verify_full"`은 TLS가 없는 서버에 평문으로 떨어지지 않고 연결을 거부한다(PG) |
 
+| `metrics_count_results_and_refusals` | 메트릭 리스너는 `/metrics`만 제공하고, 감사와 같은 결과 수·한도 거부·permit·구성 요소 상태를 낸다. API 리스너에는 `/metrics`가 없다 |
+| `configured_quotas_are_enforced` | `[quotas]` 설정이 저장소까지 전달되어 컬렉션 수·동시 export를 넘는 요청이 `BUDGET_EXCEEDED`이고, 재시도와 다른 tenant에는 영향이 없다 |
+
 단위 시험: `sec-service` `app.rs` `per_tenant_bound_isolates_tenants`, `audit.rs` `write_failure_policy`·`dropped_request_is_still_audited`,
 `keyring.rs` `busy_key_does_not_block_other_keys`, `config.rs` `database_tls_mode_resolution`·
 `qdrant_plaintext_needs_loopback_or_opt_in`·`tenant_shares_default_to_three_quarters`, `sec-state` `pg/tls.rs`
@@ -129,6 +132,20 @@ v2 자체의 바이트 회귀 기준은 레거시와 별개다: `crates/sec-prot
 `plaintext_only_to_loopback_unless_allowed`·`redirects_are_not_followed`·`retry_keeps_outcome_pending_after_a_definitive_looking_error`,
 `sec-migrate` `scroll.rs` `http_scroll_refuses_plaintext_to_remote_hosts`·`http_scroll_caps_pages_without_content_length`.
 compat 감사 이벤트의 연산 분류와 대상 pseudonym은 `compat_proxy.rs`가 확인한다.
+
+## batch 검색·paged export·단일 사용·기준점
+
+| 시험 | 확인하는 불변식 |
+| --- | --- |
+| `sec-ckks` `scan.rs` `shared_scan_answers_like_single_scans`, `shared_scan_rejects_bad_arguments_and_sources` | 한 스캔을 나눠 쓰는 각 질의의 결과·횟수가 혼자 스캔했을 때와 같다(batch 크기 무관). 다른 revision·중복 id·만료된 lease는 오류 |
+| `sec-service/tests/batch_export_replay.rs` `batch_search_*` | batch 결과가 단일 검색과 같고, 하나라도 거부되면 전체가 거부된다(Mem·PG) |
+| `batch_export_replay.rs` `single_use_survives_a_restart_*` | 서명된 질의·요청 nonce의 재사용이 서비스 재시작 뒤에도 `REPLAY_CONFLICT`, 질의 예산이 재시작을 넘어 유지된다(Mem·PG) |
+| `batch_export_replay.rs` `slow_batch_*` | 한 쪽의 채점이 scan lease보다 오래 걸려도 batch가 끝난다(Mem·PG) |
+| `batch_export_replay.rs` `dropped_paged_exports_do_not_block_their_retry_pg` | 끊긴 요청이 다시 고정한 export는 중단되고, 끊긴 요청에 합류한 재시도는 성공한다(PG) |
+| `batch_export_replay.rs` `paged_export_*` | 쪽을 합치면 고정된 상태 전체이고 응답 한도 안이다. 같은 요청은 같은 export를 잇고, 끝난 export의 쪽은 `LEASE_FENCED`, 다른 요청은 `REPLAY_CONFLICT`(Mem·PG) |
+| `sec-client/tests/freshness_export.rs` | `HeadFreshness`가 옛 상태·삭제 부활·바뀐 매니페스트를 거부하고 정당한 재시도·키 회전은 받아들인다. 빠지거나 바뀐 쪽은 완료되지 않는다. private paged export는 끝날 때까지 동결한다 |
+| `sec-state` conformance(할당량, `single_use_*`, 멱등 export, abandon 재전송) | 두 저장소가 같은 규칙을 지킨다 |
+| `sec-state/tests/pg_locking.rs` `migration_0006_counts_existing_operations`, `gc_equivalence.rs` | 0006이 기존 operation을 세고, 무작위 이력 뒤에도 counter가 실제 행 수와 같다(PG) |
 
 ## `client_ckks_storage`와 이전 도구
 

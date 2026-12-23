@@ -32,5 +32,6 @@ pub use backend::{
 pub use pool::{PoolStats, ResourceLimits, WorkerPool, WorkerPoolConfig};
 pub use protocol::{EvalPlan, PublicMaterial};
 pub use scan::{
-    RecordSource, ScanHit, ScanOutcome, ScanPlan, SourceRecord, full_scan_top_k, score_to_f32,
+    MultiRecordSource, RecordSource, ScanHit, ScanOutcome, ScanPlan, ScanQuery, SelectedRecord,
+    SourceRecord, full_scan_top_k, multi_scan_top_k, score_to_f32,
 };

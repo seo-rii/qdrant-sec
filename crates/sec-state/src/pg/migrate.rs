@@ -36,6 +36,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "0005_grant_expiry_owner_marks",
         include_str!("../../migrations/0005_grant_expiry_owner_marks.sql"),
     ),
+    (
+        6,
+        "0006_quotas_single_use_exports",
+        include_str!("../../migrations/0006_quotas_single_use_exports.sql"),
+    ),
 ];
 
 /// Newest schema version this binary knows.

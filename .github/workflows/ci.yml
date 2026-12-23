@@ -172,6 +172,8 @@ jobs:
           export SEC_OPENFHE_WORKER="$GITHUB_WORKSPACE/target/openfhe-worker/openfhe-ckks-worker"
           export SEC_TEST_QDRANT_STORAGE_DIR="$GITHUB_WORKSPACE/.dev/qdrant/storage"
           cargo test --workspace --locked
+      - name: Python binding with the CKKS profiles (local encryption through the worker)
+        run: SEC_OPENFHE_WORKER="$GITHUB_WORKSPACE/target/openfhe-worker/openfhe-ckks-worker" tools/dev/python-smoke.sh
       - name: quality (recall, long-running)
         run: |
           export SEC_OPENFHE_WORKER="$GITHUB_WORKSPACE/target/openfhe-worker/openfhe-ckks-worker"

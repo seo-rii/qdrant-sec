@@ -32,6 +32,7 @@
 | `import` | create + restore | yes | yes | yes | yes | yes |
 | `managed_decrypt` | managed_decrypt | yes | no | no | no | no |
 | `rotate_key` | rotate_key | yes | no | no | no | no |
+| `search_batch` | search | no | yes (authoritative) | no | no | no |
 
 Rejection reasons and notes:
 
@@ -130,9 +131,9 @@ Rejection reasons and notes:
 - `client_ckks_storage` / `private_recover`: only for private_ann profiles
 - `private_ann_ids_visible` / `private_recover`: single active session, single checkpoint owner
 - `private_ann_ids_hidden` / `private_recover`: single active session, single checkpoint owner
-- `managed_payload` / `create_export`: pins a revision; ciphertext only
-- `trusted_ckks` / `create_export`: pins a revision; ciphertext only
-- `client_ckks_storage` / `create_export`: pins a revision; ciphertext only
+- `managed_payload` / `create_export`: pins a revision; ciphertext only; whole or in pages
+- `trusted_ckks` / `create_export`: pins a revision; ciphertext only; whole or in pages
+- `client_ckks_storage` / `create_export`: pins a revision; ciphertext only; whole or in pages
 - `private_ann_ids_visible` / `create_export`: blocks new sessions and pins a revision; owner keeps the matching checkpoint
 - `private_ann_ids_hidden` / `create_export`: blocks new sessions and pins a revision; owner keeps the matching checkpoint
 - `managed_payload` / `import`: creates a new collection/incarnation; records also need write_data
@@ -150,6 +151,11 @@ Rejection reasons and notes:
 - `client_ckks_storage` / `rotate_key`: not in the initial release (spec §9)
 - `private_ann_ids_visible` / `rotate_key`: not in the initial release (spec §9)
 - `private_ann_ids_hidden` / `rotate_key`: not in the initial release (spec §9)
+- `managed_payload` / `search_batch`: send one search per query: eventual searches of the projection share no snapshot
+- `trusted_ckks` / `search_batch`: one scan of one pinned revision for up to 32 queries; each query is authorized, single-use and answered like a single search
+- `client_ckks_storage` / `search_batch`: opaque_storage_only: the server cannot score client CKKS ciphertexts
+- `private_ann_ids_visible` / `search_batch`: private profiles search only through client ORAM sessions
+- `private_ann_ids_hidden` / `search_batch`: private profiles search only through client ORAM sessions
 <!-- capability-table:end -->
 
 ## 서비스 라우트 보충 (표 밖의 계약)
@@ -164,7 +170,7 @@ REST 라우트는 `crates/sec-service/src/rest/mod.rs`, gRPC 메서드는 `proto
 "시험"의 `routes_*`는 `crates/sec-service/tests/routes_mem.rs` `every_route_on_memstore`와
 `routes_pg.rs` `every_route_on_postgres`(PG)이며 둘 다 `tests/common/suite.rs`를 실행한다. 이 suite가 거치는 라우트는
 `/healthz`, `/readyz`, capabilities, CKKS 공개 자료, collection 생성·manifest·삭제, records write/get/delete, search,
-operation 조회·ack, export 생성·조회, import다. private 세션 라우트(open/read/stage/commit/abort), `private/abandon`,
+operation 조회·ack, export 생성·조회, import다. `search:batch`와 export 쪽·종료는 `batch_export_replay.rs`가 두 저장소에서 확인한다. private 세션 라우트(open/read/stage/commit/abort), `private/abandon`,
 `query/{operation}`, `keys:rotate`는 이 suite에 없고 표에 적은 다른 시험이 확인한다. 그 외 시험은 해당 계약을 직접 확인하는 것이다.
 
 | REST | gRPC | 연산(권한) | 프로파일 | 시험 |
@@ -178,6 +184,7 @@ operation 조회·ack, export 생성·조회, import다. private 세션 라우�
 | `POST /sec/v1/collections/{id}/records:delete` | `DeleteRecords` | `delete_records`(write_data) | 비-private | `routes_*` |
 | `POST /sec/v1/collections/{id}/records:get` | `GetRecords` | `get_records`(read_ciphertext, 복호 시 + managed_decrypt) | 비-private | `routes_*`, `rules.rs` `decrypt_is_managed_payload_only` |
 | `POST /sec/v1/collections/{id}/search` | `Search` | `search`(search) | `managed_payload`(Qdrant, eventual), `trusted_ckks`(전체 스캔) | `crates/sec-service/tests/managed_qdrant.rs`(Qdrant), `trusted_openfhe.rs`(OpenFHE), `routes_mem.rs` |
+| `POST /sec/v1/collections/{id}/search:batch` | `SearchBatch` | `search_batch`(search) | `trusted_ckks`(검색 1~32개, 한 revision, 한 번의 스캔) | `batch_export_replay.rs` `batch_search_*`, `grpc_parity.rs`, `crates/sec-ckks/src/scan.rs` `shared_scan_answers_like_single_scans` |
 | `POST /sec/v1/collections/{id}/query/{operation}` | `AdvancedQuery` | 고급 연산(search) | 현재 전부 `UNSUPPORTED_CAPABILITY` | `grpc_parity.rs` `rest_and_grpc_are_equivalent`(REST·gRPC 모두 `UNSUPPORTED_CAPABILITY`), `rules.rs` `advanced_command_only_names_advanced_operations` |
 | `POST /sec/v1/collections/{id}/private/sessions` | `OpenPrivateSession` | kind별 `private_bulk_load`(write_data) / `private_open_session` / `private_recover`(search) | private | `crates/sec-service/tests/private_e2e.rs`, `crates/sec-client/tests/private_crash.rs` |
 | `POST .../private/sessions/{sid}/read` | `ReadPrivateWindow` | `private_read`(search) | private | `private_e2e.rs` `read_retries_are_identical_and_tampered_commits_are_refused` |
@@ -188,11 +195,16 @@ operation 조회·ack, export 생성·조회, import다. private 세션 라우�
 | `GET /sec/v1/operations/{request_id}?collection_id={id}` | `GetOperation` | `get_operation`(search) | 전체 | `routes_*`, `private_crash.rs` |
 | `POST /sec/v1/operations/{request_id}/ack` | `AckOperation` | `ack_operation`(search) | 전체 | `private_e2e.rs` `ids_hidden_genesis_many_searches_receipts_and_acks` |
 | `POST /sec/v1/collections/{id}/exports` | `CreateExport` | `create_export`(export) | 전체 | `routes_*`, `private_e2e.rs` `private_export_pins_roots_and_checkpoint` |
+| `POST /sec/v1/exports/{export_id}/page` | `GetExportPage` | `create_export`(export). `paged` export의 다음 쪽 | 전체 | `batch_export_replay.rs` `paged_export_*`, `crates/sec-client/tests/freshness_export.rs` |
+| `POST /sec/v1/exports/{export_id}/finish` | `FinishExport` | `create_export`(export). `completed`·`aborted` | 전체 | 위와 같음 |
 | `GET /sec/v1/exports/{export_id}?collection_id={id}` | `GetExport` | export(`collection_id`는 필수. 호출자 tenant의 collection이 아니면 `NOT_FOUND`) | 전체 | `routes_*` |
 | `POST /sec/v1/imports` | `Import` | `import`(create + restore, 레코드가 있으면 + write_data) | 전체 | `routes_*`, `rules.rs` `create_and_import_refuse_existing_collections` |
 | `POST /sec/v1/collections/{id}/keys:rotate` | `RotateKey` | `rotate_key`(rotate_key) | `managed_payload` | `routes_mem.rs` `rotate_key_reseals_under_the_new_epoch`, `state_lifecycle.rs` `interrupted_rotation_resumes_with_the_same_request_id` |
 | `/compat/qdrant/...` | — | 보안 collection: search, 일반 collection 중계: 종류별 | `managed_payload`, 중계(기본 꺼짐) | `crates/sec-service/tests/compat_proxy.rs`(Qdrant) |
 | `GET /healthz`, `GET /readyz` | — | 인증 없음. `/readyz`의 backend 검사(DB·Qdrant·CKKS worker·감사 로그)는 1초 캐시·단일 실행·검사당 2초 제한 | — | `routes_*`, `transport_limits.rs` `readyz_burst_probes_backends_once` |
+
+`listen.metrics`를 설정하면 별도 리스너가 `GET /metrics`(Prometheus text, 인증 없음)만 제공한다(`transport_limits.rs`
+`metrics_count_results_and_refusals`, OPERATIONS.md §8).
 
 별도의 bulk load 라우트는 없다. private bulk load는 `OpenPrivateSession(kind = genesis)` + stage + commit이다.
 오류 코드와 HTTP 상태는 `crates/sec-protocol/src/error.rs`(`ErrorCode::http_status`)가 정한다.
@@ -201,7 +213,7 @@ operation 조회·ack, export 생성·조회, import다. private 세션 라우�
 
 | 라우트 | 명령 | 비고 |
 | --- | --- | --- |
-| `POST /sec/v1/collections/{id}/private/abandon` | `abandon_private_operations` (gRPC 동일 이름) | owner가 `PRIVATE_ABANDON`(request_id, baseline_revision, expires_at_unix_ms)을 서명한다. 서명된 요청은 한 번만 실행된다(재전송은 `abandoned: 0`). 미해결 private 세션을 commit 없이 포기한다. 응답 `revealed_windows`는 포기한 세션들이 기록한 read window이고, 클라이언트는 그 leaf를 refresh로 재무작위화한다. 권한은 `search`. `docs/RECOVERY.md` §7.1, §7.2 |
+| `POST /sec/v1/collections/{id}/private/abandon` | `abandon_private_operations` (gRPC 동일 이름) | owner가 `PRIVATE_ABANDON`(request_id, baseline_revision, expires_at_unix_ms)을 서명한다. 서명된 요청은 한 번만 실행된다(재전송은 `abandoned: 0`과 처음 공개된 `revealed_windows`). 미해결 private 세션을 commit 없이 포기한다. 응답 `revealed_windows`는 포기한 세션들이 기록한 read window이고, 클라이언트는 그 leaf를 refresh로 재무작위화한다. 권한은 `search`. `docs/RECOVERY.md` §7.1, §7.2 |
 | `POST /sec/v1/collections/{id}/query/{operation}` | `advanced_query` | 표의 고급 연산(`sec_policy::ADVANCED_OPERATIONS`: `recommend`, `discover`, `facet` 등)을 이름으로 받는다. 본문은 해석하지 않는다. 현재 모든 프로파일에서 `UNSUPPORTED_CAPABILITY`다. 고급 연산이 아닌 이름(`search` 포함)은 `INVALID_ARGUMENT`다 |
 
 `POST .../private/sessions`(open)는 owner 서명(`PRIVATE_OPEN`)과 `baseline_revision`, `expires_at_unix_ms`를 요구한다. 서명이 틀리면 `SIGNATURE_INVALID`, baseline이 head와 다르면 `STALE_REVISION`, 만료 창 밖이면 `INVALID_ARGUMENT`, 이미 끝난 세션을 연 서명 요청을 다시 보내면 `REPLAY_CONFLICT`다(`docs/RECOVERY.md` §4.2).
@@ -217,10 +229,10 @@ operation 조회·ack, export 생성·조회, import다. private 세션 라우�
   `expected_revision`은 현재 revision과 같아야 한다. `get_records`·export 응답은 `owner_version`을 돌려주고 SDK가 서명과
   freshness 기준점으로 검사한다(SECURITY_MODEL §2.3). 다른 프로파일의 레코드에 `owner_version`이 있으면
   `INVALID_ARGUMENT`.
-- **`trusted_ckks` 다중 질의 batch (스펙 §9와의 차이)**: 스펙 §9의 "dense 직접 nearest 전체 스캔·batch" 중 전체
-  스캔은 고정 크기 batch로 점수를 계산한다(`full_scan_top_k`). 그러나 **한 요청에 여러 질의를 담는 batch 검색은 없다.**
-  `search`는 서명된 CKKS 질의 하나만 받으므로 N개 질의는 N번의 요청·서명·전체 스캔·scan lease다. 여러 질의를 한
-  스캔으로 처리하는 요청은 질의마다 서명·재사용 정책·누출 계약이 필요해 보류한다.
+- **`trusted_ckks` 다중 질의 batch**: `search:batch`는 검색 1~32개(`MAX_SEARCH_BATCH`)를 한 revision에서 한 번의 전체 스캔으로
+  답한다. 각 검색은 `search`와 같은 본문이고(서명된 질의면 서명·만료·단일 사용도 각각 검사), 결과는 순서대로 온다. 평가는
+  질의마다 따로 하므로 각 결과는 그 검색을 혼자 보냈을 때와 같다. 전부 성공하거나 전부 실패하며, `revision`을 준 검색은 모두
+  같은 값이어야 한다. 예산(`[ckks.query_budget]`)은 검색 수만큼 센다. 서비스는 어떤 질의들이 한 요청으로 묶였는지 안다.
 
 ### `request_id` 멱등성 (스펙 §11)
 
@@ -229,12 +241,18 @@ operation 조회·ack, export 생성·조회, import다. private 세션 라우�
 | `write_records`, `delete_records`, `private_commit` | 같은 canonical digest면 저장된 서명 receipt를 돌려준다. 다른 digest면 `REPLAY_CONFLICT` |
 | `private_open_session` | 같은 kind·owner면 같은 grant를 돌려준다. 다르면 `REPLAY_CONFLICT`. Recovery가 아직 lease 중인 원 세션과 같은 id를 쓰면 `LEASE_FENCED` |
 | `create_collection`, `import` | 같은 매니페스트면 같은 collection을 돌려주거나 중단된 import를 이어 간다. 이미 레코드를 받은 import를 다른 `request_id`로 다시 보내면 `ALREADY_EXISTS` |
-| `create_export` | **멱등이 아니다.** 재시도는 새 `export_id`와 새 pin(private이면 새 동결)을 만든다. 중단된 export는 lease 만료 뒤 자동으로 `aborted`되고 동결이 풀린다. 즉시 풀려면 `qdrant-sec admin export-abort`를 쓴다 |
+| `create_export` | 같은 요청(같은 tenant·revision·`paged`)이면 같은 export의 같은 서명된 매니페스트를 돌려주고, 끝났거나 만료된 export면 상태가 그대로인 한 다시 고정한다. 한 응답 export의 재시도는 항목도 다시 돌려주고, 먼저 보낸 것이 아직 만들어지는 중이면 `OUTCOME_PENDING`이다. 다른 요청이면 `REPLAY_CONFLICT`, 고정했던 상태나 매니페스트가 더는 없으면(키 회전은 만들어지는 중인 export에도 해당한다) `STALE_REVISION`이다(`docs/RECOVERY.md` §10) |
 | `rotate_key` | 결과를 저장해 돌려주는 방식의 멱등은 아니지만 수렴한다. 매니페스트 전환은 `request_id`에서 유도한 하위 id로 한 번만 commit되고, 재시도는 설정된 최신 epoch로 아직 봉인되지 않은 레코드만 다시 봉인한다. 재봉인 batch의 하위 id와 digest는 batch 내용(key id, 목표 epoch, logical id와 각 레코드의 version generation 목록)에서 유도하므로(`rotate_key_v3`), 중단된 rotation을 같은 `request_id`로 재시도해도 앞선 시도가 commit한 batch와 충돌하지 않고 이어서 진행한다. rotation 뒤 옛 epoch로 다시 쓰인 레코드(rotation 전 매니페스트로 계획된 쓰기)는 version이 달라 새 하위 요청이 되므로, 같은 id 집합이어도 commit된 batch의 영수증 재응답으로 끝나지 않고 다시 봉인된다(`routes_mem.rs` `rotate_key_reseals_under_the_new_epoch`). collection은 keyset cursor로 한 번 훑고 끝에서 처음부터 한 번 더 확인한다. 결과는 `get_manifest`로 확인한다 |
 | `delete_collection` | `request_id`(쿼리 매개변수)로 멱등이다. 삭제한 요청과 같은 `request_id`의 재시도는 같은 응답(`status: deleted`)을 받고 남은 projection 삭제를 다시 시도한다. 다른 `request_id`나 `request_id` 없는 요청(서버가 무작위 id를 만든다)은 이미 삭제된 collection에 `NOT_FOUND`다. 삭제 수명주기는 RECOVERY §11.3 |
-| 읽기(`get_records`, `search`, `private_read`, `get_manifest` 등) | 상태를 바꾸지 않으므로 `request_id`를 저장하지 않는다. `trusted_ckks` 검색은 서명된 query의 `request_id`를 인스턴스 메모리의 replay 캐시로 한 번만 받는다(`docs/SECURITY_MODEL.md` §4) |
+| 읽기(`get_records`, `search`, `private_read`, `get_manifest` 등) | 상태를 바꾸지 않으므로 `request_id`를 저장하지 않는다. `trusted_ckks` 검색은 서명된 query의 `request_id`를 DB에 예약해 만료까지 한 번만 받는다(`docs/SECURITY_MODEL.md` §4) |
 
-멱등이 아닌 명령은 §11의 `RequestMeta` binding(policy digest, expected revision, expiry, nonce)도 받지 않는다. 호출자는 재시도 전에 상태를 조회해야 한다. 이 차이는 `docs/SECURITY_MODEL.md` §9 "요청 binding"과 `docs/RECOVERY.md` §14에 있다.
+`create_export`·`rotate_key`·`delete_collection`은 §11의 `RequestMeta` binding(policy digest, expected revision, expiry, nonce)을 받지 않는다. 이 차이는 `docs/SECURITY_MODEL.md` §9 "요청 binding"과 `docs/RECOVERY.md` §14에 있다.
+
+### 할당량
+
+`[quotas]`(tenant별)와 `[ckks.query_budget]`(컬렉션별)을 넘은 요청은 `BUDGET_EXCEEDED`다. DB에서 모든 인스턴스를 합쳐 센다
+(`transport_limits.rs` `configured_quotas_are_enforced`, conformance). import와 `rotate_key`는 중간에 멈출 수 있고, 여유가 생긴 뒤 같은
+요청을 다시 보내면 이어진다. 기본값과 의미는 `deploy/qdrant-sec.example.toml`, 근거는 `docs/SECURITY_MODEL.md` §9 "할당량".
 
 ### 크기 한도
 
@@ -256,7 +274,7 @@ PostgreSQL은 `[database]`의 `connect_timeout_ms`(10000), `pool_wait_timeout_ms
 `SIGTERM`·`SIGINT`를 받으면 새 연결을 받지 않고 처리 중인 요청을 `listen.shutdown_grace_ms`(기본 30000)까지 기다린 뒤 감사 로그를 닫고 종료 코드 0으로 끝난다.
 
 저장소 링크: `database.tls`(`auto` 기본, `verify_full`, `disable`)와 `database.ca_file`, `qdrant.ca_file`과 `qdrant.allow_insecure_http`(원격 `http://` 허용, 기본 거부). 규칙은 `docs/SECURITY_MODEL.md` §1.
-- collection 데이터를 담은 응답이 매니페스트의 `limits.max_response_bytes`를 넘으면(예: 큰 export) `LIMIT_EXCEEDED`다. export paging은 없다. export는 레코드를 쪽 단위로 읽으며 크기를 누적해 한도를 넘는 즉시 중단하므로 서버 메모리도 이 한도 안이다.
+- collection 데이터를 담은 응답이 매니페스트의 `limits.max_response_bytes`를 넘으면(예: 큰 export) `LIMIT_EXCEEDED`다. 큰 collection은 `paged: true` export로 받는다(RECOVERY.md §10). export는 레코드를 쪽 단위로 읽으며 크기를 누적해 한도를 넘는 즉시 중단하므로 서버 메모리도 이 한도 안이다.
 - CKKS 컬렉션의 생성·import·reincarnate는 worker context의 공개 재료·평가 키 크기가 매니페스트의 `max_public_context_bytes`·`max_eval_key_bytes`를 넘으면 `LIMIT_EXCEEDED`다.
 - `sec-client`는 응답을 `max_response_bytes`(기본 256 MiB, builder로 변경)까지만 받는다. 넘으면 `LIMIT_EXCEEDED`다.
 - private 클라이언트의 stage chunk는 bucket 수(`stage_chunk_buckets`)와 바이트(`stage_chunk_bytes`, 기본 16 MiB)로 나뉜다. `stage_chunk_bytes`는 서버 `max_request_bytes`의 약 60% 이하로 둔다.

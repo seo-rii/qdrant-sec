@@ -29,7 +29,8 @@ use sec_protocol::wire::{
     CollectionStatus, CreateCollectionRequest, CreateExportRequest, DeleteRecordsRequest,
     GetRecordsRequest, ImportRequest, IndexedBucket, OpenSessionRequest, PrivateCommitBinding,
     PrivateCommitRequest, PublicValue, ReadWindowRequest, RecordWrite, SealedEnvelopeWire,
-    SearchQuery, SearchRequest, SessionKind, StageBucketsRequest, WriteRecordsRequest,
+    SearchBatchRequest, SearchQuery, SearchRequest, SessionKind, StageBucketsRequest,
+    WriteRecordsRequest,
 };
 use sec_protocol::{Digest32, ErrorCode, SecError, sha256};
 use uuid::Uuid;
@@ -757,6 +758,22 @@ impl Fx {
                 };
                 self.search_cmd(req)
             }
+            Operation::SearchBatch => {
+                let mut one = match self.profile {
+                    Profile::ClientCkksStorage => self.cipher_query(ckks_ct(64), 10, None),
+                    _ => self.search(SearchQuery::Vector(vec![1.0, 0.0, 0.0, 1.0])),
+                };
+                one.request_id = rid("batch-1");
+                let mut two = one.clone();
+                two.request_id = rid("batch-2");
+                Command::SearchBatch {
+                    collection_id: cid,
+                    request: SearchBatchRequest {
+                        tenant_id: tenant(),
+                        searches: vec![one, two],
+                    },
+                }
+            }
             Operation::SearchByStoredPoint
             | Operation::Recommend
             | Operation::Discover
@@ -811,6 +828,7 @@ impl Fx {
             Operation::CreateExport => Command::CreateExport {
                 collection_id: cid,
                 request: CreateExportRequest {
+                    paged: false,
                     tenant_id: tenant(),
                     request_id: rid("export-1"),
                     revision: None,

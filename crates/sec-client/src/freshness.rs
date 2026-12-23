@@ -27,20 +27,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use sec_protocol::Digest32;
-use sec_protocol::ErrorCode;
 use sec_protocol::ids::{CollectionId, IncarnationId, LogicalId};
 use sec_protocol::manifest::SecurityManifest;
 use sec_protocol::wire::RecordView;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, err, integrity, internal, io};
-use crate::keys::{read_private_file, write_private_file};
-
-const FORMAT: &str = "qdrant-sec-client-record-freshness/v1";
-const MAX_FILE: u64 = 256 << 20;
+use crate::anchor_file::{Anchor, AnchorFile};
+use crate::error::{Result, integrity};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -66,13 +61,34 @@ struct FreshnessFile {
     collections: BTreeMap<CollectionId, CollectionAnchor>,
 }
 
+impl Anchor for FreshnessFile {
+    const FORMAT: &'static str = "qdrant-sec-client-record-freshness/v1";
+    const MISSING: &'static str =
+        "the record freshness file is missing although it was used; restore it from backup";
+    const MALFORMED: &'static str = "malformed record freshness file";
+    const UNSUPPORTED: &'static str = "unsupported record freshness file format";
+
+    fn empty() -> Self {
+        FreshnessFile {
+            format: Self::FORMAT.to_owned(),
+            collections: BTreeMap::new(),
+        }
+    }
+
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
 /// Persistent per-record high-water marks of client_ckks_storage collections.
 #[derive(Debug)]
 pub struct RecordFreshness {
-    path: PathBuf,
-    lock_path: PathBuf,
-    guard: Mutex<()>,
+    file: AnchorFile<FreshnessFile>,
 }
+
+/// The marks a collection had before a request was sent ([`RecordFreshness::floor`]).
+#[derive(Debug, Clone, Default)]
+pub struct RecordFloor(BTreeMap<LogicalId, Mark>);
 
 /// Current Unix time in microseconds (default owner record versions).
 fn unix_micros() -> u64 {
@@ -99,92 +115,13 @@ impl RecordFreshness {
 
     /// Anchor at an explicit path.
     pub fn at(path: PathBuf) -> Self {
-        let mut l = path.as_os_str().to_owned();
-        l.push(".lock");
         RecordFreshness {
-            path,
-            lock_path: PathBuf::from(l),
-            guard: Mutex::new(()),
+            file: AnchorFile::at(path),
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn load(&self) -> Result<FreshnessFile> {
-        if fs_err::symlink_metadata(&self.path).is_err() {
-            // A lock file without the anchor file means the anchor was lost: starting again
-            // from nothing would silently accept a rollback.
-            if fs_err::symlink_metadata(&self.lock_path).is_ok() {
-                return Err(err(
-                    ErrorCode::IntegrityViolation,
-                    "the record freshness file is missing although it was used; restore it from backup",
-                ));
-            }
-            return Ok(FreshnessFile {
-                format: FORMAT.to_owned(),
-                collections: BTreeMap::new(),
-            });
-        }
-        let bytes = read_private_file(&self.path, MAX_FILE)?;
-        let f: FreshnessFile = serde_json::from_slice(&bytes).map_err(|_| {
-            err(
-                ErrorCode::IntegrityViolation,
-                "malformed record freshness file",
-            )
-        })?;
-        if f.format != FORMAT {
-            return Err(err(
-                ErrorCode::IntegrityViolation,
-                "unsupported record freshness file format",
-            ));
-        }
-        Ok(f)
-    }
-
-    /// Run `f` on the loaded anchor under the process and file locks; persist when it returns
-    /// `Ok(true)`.
-    fn update(&self, f: impl FnOnce(&mut FreshnessFile) -> Result<bool>) -> Result<()> {
-        let _g = self
-            .guard
-            .lock()
-            .map_err(|_| internal("freshness lock poisoned"))?;
-        if fs_err::symlink_metadata(&self.lock_path).is_err()
-            && fs_err::symlink_metadata(&self.path).is_err()
-        {
-            let empty = FreshnessFile {
-                format: FORMAT.to_owned(),
-                collections: BTreeMap::new(),
-            };
-            let text =
-                serde_json::to_vec(&empty).map_err(|_| internal("cannot encode freshness"))?;
-            if let Err(e) = write_private_file(&self.path, &text, false)
-                && e.code != ErrorCode::AlreadyExists
-            {
-                return Err(e);
-            }
-        }
-        let mut opts = fs_err::OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use fs_err::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock = opts.open(&self.lock_path).map_err(io)?;
-        lock.file().lock().map_err(io)?;
-        let res = (|| {
-            let mut file = self.load()?;
-            if f(&mut file)? {
-                let bytes = serde_json::to_vec(&file)
-                    .map_err(|_| internal("cannot encode record freshness"))?;
-                write_private_file(&self.path, &bytes, true)?;
-            }
-            Ok(())
-        })();
-        let _ = lock.file().unlock();
-        res
+        self.file.path()
     }
 
     fn anchor<'f>(
@@ -212,7 +149,7 @@ impl RecordFreshness {
     /// revision are not checked for freshness, but their records are verified against this
     /// manifest's owner keys, so a swapped manifest is refused there too.
     pub fn check_manifest(&self, manifest: &SecurityManifest) -> Result<()> {
-        self.update(|f| {
+        self.file.update(|f| {
             let known = f.collections.contains_key(&manifest.collection_id);
             Self::anchor(f, manifest)?;
             Ok(!known)
@@ -225,11 +162,7 @@ impl RecordFreshness {
     /// key could serve a service-authority manifest of another profile for a known
     /// client_ckks_storage collection id and skip every owner and freshness check.
     pub fn check_known_manifest(&self, manifest: &SecurityManifest) -> Result<()> {
-        let _g = self
-            .guard
-            .lock()
-            .map_err(|_| internal("freshness lock poisoned"))?;
-        let file = self.load()?;
+        let file = self.file.read()?;
         if let Some(a) = file.collections.get(&manifest.collection_id)
             && (a.incarnation_id != manifest.incarnation_id
                 || a.manifest_digest != manifest.manifest_digest())
@@ -244,11 +177,7 @@ impl RecordFreshness {
     /// A version for a new write of `id`: above everything this anchor saw for it, and at
     /// least the current time in microseconds.
     pub fn next_version(&self, manifest: &SecurityManifest, id: &LogicalId) -> Result<u64> {
-        let _g = self
-            .guard
-            .lock()
-            .map_err(|_| internal("freshness lock poisoned"))?;
-        let file = self.load()?;
+        let file = self.file.read()?;
         let seen = file
             .collections
             .get(&manifest.collection_id)
@@ -263,7 +192,7 @@ impl RecordFreshness {
         manifest: &SecurityManifest,
         written: &[(LogicalId, u64)],
     ) -> Result<()> {
-        self.update(|f| {
+        self.file.update(|f| {
             let a = Self::anchor(f, manifest)?;
             for (id, v) in written {
                 let m = a.records.entry(id.clone()).or_insert(Mark {
@@ -288,7 +217,7 @@ impl RecordFreshness {
     /// the write time ([`owner_version_now`], [`Self::next_version`]), so any version written
     /// before the deletion is at or below the mark.
     pub fn observe_deleted(&self, manifest: &SecurityManifest, ids: &[LogicalId]) -> Result<()> {
-        self.update(|f| {
+        self.file.update(|f| {
             let a = Self::anchor(f, manifest)?;
             let now = unix_micros();
             for id in ids {
@@ -305,13 +234,46 @@ impl RecordFreshness {
         })
     }
 
+    /// The marks of `manifest`'s collection now: take them before a request whose answer is
+    /// checked with [`Self::check_read_since`].
+    pub fn floor(&self, manifest: &SecurityManifest) -> Result<RecordFloor> {
+        let mut file = self.file.read()?;
+        Ok(RecordFloor(
+            file.collections
+                .remove(&manifest.collection_id)
+                .map(|a| a.records)
+                .unwrap_or_default(),
+        ))
+    }
+
     /// Check records read at the latest revision against the anchor and raise the marks.
     /// Every record must carry an owner version (verified by its signature beforehand), and a
     /// logical id may appear only once: a latest-revision read holds one version per id, and a
     /// repeated id would let a lower duplicate pass next to a higher one and lower the mark.
     pub fn check_read(&self, manifest: &SecurityManifest, records: &[RecordView]) -> Result<()> {
-        self.update(|f| {
+        self.check(manifest, None, records)
+    }
+
+    /// Like [`Self::check_read`] for records of a state that was the latest when `floor` was
+    /// taken: writes and deletions made since then do not make them look rolled back.
+    pub fn check_read_since(
+        &self,
+        floor: &RecordFloor,
+        manifest: &SecurityManifest,
+        records: &[RecordView],
+    ) -> Result<()> {
+        self.check(manifest, Some(floor), records)
+    }
+
+    fn check(
+        &self,
+        manifest: &SecurityManifest,
+        floor: Option<&RecordFloor>,
+        records: &[RecordView],
+    ) -> Result<()> {
+        self.file.update(|f| {
             let a = Self::anchor(f, manifest)?;
+            let marks = floor.map_or(&a.records, |f| &f.0);
             let mut seen = BTreeSet::new();
             for r in records {
                 if !seen.insert(&r.logical_id) {
@@ -320,7 +282,7 @@ impl RecordFreshness {
                 let Some(v) = r.owner_version else {
                     return Err(integrity("record carries no owner record version"));
                 };
-                if let Some(m) = a.records.get(&r.logical_id) {
+                if let Some(m) = marks.get(&r.logical_id) {
                     if v < m.version {
                         return Err(integrity(
                             "the service returned an older version of a record (rollback)",
@@ -337,8 +299,8 @@ impl RecordFreshness {
                         version: 0,
                         deleted: false,
                     });
-                    // Marks only rise.
-                    if v >= m.version {
+                    // Marks only rise, and a deletion stands against the version it covered.
+                    if v > m.version {
                         *m = Mark {
                             version: v,
                             deleted: false,
@@ -353,6 +315,8 @@ impl RecordFreshness {
 
 #[cfg(test)]
 mod tests {
+    use sec_protocol::ErrorCode;
+
     use super::*;
 
     fn view(id: &str, v: u64) -> RecordView {

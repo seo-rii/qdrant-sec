@@ -374,6 +374,7 @@ async fn managed(h: &Harness) {
             &coll_path(&created, "/exports"),
             TOK_ADMIN,
             &CreateExportRequest {
+                paged: false,
                 tenant_id: tenant(TENANT_A),
                 request_id: rid("e1"),
                 revision: None,
@@ -860,6 +861,7 @@ async fn client(h: &Harness, fake: &FakeBackend) {
             &coll_path(&created, "/exports"),
             TOK_ADMIN,
             &CreateExportRequest {
+                paged: false,
                 tenant_id: tenant(TENANT_A),
                 request_id: rid("ce1"),
                 revision: None,

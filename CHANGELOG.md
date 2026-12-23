@@ -14,7 +14,7 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   PostgreSQL 18 상태 저장소 + 클라이언트 측 private index로 구성한다([ADR-0001], [ADR-0002]).
 - 보안 컬렉션의 원본은 PostgreSQL이다. Qdrant에는 `managed_payload`의 공개 projection만 immutable generation으로
   보내고 활성 포인터는 DB에 둔다. 쓰기는 outbox로 projector에 전달된다(`crates/sec-service/src/projector.rs`).
-- `StateStore` trait에 `PgStore`(SERIALIZABLE 트랜잭션, checksum이 붙은 migration 0001–0005)와 `MemStore`(dev 전용)를
+- `StateStore` trait에 `PgStore`(SERIALIZABLE 트랜잭션, checksum이 붙은 migration 0001–0006)와 `MemStore`(dev 전용)를
   두고 같은 conformance 시험을 돌린다(`crates/sec-state`).
 - CKKS는 OpenFHE v1.6.1(`b59e1f2`)로 빌드한 C++ worker(`workers/openfhe-ckks`)가 맡는다. 서비스는 실행 파일 SHA-256을
   spawn마다 검사하고, rlimit·no_new_privs·fd 정리를 적용한 worker pool로 frame 프로토콜 v1을 쓴다. worker에는 임의
@@ -266,6 +266,23 @@ qdrant-sec를 Qdrant 포크가 아닌 독립 서비스로 다시 구현한 첫 �
   전에는 갱신 뒤 같은 request id의 재열기가 다른 만료의 grant를 서명해 `REPLAY_CONFLICT`가 났다.
 - `PgStore`: TLS connector 없이 `sslmode=require` 설정으로 연결하면(`PgStore::connect`·`connect_config`, 또는
   `database.tls = "disable"`) `INVALID_ARGUMENT`로 거부한다. 전에는 `sslmode=disable`을 강제해 조용히 평문으로 연결했다.
+
+#### 남아 있던 스펙 항목
+
+- **batch 검색**: `POST .../search:batch`(gRPC `SearchBatch`)가 `trusted_ckks` 검색 1–32개를 한 revision에서 한 번의 스캔으로 답한다.
+- **export paging과 멱등성**: `create_export`에 `paged: true`를 주면 서명된 매니페스트를 먼저 받고 `exports/{id}/page`, `exports/{id}/finish`로
+  읽는다. 같은 요청의 재시도는 같은 export를 돌려준다. **동작 변경**: 같은 `request_id`로 다른 export를 요청하면 새 export 대신
+  `REPLAY_CONFLICT`이고, 고정했던 상태가 없어졌으면 `STALE_REVISION`이다.
+- **단일 사용을 DB에 기록**: 요청 nonce와 서명된 CKKS 질의를 재시작과 여러 인스턴스를 넘어 한 번만 받는다(이전에는 인스턴스 메모리).
+- **할당량과 질의 예산**: `[quotas]`(tenant별 컬렉션 수·보존 operation·동시 export)와 `[ckks.query_budget]`(컬렉션별 채점 질의 수).
+  컬렉션 수 10,000개와 동시 export 8개는 기본으로 켜진다.
+- **abandon 재전송**이 처음 공개된 read window를 다시 돌려준다. 응답을 잃어도 그 leaf를 refresh할 수 있다.
+- **컬렉션 기준점**: SDK `HeadFreshness`가 비-private 컬렉션의 rollback·삭제 부활·매니페스트 교체를 탐지한다. SDK는 다른 관리자가 한
+  정당한 키 회전을 이제 받아들인다.
+- **메트릭**: `listen.metrics`의 별도 리스너가 Prometheus `GET /metrics`를 제공한다(기본 꺼짐).
+- **Python 바인딩**이 SDK 전체(모든 프로파일의 매니페스트·레코드 빌더, 로컬 CKKS 암호화, `PayloadSealer`, batch 검색, export·import, 키 회전,
+  삭제, 기준점)를 노출한다.
+- migration 0006. 이전 바이너리는 0006이 적용된 DB를 거부한다. DML 전용 역할을 쓰면 `GRANT`를 다시 실행한다(RECOVERY §11.4).
 
 ### 레거시 대비 호환성 변경
 

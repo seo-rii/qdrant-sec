@@ -281,6 +281,9 @@ rpcs! {
     get_export => GetExport,
     rotate_key => RotateKey,
     get_ckks_public => CkksPublic,
+    search_batch => SearchBatch,
+    get_export_page => ExportPage,
+    finish_export => FinishExport,
 }
 
 /// Tonic's own refusal of an oversized frame (`OUT_OF_RANGE`, a trailers-only response) carries

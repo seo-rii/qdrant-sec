@@ -319,6 +319,7 @@ async fn client_storage_flow(
         assert!(sealer.open_wire(&lid("c1"), env).is_err());
     }
     owner_pins_and_manifest_anchor_bind_reads(h, &owner, m).await;
+    paged_export_with_concurrent_writes(&owner, enc, client, &signed).await;
     if let Some(pg) = pg {
         db_tampering_is_detected(
             client,
@@ -401,6 +402,92 @@ async fn client_storage_flow(
         .delete_collection(&cid, &new_request_id("drop").expect("rid"))
         .await
         .expect("drop");
+}
+
+/// Writes and deletions made while an export is read are no rollback of its records, and they
+/// stay anchored; a page that failed locally is read again.
+async fn paged_export_with_concurrent_writes(
+    owner: &OwnerKeys,
+    enc: &Encryptor,
+    client: &SecClient,
+    sm: &SignedManifest,
+) {
+    let m = &sm.manifest;
+    let cid = m.collection_id;
+    let cts = enc.encrypt(sm, &vectors(1, DIM as usize, 77)).await;
+    let anchor = client.record_freshness().expect("anchor");
+    let signed = |id: &str| {
+        let version = anchor.next_version(m, &lid(id)).expect("version");
+        signed_ckks_record(
+            owner,
+            m,
+            lid(id),
+            cts[0].clone(),
+            None,
+            public("en", 1),
+            Some(version),
+        )
+        .expect("record")
+    };
+    let write = async |ids: &[&str]| {
+        let meta = client
+            .meta(&cid)
+            .await
+            .expect("meta")
+            .expect_current_revision()
+            .build()
+            .expect("meta");
+        client
+            .write_records(&write_request(
+                meta,
+                ids.iter().map(|i| signed(i)).collect(),
+            ))
+            .await
+            .expect("write");
+    };
+    write(&["p1", "p2"]).await;
+    let mut p = client
+        .paged_export(&cid, new_request_id("exp").expect("rid"), None)
+        .await
+        .expect("export");
+    write(&["p1"]).await;
+    let meta = client
+        .meta(&cid)
+        .await
+        .expect("meta")
+        .expect_current_revision()
+        .build()
+        .expect("meta");
+    client
+        .delete_records(&delete_request(meta, vec![lid("p2")]))
+        .await
+        .expect("delete");
+
+    let file = owner.path().expect("key path").with_extension("moved");
+    let marks = anchor.path().to_path_buf();
+    std::fs::rename(&marks, &file).expect("move");
+    std::fs::write(&marks, b"not an anchor").expect("damage");
+    p.next_page().await.expect_err("the anchor cannot be read");
+    assert_eq!(p.items_read(), 0);
+    std::fs::rename(&file, &marks).expect("restore");
+
+    let mut old = Vec::new();
+    while let Some(page) = p.next_page().await.expect("page") {
+        old.extend(page);
+    }
+    p.finish().await.expect("finish");
+    // The marks of the later write and deletion were not lowered by the older records.
+    let mut refused = 0;
+    for item in old {
+        let sec_protocol::wire::ExportItem::Record(r) = item else {
+            panic!("a record export");
+        };
+        if ["p1", "p2"].contains(&r.logical_id.as_str()) {
+            anchor.check_read(m, &[r]).expect_err("superseded");
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 2);
 }
 
 /// Read-side integrity against the operator, who holds the service authority key and could

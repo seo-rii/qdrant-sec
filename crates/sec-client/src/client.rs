@@ -179,6 +179,7 @@ pub struct SecClientBuilder {
     ca_pem: Vec<Vec<u8>>,
     allow_insecure_http: bool,
     freshness: Option<Arc<crate::freshness::RecordFreshness>>,
+    heads: Option<Arc<crate::head_freshness::HeadFreshness>>,
     owner_pins: Vec<sec_protocol::manifest::SigningKeyRef>,
 }
 
@@ -218,6 +219,7 @@ impl SecClientBuilder {
             ca_pem: Vec::new(),
             allow_insecure_http: false,
             freshness: None,
+            heads: None,
             owner_pins: Vec::new(),
         }
     }
@@ -380,6 +382,14 @@ impl SecClientBuilder {
         self
     }
 
+    /// Client-held freshness anchor for the state of whole collections
+    /// ([`crate::head_freshness::HeadFreshness`]): detects a service database that went back
+    /// to an older state, whatever the profile.
+    pub fn head_freshness(mut self, anchor: Arc<crate::head_freshness::HeadFreshness>) -> Self {
+        self.heads = Some(anchor);
+        self
+    }
+
     pub fn build(self) -> Result<SecClient> {
         let trust = match (self.authority, self.trust_on_first_use) {
             (Some(k), _) => AuthorityTrust::Pinned(k),
@@ -448,6 +458,7 @@ impl SecClientBuilder {
                 verifier: Mutex::new(None),
                 views: Mutex::new(Default::default()),
                 freshness: self.freshness,
+                heads: self.heads,
                 owner_pins: self.owner_pins,
             }),
         })
@@ -465,6 +476,7 @@ struct Inner {
     verifier: Mutex<Option<Verifier>>,
     views: Mutex<std::collections::HashMap<CollectionId, CollectionView>>,
     freshness: Option<Arc<crate::freshness::RecordFreshness>>,
+    heads: Option<Arc<crate::head_freshness::HeadFreshness>>,
     owner_pins: Vec<sec_protocol::manifest::SigningKeyRef>,
 }
 
@@ -568,6 +580,11 @@ impl SecClient {
     /// The record freshness anchor, if one was configured.
     pub fn record_freshness(&self) -> Option<&Arc<crate::freshness::RecordFreshness>> {
         self.inner.freshness.as_ref()
+    }
+
+    /// The collection freshness anchor, if one was configured.
+    pub fn head_freshness(&self) -> Option<&Arc<crate::head_freshness::HeadFreshness>> {
+        self.inner.heads.as_ref()
     }
 
     /// Owner signing keys pinned for client_ckks_storage reads ([`SecClientBuilder::owner_key`]).

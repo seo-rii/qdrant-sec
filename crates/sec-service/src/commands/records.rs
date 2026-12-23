@@ -11,7 +11,7 @@ use sec_protocol::manifest::SecurityManifest;
 use sec_protocol::profile::{Operation, Profile};
 use sec_protocol::wire::{CkksCiphertextWire, GetRecordsResponse, RecordView, WriteResponse};
 use sec_protocol::{ErrorCode, SecError};
-use sec_state::{RecordContent, RecordMutation, StoredRecord, WriteOp, delete_op};
+use sec_state::{RecordContent, RecordMutation, SingleUseKey, StoredRecord, WriteOp, delete_op};
 
 use super::{CommandOutput, Exec};
 use crate::app::AppState;
@@ -19,6 +19,19 @@ use crate::keyring::SealInput;
 
 /// Largest batch the worker accepts per Encrypt call.
 const ENCRYPT_CHUNK: usize = 256;
+
+/// The request's nonce, consumed with its write (spec §11).
+fn nonce_key(
+    x: &Exec<'_>,
+    meta: &sec_protocol::request::RequestMeta,
+    request_digest: sec_protocol::Digest32,
+) -> SingleUseKey {
+    SingleUseKey {
+        key: meta.request_nonce.0.to_vec(),
+        digest: request_digest,
+        valid_until_ms: super::nonce_retention(x, meta.expires_at_unix_ms),
+    }
+}
 
 /// Commit a write planned against `ctx`. The store refuses it with `STALE_REVISION` when the
 /// head has moved to another manifest since (a managed key rotation committed while the write
@@ -40,6 +53,7 @@ async fn commit(
         expected_revision: meta.expected_revision,
         manifest_digest: Some(ctx.manifest().manifest_digest()),
         expires_at_ms: meta.expires_at_unix_ms,
+        nonce: Some(nonce_key(x, meta, request_digest)),
         mutations,
         now_ms: x.now_ms,
     };
@@ -257,7 +271,8 @@ pub(super) async fn delete(
     plan: DeletePlan,
 ) -> Result<CommandOutput, SecError> {
     let m = plan.meta;
-    let op = delete_op(
+    let nonce = nonce_key(x, &m, plan.request_digest);
+    let mut op = delete_op(
         m.tenant_id,
         m.collection_id,
         m.request_id,
@@ -267,6 +282,7 @@ pub(super) async fn delete(
         plan.ids,
         x.now_ms,
     );
+    op.nonce = Some(nonce);
     let receipt = x.state.store.write_records(op, &*x.state.authority).await?;
     if ctx.profile() == Profile::ManagedPayload {
         x.state.projector_wake.notify_one();

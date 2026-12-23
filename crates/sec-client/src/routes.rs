@@ -6,20 +6,24 @@
 //! tenant, collection, operation).
 
 use sec_protocol::ids::{CollectionId, ExportId, RequestId, SessionId};
-use sec_protocol::profile::{Operation, Profile};
+use sec_protocol::profile::{Consistency, Operation, Profile};
 use sec_protocol::request::{OperationView, SignedReceipt, request_digest};
 use sec_protocol::wire::{
     AbandonSessionRequest, AbandonSessionResponse, AbortSessionRequest, AckRequest, CollectionView,
-    CreateCollectionRequest, CreateExportRequest, DeleteRecordsRequest, ExportItem, ExportResponse,
-    GetRecordsRequest, GetRecordsResponse, ImportRequest, OpenSessionRequest, PrivateCommitRequest,
-    ReadWindowRequest, ReadWindowResponse, SearchRequest, SearchResponse, SignedSessionGrant,
-    StageBucketsRequest, StageBucketsResponse, WriteRecordsRequest, WriteResponse,
+    CreateCollectionRequest, CreateExportRequest, DeleteRecordsRequest, ExportItem,
+    ExportPageRequest, ExportPageResponse, ExportResponse, FinishExportRequest, GetRecordsRequest,
+    GetRecordsResponse, ImportRequest, OpenSessionRequest, PrivateCommitRequest, ReadWindowRequest,
+    ReadWindowResponse, SearchBatchRequest, SearchBatchResponse, SearchRequest, SearchResponse,
+    SignedExportManifest, SignedSessionGrant, StageBucketsRequest, StageBucketsResponse,
+    WriteRecordsRequest, WriteResponse,
 };
 use sec_protocol::{Digest32, ErrorCode};
 use serde::Deserialize;
 
 use crate::client::{Method, PreparedRequest, SecClient, decode};
-use crate::error::{Result, err, integrity};
+use crate::error::{Result, err, integrity, invalid};
+use crate::freshness::RecordFloor;
+use crate::head_freshness::{HeadFloor, follows};
 use crate::meta::RequestMetaBuilder;
 use crate::verify::{ExpectedReceipt, Verifier};
 use crate::views::{
@@ -49,6 +53,11 @@ fn op_path(template: &str, request_id: &RequestId) -> String {
     r::path(template, &[("request_id", request_id.as_str())])
 }
 
+/// An export route (`{export_id}` filled).
+fn export_path(template: &str, id: &ExportId) -> String {
+    r::path(template, &[("export_id", &id.to_string())])
+}
+
 /// The service answers a commit with `{"receipt": ...}`; a bare receipt is accepted too.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -64,6 +73,28 @@ impl ReceiptBody {
             ReceiptBody::Bare(r) => r,
         }
     }
+}
+
+/// A created export: the collection view it was checked against, the answer, and the record
+/// marks from before the request ([`crate::RecordFreshness::floor`]; `None` without an anchor
+/// or for an explicit revision).
+pub(crate) struct StartedExport {
+    pub(crate) view: CollectionView,
+    pub(crate) response: ExportResponse,
+    pub(crate) floor: Option<RecordFloor>,
+}
+
+/// An authoritative search of the latest revision must not answer from an older generation
+/// than this client saw. (A projection may lag; its answers say so.)
+fn check_search_revision(
+    floor: &HeadFloor,
+    req: &SearchRequest,
+    resp: &SearchResponse,
+) -> Result<()> {
+    if req.revision.is_none() && resp.consistency == Consistency::Authoritative {
+        floor.check_generation(resp.applied_revision)?;
+    }
+    Ok(())
 }
 
 impl SecClient {
@@ -133,6 +164,7 @@ impl SecClient {
             Some(req.request_id.clone()),
             req,
         )?;
+        let floor = self.head_floor(&req.manifest.collection_id)?;
         let v: CollectionView = self.send_json(&p).await?;
         self.verifier().await?.verify_collection_view(&v)?;
         if v.manifest.manifest != req.manifest {
@@ -143,26 +175,58 @@ impl SecClient {
         {
             return Err(integrity("service stored a different manifest signature"));
         }
+        self.check_head(&floor, &v)?;
         self.cache_view(&v);
         Ok(v)
     }
 
-    /// `GET /collections/{id}/manifest`, verified; refreshes the cached view.
+    /// The mark of the collection before a request ([`crate::HeadFreshness`]).
+    fn head_floor(&self, id: &CollectionId) -> Result<HeadFloor> {
+        match self.head_freshness() {
+            Some(a) => a.floor(id),
+            None => Ok(HeadFloor::default()),
+        }
+    }
+
+    fn check_head(&self, floor: &HeadFloor, v: &CollectionView) -> Result<()> {
+        match self.head_freshness() {
+            Some(a) => a.check_view(floor, v),
+            None => Ok(()),
+        }
+    }
+
+    /// Record a verified receipt in the collection freshness anchor. One that is not above the
+    /// mark is an earlier receipt (a retry) or shows lost commits: the current head decides.
+    async fn observe_receipt(&self, r: &SignedReceipt) -> Result<()> {
+        if let Some(a) = self.head_freshness()
+            && !a.observe_receipt(&r.receipt)?
+        {
+            self.get_collection(&r.receipt.collection_id).await?;
+        }
+        Ok(())
+    }
+
+    /// `GET /collections/{id}/manifest`, verified; refreshes the cached view. The manifest may
+    /// differ from the cached one only by a managed key rotation. With a
+    /// [`crate::HeadFreshness`] anchor the head must not be older than what this client saw.
     pub async fn get_collection(&self, id: &CollectionId) -> Result<CollectionView> {
         let p = PreparedRequest::new(Method::Get, coll(r::MANIFEST, id), None, vec![]);
+        let floor = self.head_floor(id)?;
+        let cached = self.cached_view(id);
         let v: CollectionView = self.send_json(&p).await?;
         self.verifier().await?.verify_collection_view(&v)?;
         if &v.manifest.manifest.collection_id != id {
             return Err(integrity("service returned another collection"));
         }
-        if let Some(old) = self.cached_view(id) {
-            if old.manifest != v.manifest {
+        if let Some(old) = cached {
+            if !follows(&old.manifest.manifest, &v.manifest.manifest) {
                 return Err(integrity("collection manifest changed"));
             }
             if v.head.head.access_revision < old.head.head.access_revision {
                 return Err(integrity("collection head went backwards"));
             }
         }
+        self.check_head(&floor, &v)?;
         self.cache_view(&v);
         Ok(v)
     }
@@ -195,6 +259,9 @@ impl SecClient {
         );
         let v = self.send_json(&p).await?;
         self.forget_view(id);
+        if let Some(a) = self.head_freshness() {
+            a.observe_deleted(id)?;
+        }
         Ok(v)
     }
 
@@ -229,6 +296,7 @@ impl SecClient {
         let digest = request_digest(Operation::WriteRecords, &req.meta, &req.body_digest()?);
         self.check_write_receipt(&body.receipt, &req.meta, &digest, Operation::WriteRecords)
             .await?;
+        self.observe_receipt(&body.receipt).await?;
         if let Some(anchor) = self.record_freshness()
             && req.records.iter().any(|r| r.owner_version.is_some())
         {
@@ -262,6 +330,7 @@ impl SecClient {
         let digest = request_digest(Operation::DeleteRecords, &req.meta, &req.body_digest());
         self.check_write_receipt(&body.receipt, &req.meta, &digest, Operation::DeleteRecords)
             .await?;
+        self.observe_receipt(&body.receipt).await?;
         if let Some(anchor) = self.record_freshness() {
             let view = self.collection(&req.meta.collection_id).await?;
             if view.manifest.manifest.profile == Profile::ClientCkksStorage {
@@ -302,14 +371,19 @@ impl SecClient {
     /// must be the pinned one, and without an explicit `revision` the records are checked for
     /// rollback and resurrection. For a collection served with another profile, the anchor's
     /// pin for its collection id (if any) still applies and records may not carry owner
-    /// versions or client payloads. Failures are `INTEGRITY_VIOLATION`.
+    /// versions or client payloads. With a [`crate::HeadFreshness`] anchor the latest revision
+    /// must not be older than what this client saw. Failures are `INTEGRITY_VIOLATION`.
     pub async fn get_records(
         &self,
         id: &CollectionId,
         req: &GetRecordsRequest,
     ) -> Result<GetRecordsResponse> {
         let p = PreparedRequest::json(Method::Post, coll(r::RECORDS_GET, id), None, req)?;
+        let floor = self.head_floor(id)?;
         let resp: GetRecordsResponse = self.send_json(&p).await?;
+        if req.revision.is_none() {
+            floor.check_generation(resp.data_generation)?;
+        }
         let requested: std::collections::BTreeSet<_> = req.ids.iter().collect();
         let mut seen = std::collections::BTreeSet::new();
         for lid in resp
@@ -396,7 +470,30 @@ impl SecClient {
             Some(req.request_id.clone()),
             req,
         )?;
-        self.send_json(&p).await
+        let floor = self.head_floor(id)?;
+        let resp: SearchResponse = self.send_json(&p).await?;
+        check_search_revision(&floor, req, &resp)?;
+        Ok(resp)
+    }
+
+    /// `POST /collections/{id}/search:batch` (trusted_ckks): up to
+    /// [`sec_protocol::wire::MAX_SEARCH_BATCH`] searches of one revision answered by one scan,
+    /// in the order of the request. One refused search refuses all of them.
+    pub async fn search_batch(
+        &self,
+        id: &CollectionId,
+        req: &SearchBatchRequest,
+    ) -> Result<SearchBatchResponse> {
+        let p = PreparedRequest::json(Method::Post, coll(r::SEARCH_BATCH, id), None, req)?;
+        let floor = self.head_floor(id)?;
+        let resp: SearchBatchResponse = self.send_json(&p).await?;
+        if resp.results.len() != req.searches.len() {
+            return Err(integrity("batch response does not match its searches"));
+        }
+        for (one, result) in req.searches.iter().zip(&resp.results) {
+            check_search_revision(&floor, one, result)?;
+        }
+        Ok(resp)
     }
 
     /// `POST /collections/{id}/keys:rotate`: a managed data-key change, not a wrapping-key rewrap.
@@ -470,57 +567,146 @@ impl SecClient {
     // Export / import
     // -----------------------------------------------------------------------------------------
 
-    /// `POST /collections/{id}/exports`. The export manifest signature, identity, item count
-    /// and content digest (over every item) are verified.
+    /// `POST /collections/{id}/exports` for a whole export in one response. The export manifest
+    /// signature, identity, item count and content digest (over every item) are verified. An
+    /// export above the collection's `max_response_bytes` is `LIMIT_EXCEEDED`: read it in pages
+    /// ([`Self::export_all`], [`Self::paged_export`]).
     pub async fn create_export(
         &self,
         id: &CollectionId,
         req: &CreateExportRequest,
     ) -> Result<ExportResponse> {
+        if req.paged {
+            return Err(invalid("use paged_export for an export in pages"));
+        }
+        let e = self.start_export(id, req).await?;
+        crate::verify::verify_export_content(&e.response)?;
+        self.check_export_items(&e.view, e.floor.as_ref(), &e.response.items)
+            .await?;
+        Ok(e.response)
+    }
+
+    /// Send an export request; the signature and identity of the returned manifest are
+    /// verified. With a [`crate::HeadFreshness`] anchor the current head is checked first: the
+    /// export itself may legitimately be an older one (a retry).
+    pub(crate) async fn start_export(
+        &self,
+        id: &CollectionId,
+        req: &CreateExportRequest,
+    ) -> Result<StartedExport> {
+        let view = if self.head_freshness().is_some() {
+            self.get_collection(id).await?
+        } else {
+            self.collection(id).await?
+        };
+        let floor = match self.record_freshness() {
+            Some(a) if req.revision.is_none() => Some(a.floor(&view.manifest.manifest)?),
+            _ => None,
+        };
         let p = PreparedRequest::json(
             Method::Post,
             coll(r::EXPORTS, id),
             Some(req.request_id.clone()),
             req,
         )?;
-        let e: ExportResponse = self.send_json(&p).await?;
-        self.verifier().await?.verify_export_manifest(&e.manifest)?;
-        let m = &e.manifest.manifest;
-        if &m.collection_id != id || m.tenant_id != req.tenant_id {
+        let response: ExportResponse = self.send_json(&p).await?;
+        self.check_export_manifest(&view, req, &response.manifest)
+            .await?;
+        Ok(StartedExport {
+            view,
+            response,
+            floor,
+        })
+    }
+
+    async fn check_export_manifest(
+        &self,
+        view: &CollectionView,
+        req: &CreateExportRequest,
+        signed: &SignedExportManifest,
+    ) -> Result<()> {
+        self.verifier().await?.verify_export_manifest(signed)?;
+        let (m, cm) = (&signed.manifest, &view.manifest.manifest);
+        if m.collection_id != cm.collection_id
+            || m.incarnation_id != cm.incarnation_id
+            || m.tenant_id != req.tenant_id
+        {
             return Err(integrity("export manifest names another collection"));
         }
-        if m.item_count != e.items.len() as u64 {
-            return Err(integrity("export item count does not match its manifest"));
+        if req.revision.is_some_and(|r| r != m.data_generation) {
+            return Err(integrity("export manifest names another revision"));
         }
-        crate::verify::verify_export_content(&e)?;
-        let view = self.collection(id).await?;
+        if cm.profile == Profile::ClientCkksStorage && m.manifest_digest != cm.manifest_digest() {
+            return Err(integrity("export manifest names another manifest"));
+        }
+        Ok(())
+    }
+
+    /// Checks of exported items besides the signed content digest: like the records of
+    /// [`Self::get_records`]. `items` hold every logical id at most once. `floor`: the record
+    /// marks from before the export was requested (`None` for an explicit past revision).
+    pub(crate) async fn check_export_items(
+        &self,
+        view: &CollectionView,
+        floor: Option<&RecordFloor>,
+        items: &[ExportItem],
+    ) -> Result<()> {
         let cm = &view.manifest.manifest;
-        if cm.profile == Profile::ClientCkksStorage {
-            if m.manifest_digest != cm.manifest_digest() {
-                return Err(integrity("export manifest names another manifest"));
-            }
-            self.check_owner_manifest(&view.manifest).await?;
-            let mut records = Vec::new();
-            for item in &e.items {
-                if let ExportItem::Record(r) = item {
-                    crate::records::verify_record_view(cm, r)?;
-                    records.push(r.clone());
-                }
-            }
-            if let Some(anchor) = self.record_freshness() {
-                match req.revision {
-                    None => anchor.check_read(cm, &records)?,
-                    Some(_) => anchor.check_manifest(cm)?,
-                }
-            }
-        } else {
-            let records = e.items.iter().filter_map(|item| match item {
-                ExportItem::Record(r) => Some(r),
-                ExportItem::Bucket(_) => None,
-            });
-            self.check_not_owner_keyed(cm, records)?;
+        let records = items.iter().filter_map(|item| match item {
+            ExportItem::Record(r) => Some(r),
+            ExportItem::Bucket(_) => None,
+        });
+        if cm.profile != Profile::ClientCkksStorage {
+            return self.check_not_owner_keyed(cm, records);
         }
-        Ok(e)
+        self.check_owner_manifest(&view.manifest).await?;
+        let mut checked = Vec::new();
+        for r in records {
+            crate::records::verify_record_view(cm, r)?;
+            checked.push(r.clone());
+        }
+        if let Some(anchor) = self.record_freshness() {
+            match floor {
+                Some(floor) => anchor.check_read_since(floor, cm, &checked)?,
+                None => anchor.check_manifest(cm)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// `POST /exports/{export_id}/page`: one page of a paged export, unverified
+    /// ([`crate::PagedExport`] verifies).
+    pub async fn get_export_page(
+        &self,
+        export_id: &ExportId,
+        req: &ExportPageRequest,
+    ) -> Result<ExportPageResponse> {
+        let p = PreparedRequest::json(
+            Method::Post,
+            export_path(r::EXPORT_PAGE, export_id),
+            None,
+            req,
+        )?;
+        let page: ExportPageResponse = self.send_json(&p).await?;
+        if &page.export_id != export_id {
+            return Err(integrity("service returned a page of another export"));
+        }
+        Ok(page)
+    }
+
+    /// `POST /exports/{export_id}/finish`: end a paged export.
+    pub async fn finish_export(
+        &self,
+        export_id: &ExportId,
+        req: &FinishExportRequest,
+    ) -> Result<ExportStatusView> {
+        let p = PreparedRequest::json(
+            Method::Post,
+            export_path(r::EXPORT_FINISH, export_id),
+            None,
+            req,
+        )?;
+        self.send_json(&p).await
     }
 
     /// `GET /exports/{export_id}?collection_id=`.
@@ -531,10 +717,7 @@ impl SecClient {
     ) -> Result<ExportStatusView> {
         let p = PreparedRequest::new(
             Method::Get,
-            format!(
-                "{}?collection_id={id}",
-                r::path(r::EXPORT, &[("export_id", &export_id.to_string())])
-            ),
+            format!("{}?collection_id={id}", export_path(r::EXPORT, export_id)),
             None,
             vec![],
         );
@@ -556,6 +739,7 @@ impl SecClient {
         if v.collection.manifest.manifest != req.manifest {
             return Err(integrity("service imported a different manifest"));
         }
+        self.check_head(&HeadFloor::default(), &v.collection)?;
         self.cache_view(&v.collection);
         Ok(v)
     }
@@ -636,6 +820,12 @@ impl SecClient {
         let body: ReceiptBody = self.send_json(&p).await?;
         let r = body.into_receipt();
         self.verifier().await?.verify_receipt(&r)?;
+        if let Some(a) = self.head_freshness()
+            && &r.receipt.collection_id == id
+        {
+            // The private-index engine checks the receipt against its checkpoint.
+            a.observe_receipt(&r.receipt)?;
+        }
         Ok(r)
     }
 

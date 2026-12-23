@@ -22,6 +22,14 @@ use crate::{DurableNonceAllocator, StateStore, types::*};
 
 use ErrorCode::*;
 
+/// The pin of a created export, for cases that do not look at who owns it.
+async fn create_export(
+    s: &dyn StateStore,
+    input: CreateExportInput,
+) -> crate::StoreResult<ExportPin> {
+    Ok(s.create_export(input).await?.pin)
+}
+
 async fn store(b: &Arc<dyn Backend>) -> Arc<dyn StateStore> {
     ok(b.open(StoreConfig::default()).await, "open store")
 }
@@ -2489,14 +2497,18 @@ pub async fn expired_session_requires_recovery(b: Arc<dyn Backend>) {
         "clear recovery_required",
     );
     expect_code(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: ExportId::new_random(),
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: later,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: ExportId::new_random(),
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: later,
+            },
+        )
         .await,
         RecoveryRequired,
         "export while recovery is required",
@@ -2863,6 +2875,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     fx.search(&*s, "s1", T0 + MIN).await;
     let now = T0 + 2 * MIN;
     let input = |id: ExportId, ttl: u64, now: u64| CreateExportInput {
+        request: None,
         tenant_id: t.clone(),
         collection_id: c,
         export_id: id,
@@ -2872,8 +2885,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     };
     let g = fx.open(&*s, SessionKind::Search, now).await;
     expect_code(
-        s.create_export(input(ExportId::new_random(), 10 * MIN, now))
-            .await,
+        create_export(&*s, input(ExportId::new_random(), 10 * MIN, now)).await,
         LeaseFenced,
         "export during a session",
     );
@@ -2884,7 +2896,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     );
 
     let e1 = ExportId::new_random();
-    let pin = ok(s.create_export(input(e1, 10 * MIN, now)).await, "export");
+    let pin = ok(create_export(&*s, input(e1, 10 * MIN, now)).await, "export");
     assert!(pin.freezes_sessions);
     assert_eq!((pin.data_generation, pin.access_revision), (1, 2));
     assert_eq!(pin.root_set, fx.head.root_set);
@@ -2913,13 +2925,12 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
         "unfreeze held by export",
     );
     expect_code(
-        s.create_export(input(e1, MIN, now)).await,
+        create_export(&*s, input(e1, MIN, now)).await,
         AlreadyExists,
         "duplicate export",
     );
     expect_code(
-        s.create_export(input(ExportId::new_random(), MIN, now))
-            .await,
+        create_export(&*s, input(ExportId::new_random(), MIN, now)).await,
         Unavailable,
         "second freezing export",
     );
@@ -2969,7 +2980,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
     );
     expect_code(
         s.export_buckets(&t, &c, &e1, &hnsw, None, 4, now).await,
-        InvalidArgument,
+        LeaseFenced,
         "finished export",
     );
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
@@ -2982,7 +2993,7 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
 
     // An export whose lease expired cannot be read; aborting it lifts the freeze.
     let e2 = ExportId::new_random();
-    ok(s.create_export(input(e2, MIN, now)).await, "export 2");
+    ok(create_export(&*s, input(e2, MIN, now)).await, "export 2");
     expect_code(
         s.export_buckets(&t, &c, &e2, &hnsw, None, 4, now + 2 * MIN)
             .await,
@@ -2995,6 +3006,460 @@ pub async fn exports_pin_and_freeze(b: Arc<dyn Backend>) {
         "abort export",
     );
     assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
+}
+
+/// An export request is idempotent: a retry joins the export it started, or pins the same
+/// export again at the same revision while that revision is still what was exported.
+pub async fn export_retries_are_idempotent(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let (t, c) = (fx.tenant.clone(), fx.collection);
+    ok(
+        s.write_records(fx.put("g1", None, &[("a", "en")], T0), &fx.signer)
+            .await,
+        "g1",
+    );
+    let input = |req: &str, tag: &str, join: bool, now: u64| CreateExportInput {
+        request: Some(ExportRequestKey {
+            request_id: rid(req),
+            request_digest: dg(tag),
+            join,
+        }),
+        tenant_id: t.clone(),
+        collection_id: c,
+        export_id: ExportId::new_random(),
+        data_generation: None,
+        ttl_ms: MIN,
+        now_ms: now,
+    };
+    let first = ok(
+        create_export(&*s, input("x1", "x1", true, T0)).await,
+        "export",
+    );
+    assert_eq!(first.request, Some((rid("x1"), dg("x1"))));
+    assert_eq!(
+        first.manifest_digest,
+        Some(fx.manifest.manifest.manifest_digest())
+    );
+    assert_eq!(
+        ok(s.get_export(&t, &c, &first.export_id).await, "get"),
+        first
+    );
+    assert_eq!(
+        ok(
+            create_export(&*s, input("x1", "x1", true, T0 + 1)).await,
+            "join"
+        ),
+        first
+    );
+    expect_code(
+        create_export(&*s, input("x1", "x1", false, T0 + 1)).await,
+        OutcomePending,
+        "retry of a single-response export still being produced",
+    );
+    expect_code(
+        create_export(&*s, input("x1", "other", true, T0 + 1)).await,
+        ReplayConflict,
+        "request id reused for another export",
+    );
+    // A later write moves the head; the retry still answers with the original generation.
+    ok(
+        s.write_records(fx.put("g2", None, &[("b", "en")], T0 + 2), &fx.signer)
+            .await,
+        "g2",
+    );
+    ok(
+        s.finish_export(&t, &c, &first.export_id, ExportStatus::Completed, T0 + 3)
+            .await,
+        "finish",
+    );
+    let again = ok(
+        create_export(&*s, input("x1", "x1", false, T0 + 4)).await,
+        "retry after the finish",
+    );
+    assert_eq!(again.export_id, first.export_id);
+    assert_eq!(again.status, ExportStatus::Producing);
+    assert_eq!(
+        (
+            again.data_generation,
+            again.access_revision,
+            again.created_at_ms
+        ),
+        (
+            first.data_generation,
+            first.access_revision,
+            first.created_at_ms
+        )
+    );
+    assert_ne!(again.lease_id, first.lease_id);
+    let page = ok(
+        s.export_records(&t, &c, &first.export_id, None, 10, T0 + 5)
+            .await,
+        "records of the retried export",
+    );
+    assert_eq!(
+        ManagedFixture::summary(&page.records),
+        pairs(&[("a", "en")])
+    );
+    // Its producer died (the lease ran out): a retry takes over; the old lease is gone.
+    let later = T0 + 2 * MIN;
+    let third = ok(
+        create_export(&*s, input("x1", "x1", false, later)).await,
+        "retry after the lease expired",
+    );
+    assert_eq!(third.export_id, first.export_id);
+    expect_code(
+        s.check_read_lease(&t, &c, again.lease_id, later).await,
+        LeaseFenced,
+        "superseded lease",
+    );
+    ok(
+        s.finish_export(&t, &c, &first.export_id, ExportStatus::Completed, later)
+            .await,
+        "finish again",
+    );
+    // Once the exported generation was collected, the retry cannot be answered any more.
+    ok(s.gc_record_versions(&t, &c, later).await, "gc");
+    expect_code(
+        create_export(&*s, input("x1", "x1", false, later)).await,
+        StaleRevision,
+        "retry of a collected generation",
+    );
+    // Other request ids, and requests without one, are exports of their own.
+    let other = ok(
+        create_export(&*s, input("x2", "x2", true, later)).await,
+        "other request",
+    );
+    assert_ne!(other.export_id, first.export_id);
+    // Only a request that found the export running leaves it to its owner.
+    for (what, finish, joined) in [("running", false, true), ("finished", true, false)] {
+        if finish {
+            ok(
+                s.finish_export(&t, &c, &other.export_id, ExportStatus::Completed, later)
+                    .await,
+                "finish",
+            );
+        }
+        let r = ok(s.create_export(input("x2", "x2", true, later)).await, what);
+        assert_eq!(
+            (r.pin.export_id, r.joined),
+            (other.export_id, joined),
+            "{what}"
+        );
+    }
+}
+
+/// A private export's retry is answered only while the head it exported is still current.
+pub async fn private_export_retry_needs_the_same_head(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let mut fx = PrivateFixture::loaded(&*s).await;
+    let (t, c) = (fx.tenant.clone(), fx.collection);
+    let now = T0 + MIN;
+    let input = |now: u64| CreateExportInput {
+        request: Some(ExportRequestKey {
+            request_id: rid("px"),
+            request_digest: dg("px"),
+            join: true,
+        }),
+        tenant_id: t.clone(),
+        collection_id: c,
+        export_id: ExportId::new_random(),
+        data_generation: None,
+        ttl_ms: MIN,
+        now_ms: now,
+    };
+    let first = ok(create_export(&*s, input(now)).await, "export");
+    ok(
+        s.finish_export(&t, &c, &first.export_id, ExportStatus::Completed, now)
+            .await,
+        "finish",
+    );
+    let again = ok(create_export(&*s, input(now)).await, "retry");
+    assert_eq!(again.export_id, first.export_id);
+    assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Frozen);
+    ok(
+        s.finish_export(&t, &c, &first.export_id, ExportStatus::Aborted, now)
+            .await,
+        "finish the retry",
+    );
+    assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
+    fx.search(&*s, "moves-the-head", now + 1).await;
+    expect_code(
+        create_export(&*s, input(now + 2)).await,
+        StaleRevision,
+        "retry after the head moved",
+    );
+    assert_eq!(status_of(&*s, &t, &c).await, CollectionStatus::Active);
+}
+
+/// Request nonces of record writes are consumed with the write, durably.
+pub async fn write_nonces_are_single_use(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let with_nonce = |req: &str, nonce: u8, now: u64| {
+        let mut op = fx.put(req, None, &[(req, "en")], now);
+        op.nonce = Some(SingleUseKey {
+            key: vec![nonce; 16],
+            digest: op.request_digest,
+            valid_until_ms: T0 + 10 * MIN,
+        });
+        op
+    };
+    let first = ok(
+        s.write_records(with_nonce("w1", 1, T0), &fx.signer).await,
+        "w1",
+    );
+    assert_eq!(
+        ok(
+            s.write_records(with_nonce("w1", 1, T0 + 1), &fx.signer)
+                .await,
+            "exact retry"
+        ),
+        first
+    );
+    expect_code(
+        s.write_records(with_nonce("w2", 1, T0 + 1), &fx.signer)
+            .await,
+        ReplayConflict,
+        "nonce of another request",
+    );
+    // A refused write consumes nothing.
+    let mut stale = with_nonce("w3", 3, T0 + 1);
+    stale.expected_revision = Some(99);
+    expect_code(
+        s.write_records(stale, &fx.signer).await,
+        StaleRevision,
+        "stale write",
+    );
+    ok(
+        s.write_records(with_nonce("w4", 3, T0 + 1), &fx.signer)
+            .await,
+        "its nonce is still free",
+    );
+    // Another instance (a restart) sees the consumed nonce.
+    let s2 = store(&b).await;
+    expect_code(
+        s2.write_records(with_nonce("w5", 1, T0 + 2), &fx.signer)
+            .await,
+        ReplayConflict,
+        "nonce after a restart",
+    );
+    // Past the window the authorization is refused as expired; the key itself is free again.
+    ok(
+        s.write_records(with_nonce("w6", 1, T0 + 10 * MIN), &fx.signer)
+            .await,
+        "nonce past its window",
+    );
+}
+
+/// Owner-signed CKKS queries are single use and every scored query is charged to the
+/// collection's budget; both or neither.
+pub async fn query_reservations(b: Arc<dyn Backend>) {
+    let s = store(&b).await;
+    let fx = ManagedFixture::create(&*s).await;
+    let key = |id: &str| SingleUseKey {
+        key: id.as_bytes().to_vec(),
+        digest: dg(id),
+        valid_until_ms: T0 + 5 * MIN,
+    };
+    let budget = QueryBudget {
+        max_queries: 4,
+        window_ms: MIN,
+    };
+    let input = |signed: Vec<SingleUseKey>, queries: u32, now: u64| ReserveQueriesInput {
+        tenant_id: fx.tenant.clone(),
+        collection_id: fx.collection,
+        signed,
+        queries,
+        budget: Some(budget),
+        now_ms: now,
+    };
+    ok(
+        s.reserve_queries(input(vec![key("q1"), key("q2")], 2, T0))
+            .await,
+        "two signed queries",
+    );
+    expect_code(
+        s.reserve_queries(input(vec![key("q3"), key("q1")], 2, T0))
+            .await,
+        ReplayConflict,
+        "one of them was used",
+    );
+    expect_code(
+        s.reserve_queries(input(vec![key("q4"), key("q4")], 2, T0))
+            .await,
+        ReplayConflict,
+        "the same id twice in one batch",
+    );
+    // Neither refusal consumed a key or the budget: q3 and one unsigned query still fit.
+    ok(
+        s.reserve_queries(input(vec![key("q3")], 2, T0 + 1)).await,
+        "q3 is still free",
+    );
+    expect_code(
+        s.reserve_queries(input(vec![key("q5")], 1, T0 + 2)).await,
+        BudgetExceeded,
+        "fifth query of the window",
+    );
+    let s2 = store(&b).await;
+    expect_code(
+        s2.reserve_queries(input(vec![key("q1")], 1, T0 + MIN))
+            .await,
+        ReplayConflict,
+        "used query after a restart",
+    );
+    ok(
+        s2.reserve_queries(input(vec![key("q5")], 1, T0 + MIN))
+            .await,
+        "the next window",
+    );
+    // Without a budget only the keys count.
+    let mut unlimited = input(Vec::new(), 1_000, T0 + MIN);
+    unlimited.budget = None;
+    ok(s.reserve_queries(unlimited).await, "no budget");
+    // Replay keys are collected with the history once their window is past.
+    let report = ok(
+        s.gc_history(
+            &fx.tenant,
+            &fx.collection,
+            Retention { history_ms: MIN },
+            T0 + 6 * MIN,
+        )
+        .await,
+        "gc",
+    );
+    assert_eq!(report.single_use_keys, 4);
+    expect_code(
+        s.reserve_queries(ReserveQueriesInput {
+            collection_id: CollectionId::new_random(),
+            ..input(Vec::new(), 1, T0)
+        })
+        .await,
+        NotFound,
+        "unknown collection",
+    );
+}
+
+/// Tenant quotas refuse new work and never the completion of existing work.
+pub async fn tenant_quotas(b: Arc<dyn Backend>) {
+    let open = |quotas: TenantQuotas| {
+        let b = Arc::clone(&b);
+        async move {
+            ok(
+                b.open(StoreConfig {
+                    quotas,
+                    ..StoreConfig::default()
+                })
+                .await,
+                "open store",
+            )
+        }
+    };
+    let free = open(TenantQuotas::default()).await;
+    let fx = ManagedFixture::create(&*free).await;
+    let mut pfx = PrivateFixture::loaded(&*free).await;
+    assert_eq!(fx.tenant, pfx.tenant, "both fixtures share a tenant");
+
+    // Collections.
+    let two = open(TenantQuotas {
+        max_collections: Some(2),
+        ..TenantQuotas::default()
+    })
+    .await;
+    expect_code(
+        two.create_collection(ManagedFixture::new().create_input())
+            .await,
+        BudgetExceeded,
+        "third collection",
+    );
+
+    // Operations: one genesis so far. One more fits, then new work is refused while retries,
+    // the open session's commit and reads go on.
+    let ops = open(TenantQuotas {
+        max_retained_operations: Some(2),
+        ..TenantQuotas::default()
+    })
+    .await;
+    let now = T0 + MIN;
+    let grant = pfx.open(&*ops, SessionKind::Search, now).await;
+    let w1 = fx.put("w1", None, &[("a", "en")], now);
+    let receipt = ok(ops.write_records(w1.clone(), &fx.signer).await, "w1");
+    expect_code(
+        ops.write_records(fx.put("w2", None, &[("b", "en")], now), &fx.signer)
+            .await,
+        BudgetExceeded,
+        "write over the quota",
+    );
+    assert_eq!(
+        ok(ops.write_records(w1, &fx.signer).await, "retry of w1"),
+        receipt
+    );
+    let windows = pfx.record(&*ops, &grant, 0..3, now).await;
+    let pc = pfx.plan_search(&grant, "s1", &windows, None, 2);
+    let commit = pfx.commit_input(&pc, true, now + 1);
+    ok(
+        ops.commit_private(commit, &pfx.signer).await,
+        "the open session still commits",
+    );
+    pfx.apply(&pc);
+    expect_code(
+        ops.open_session(pfx.open_input(SessionKind::Search, now + 2))
+            .await,
+        BudgetExceeded,
+        "new session over the quota",
+    );
+    // Collected history frees the quota.
+    ok(
+        free.gc_history(&fx.tenant, &fx.collection, Retention { history_ms: 0 }, FAR)
+            .await,
+        "gc",
+    );
+    let three = open(TenantQuotas {
+        max_retained_operations: Some(3),
+        ..TenantQuotas::default()
+    })
+    .await;
+    ok(
+        three
+            .write_records(fx.put("w2", None, &[("b", "en")], now), &fx.signer)
+            .await,
+        "write after the collection",
+    );
+
+    // Exports being produced.
+    let one = open(TenantQuotas {
+        max_concurrent_exports: Some(1),
+        ..TenantQuotas::default()
+    })
+    .await;
+    let input = |req: &str, now: u64| CreateExportInput {
+        request: Some(ExportRequestKey {
+            request_id: rid(req),
+            request_digest: dg(req),
+            join: true,
+        }),
+        tenant_id: fx.tenant.clone(),
+        collection_id: fx.collection,
+        export_id: ExportId::new_random(),
+        data_generation: None,
+        ttl_ms: MIN,
+        now_ms: now,
+    };
+    let e1 = ok(create_export(&*one, input("e1", now)).await, "export 1");
+    expect_code(
+        create_export(&*one, input("e2", now)).await,
+        BudgetExceeded,
+        "second concurrent export",
+    );
+    assert_eq!(
+        ok(create_export(&*one, input("e1", now)).await, "join"),
+        e1,
+        "a retry is not a second export"
+    );
+    ok(
+        create_export(&*one, input("e2", now + 2 * MIN)).await,
+        "an export whose lease expired does not count",
+    );
 }
 
 pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
@@ -3016,14 +3481,18 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     let e = ExportId::new_random();
     let pin = ok(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: 10 * MIN,
-            now_ms: T0,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: 10 * MIN,
+                now_ms: T0,
+            },
+        )
         .await,
         "export",
     );
@@ -3072,7 +3541,7 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     expect_code(
         s.export_records(&t, &c, &e, None, 2, T0 + 2).await,
-        InvalidArgument,
+        LeaseFenced,
         "finished export",
     );
     let gc = ok(
@@ -3081,14 +3550,18 @@ pub async fn managed_export_pins_generation(b: Arc<dyn Backend>) {
     );
     assert_eq!(gc.floor, 4);
     expect_code(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: ExportId::new_random(),
-            data_generation: Some(1),
-            ttl_ms: MIN,
-            now_ms: T0 + 3,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: ExportId::new_random(),
+                data_generation: Some(1),
+                ttl_ms: MIN,
+                now_ms: T0 + 3,
+            },
+        )
         .await,
         StaleRevision,
         "export below the floor",
@@ -3555,7 +4028,10 @@ pub async fn abandon_unresolved_groups(b: Arc<dyn Backend>) {
         "abandon again",
     );
     assert_eq!(again.abandoned, 0);
-    assert!(again.revealed.is_empty());
+    assert_eq!(
+        again.revealed, out.revealed,
+        "a retry whose first answer was lost still learns the revealed windows"
+    );
     fx.open(&*s, SessionKind::Search, now).await;
 }
 
@@ -3667,6 +4143,7 @@ pub async fn owner_requests_are_single_use(b: Arc<dyn Backend>) {
     replay.now_ms = now;
     let r = ok(s.abandon_unresolved(replay).await, "replayed abandon");
     assert_eq!(r.abandoned, 0, "a replay abandons nothing");
+    assert_eq!(r.revealed, out.revealed, "the original's windows, not g3's");
     assert_eq!(
         status_of(&*s, &t, &c).await,
         CollectionStatus::RecoveryRequired
@@ -3782,14 +4259,18 @@ pub async fn history_is_collected_after_retention(b: Arc<dyn Backend>) {
     );
     let e = ExportId::new_random();
     ok(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: T0,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: T0,
+            },
+        )
         .await,
         "export",
     );
@@ -4119,14 +4600,18 @@ pub async fn stale_export_freeze_is_lifted(b: Arc<dyn Backend>) {
     let now = T0 + MIN;
     let e = ExportId::new_random();
     let pin = ok(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: now,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: now,
+            },
+        )
         .await,
         "export",
     );
@@ -4150,14 +4635,18 @@ pub async fn stale_export_freeze_is_lifted(b: Arc<dyn Backend>) {
     let t2 = later + 11 * MIN;
     assert_eq!(ok(s.expire_sessions(t2).await, "expire"), 1);
     ok(
-        s.create_export(CreateExportInput {
-            tenant_id: t.clone(),
-            collection_id: c,
-            export_id: e2,
-            data_generation: None,
-            ttl_ms: MIN,
-            now_ms: t2,
-        })
+        create_export(
+            &*s,
+            CreateExportInput {
+                request: None,
+                tenant_id: t.clone(),
+                collection_id: c,
+                export_id: e2,
+                data_generation: None,
+                ttl_ms: MIN,
+                now_ms: t2,
+            },
+        )
         .await,
         "export 2",
     );
@@ -4179,6 +4668,21 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         "write",
     );
     let before = ok(s.get_collection(t, c).await, "get");
+    // An export pinned before the rotation: its items are sealed under the old key epoch.
+    let export = |now: u64| CreateExportInput {
+        request: Some(ExportRequestKey {
+            request_id: rid("x"),
+            request_digest: dg("x"),
+            join: true,
+        }),
+        tenant_id: t.clone(),
+        collection_id: *c,
+        export_id: ExportId::new_random(),
+        data_generation: None,
+        ttl_ms: MIN,
+        now_ms: now,
+    };
+    let pinned = ok(create_export(&*s, export(T0)).await, "export");
     // A write planned (and sealed) against the pre-rotation manifest, committed only after the
     // rotation below: it must not land under the superseded key epoch.
     let mut slow = fx.put("slow", None, &[("b", "en")], T0);
@@ -4226,6 +4730,20 @@ pub async fn rotate_manifest_raises_key_epoch(b: Arc<dyn Backend>) {
         after.head.head.access_revision,
         before.head.head.access_revision + 1
     );
+    // The running export stays readable; a retry of its request is not answered with the new
+    // manifest, neither while it runs nor later.
+    ok(
+        s.export_records(t, c, &pinned.export_id, None, 10, T0 + 1)
+            .await,
+        "page of the export",
+    );
+    for now in [T0 + 1, T0 + 2 * MIN] {
+        expect_code(
+            s.create_export(export(now)).await,
+            StaleRevision,
+            "export retry after a rotation",
+        );
+    }
     // Records remain readable at the new head.
     let page = ok(
         s.scan_records(t, c, after.head.head.data_generation, None, 10)

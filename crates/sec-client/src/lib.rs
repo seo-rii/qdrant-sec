@@ -21,15 +21,21 @@
 //!   client-payload records) and CKKS query authorization.
 //! - [`LocalCkksEncryptor`]: client-side CKKS encryption through a local OpenFHE worker in
 //!   `--public-only` mode.
+//! - [`HeadFreshness`], [`RecordFreshness`]: client-held freshness anchors (whole collections;
+//!   client_ckks_storage records).
+//! - [`PagedExport`]: verified exports in pages, for collections larger than one response.
 //! - [`private`]: [`HttpPrivateTransport`] (the `sec-private-index` transport over REST) and
 //!   [`PrivateCollection`], the owner-side private ANN collection with automatic recovery.
 #![forbid(unsafe_code)]
 
+mod anchor_file;
 pub mod budget;
 pub mod ckks;
 pub mod client;
 pub mod error;
+pub mod export;
 pub mod freshness;
+pub mod head_freshness;
 pub mod keys;
 pub mod manifest;
 pub mod meta;
@@ -44,7 +50,9 @@ pub use budget::NonceBudgetStore;
 pub use ckks::{ClientCkksContext, ContextOrigin, LocalCkksEncryptor};
 pub use client::{PreparedRequest, RetryPolicy, SecClient, SecClientBuilder};
 pub use error::{Result, outcome_unknown};
+pub use export::PagedExport;
 pub use freshness::{RecordFreshness, owner_version_now};
+pub use head_freshness::HeadFreshness;
 pub use keys::{CkksSearch, OwnerKeys};
 pub use manifest::{
     ManifestBuilder, PrivateParamsBuilder, fit_private_limits, private_index_advice,

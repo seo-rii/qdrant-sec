@@ -154,6 +154,13 @@ pub trait StateStore: Send + Sync {
         data_generation: Option<u64>,
     ) -> StoreResult<RecordLookup>;
 
+    /// Before CKKS queries are scored: consume the request ids of the owner-signed ones and
+    /// charge all of them to the collection's query budget, in one transaction (both or
+    /// neither). A request id consumed before is `ReplayConflict` until its authorization's
+    /// window ends; more than `budget.max_queries` queries in the current window is
+    /// `BudgetExceeded`. The charge is not returned if the search fails later.
+    async fn reserve_queries(&self, input: ReserveQueriesInput) -> StoreResult<()>;
+
     // ----- read leases and GC ----------------------------------------------------------------
 
     async fn acquire_read_lease(&self, input: AcquireLeaseInput) -> StoreResult<ReadLease>;
@@ -212,8 +219,9 @@ pub trait StateStore: Send + Sync {
     /// reads stay bounded by live state plus the retention window (RECOVERY.md §11.2):
     ///
     /// - expired read leases (released leases are deleted on release);
-    /// - owner open/abandon replay keys whose acceptance window ended more than
-    ///   `retention.history_ms` ago (the margin covers instances whose clocks lag this one);
+    /// - owner open/abandon replay keys and single-use keys (request nonces, signed CKKS
+    ///   queries) whose acceptance window ended more than `retention.history_ms` ago (the
+    ///   margin covers instances whose clocks lag this one);
     /// - older than `retention.history_ms`: finished private sessions of groups no recovery
     ///   open can name any more, with their read windows and staged data (an unresolved root
     ///   and its recovery sessions are kept until resolved, and so is an expired search root
@@ -507,7 +515,15 @@ pub trait StateStore: Send + Sync {
 
     // ----- exports (spec §19) ----------------------------------------------------------------
 
-    async fn create_export(&self, input: CreateExportInput) -> StoreResult<ExportPin>;
+    /// Pin a revision for an export (a private collection is frozen for new sessions until it
+    /// finishes). With `input.request`, an exact retry (same request id and digest) returns the
+    /// original export instead of a second one: while it is still being produced, if the
+    /// request joins (`OutcomePending` otherwise); once it is finished or its lease expired,
+    /// the same export is pinned again at the same revision, or `StaleRevision` when that
+    /// revision, root set or manifest is no longer the one it was produced from. The request
+    /// id with another digest is `ReplayConflict`. A managed key rotation makes the manifest
+    /// another one, also while the export is still being produced.
+    async fn create_export(&self, input: CreateExportInput) -> StoreResult<CreatedExport>;
 
     async fn get_export(
         &self,
@@ -583,6 +599,7 @@ pub fn delete_op(
         expected_revision,
         manifest_digest: None,
         expires_at_ms,
+        nonce: None,
         mutations: ids
             .into_iter()
             .map(|logical_id| RecordMutation::Delete { logical_id })

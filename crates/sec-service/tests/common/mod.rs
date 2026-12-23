@@ -111,6 +111,8 @@ impl Material {
 pub enum StoreChoice {
     Mem(MemStore),
     Pg,
+    /// The in-memory store that the service itself builds from its configuration.
+    Configured,
 }
 
 pub struct Options {
@@ -135,6 +137,8 @@ pub struct Options {
     /// Extra lines inside `[limits]` and `[audit]` (TOML).
     pub limits_extra: String,
     pub audit_extra: String,
+    /// Extra lines inside `[ckks]` (TOML).
+    pub ckks_extra: String,
 }
 
 impl Default for Options {
@@ -155,6 +159,7 @@ impl Default for Options {
             compat_passthrough: true,
             limits_extra: String::new(),
             audit_extra: String::new(),
+            ckks_extra: String::new(),
         }
     }
 }
@@ -254,8 +259,8 @@ permissions = [{all}]
         t.push_str("\n[compat]\npassthrough = true\n");
     }
     t.push_str(&format!(
-        "\n[ckks]\nallow_fake = {}\nworkers = 2\n",
-        o.allow_fake
+        "\n[ckks]\nallow_fake = {}\nworkers = 2\n{}\n",
+        o.allow_fake, o.ckks_extra
     ));
     if let Some((worker, sha, keydir)) = &o.openfhe {
         t.push_str(&format!(
@@ -286,6 +291,7 @@ impl Harness {
         }
         let mut pg_out = None;
         match &o.store {
+            StoreChoice::Configured => {}
             StoreChoice::Mem(m) => {
                 b = b.with_store(Arc::new(m.reopen()) as Arc<dyn StateStore>);
             }

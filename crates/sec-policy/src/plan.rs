@@ -56,6 +56,9 @@ pub enum ExecutionPlan {
     SearchManaged(SearchManagedPlan),
     /// trusted_ckks full scan (authoritative).
     SearchTrustedCkks(SearchTrustedCkksPlan),
+    /// Several trusted_ckks searches in one scan: non-empty, distinct request ids, one
+    /// `revision` and one context.
+    SearchTrustedCkksBatch(Vec<SearchTrustedCkksPlan>),
     PrivateOpen(PrivateOpenPlan),
     PrivateRead(PrivateReadPlan),
     PrivateStage(PrivateStagePlan),
@@ -84,7 +87,11 @@ pub enum ExecutionPlan {
     CreateExport {
         collection_id: CollectionId,
         request_id: RequestId,
+        /// Identifies the request under `request_id` (exact retries).
+        request_digest: Digest32,
         revision: Option<u64>,
+        /// Answer with the manifest and a cursor instead of every item.
+        paged: bool,
         content: ExportContent,
     },
     Import(ImportPlan),
@@ -110,6 +117,7 @@ impl ExecutionPlan {
             ExecutionPlan::DeleteRecords(_) => Operation::DeleteRecords,
             ExecutionPlan::GetRecords { decrypt: true, .. } => Operation::ManagedDecrypt,
             ExecutionPlan::GetRecords { .. } => Operation::GetRecords,
+            ExecutionPlan::SearchTrustedCkksBatch(_) => Operation::SearchBatch,
             ExecutionPlan::SearchManaged(_) | ExecutionPlan::SearchTrustedCkks(_) => {
                 Operation::Search
             }

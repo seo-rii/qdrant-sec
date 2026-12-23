@@ -206,7 +206,8 @@ CI(`.github/workflows/ci.yml`)는 `core` 잡(fmt, lock 검사, frame fixture 재
   `PrivateCollection`(checkpoint·journal, 자동 복구). `SecClientBuilder::from_env()`는 `SEC_URL`, `SEC_TOKEN`,
   `SEC_AUTHORITY_KEY`(`gen-authority-key`가 출력한 JSON)를 읽는다.
 - **Python** [`crates/sec-client-py`](crates/sec-client-py/README.md): `sec-client`를 감싸는 `qdrant_sec` 모듈.
-  private 컬렉션 흐름, 일반 REST 명령(JSON), owner 키·매니페스트 서명만 노출한다.
+  모든 프로파일의 매니페스트·레코드 빌더, REST 명령(JSON), 로컬 CKKS 암호화, client payload AEAD, freshness 기준점,
+  private 컬렉션을 노출한다. 타입이 있는 Python API와 asyncio는 `qdrant-sec-python`의 `qdrant_client.sec`가 이 모듈 위에 얹는다.
 - **이전 도구** `qdrant-sec-migrate`(`crates/sec-migrate`): `inventory`, `verify`, `run`, `check-certificate`.
   레거시 컬렉션마다 새 collection·incarnation으로 검증된 import를 하고 owner 서명 인증서를 만든다
   ([docs/MIGRATION.md](docs/MIGRATION.md)).
@@ -239,20 +240,21 @@ CI(`.github/workflows/ci.yml`)는 `core` 잡(fmt, lock 검사, frame fixture 재
   N = 100k는 측정하지 않았다. private 검색은 질의당 N=1k에서 약 6.4–52 MB, N=10k에서 약 75 MB(d=128)–2.5 GB(d=1536, bucket 생략 전 측정)를
   전송한다(`docs/SPEC.md` 평가 grid).
 - **`trusted_ckks` 복호 oracle**: tenant 범위 밖은 `[[ckks.contexts]] tenants`로 막지만, 같은 tenant 안과 공유 context에서는
-  쓰기·검색 권한자가 벡터를 복원할 수 있다. 컬렉션별 키와 질의 횟수 정책은 없다.
+  쓰기·검색 권한자가 벡터를 복원할 수 있다. `[ckks.query_budget]`으로 컬렉션당 채점 질의 수를 제한하면 느려질 뿐 막히지는 않는다.
+  컬렉션별 키는 없다.
 - **관리형 쓰기의 다중 인스턴스**: nonce floor는 호스트 로컬 파일이다. 같은 호스트의 프로세스는 floor 파일을 공유할 수 있지만 호스트 간
   공유 floor는 구현되지 않았다. 다른 호스트의 관리형 writer는 `foreign`으로 보여 쓰기가 멈춘다(fail closed, `docs/RECOVERY.md` §8).
 - **rollback 탐지**: private 프로파일은 클라이언트 checkpoint로 탐지한다. `client_ckks_storage`는 SDK의 선택적 `RecordFreshness` 기준점이
-  본 상태에 대해서만 rollback·삭제 부활을 탐지한다(레코드 숨김·누락은 탐지하지 않음). 관리형 프로파일의 DB rollback은 탐지하지 않는다.
-- **요청 nonce·서명된 CKKS 질의의 재사용 검사**는 인스턴스 메모리 단위다.
-- **할당량**: tenant 단위 counter(컬렉션 수, 보존 operation, 동시 export)는 없다. committed private operation의 receipt는
-  incarnation 수명 동안 남는다.
-- **export**: paging 없이 한 응답이며 매니페스트 `max_response_bytes`를 넘으면 `LIMIT_EXCEEDED`다.
+  본 상태에 대해서만 rollback·삭제 부활을 탐지한다(레코드 숨김·누락은 탐지하지 않음). 비-private 프로파일의 컬렉션 상태(head) rollback은
+  SDK의 선택적 `HeadFreshness` 기준점이 본 상태에 대해서만 탐지한다. 기준점을 쓰지 않는 클라이언트는 탐지하지 못한다.
+- **할당량**: `[quotas]`가 tenant별 컬렉션 수·보존 operation·동시 export를 제한한다. committed private operation의 receipt는
+  incarnation 수명 동안 남으므로 보존 operation 할당량은 기본으로 꺼져 있다.
 - **CKKS worker 격리**: rlimit·no_new_privs·fd 정리·실행 파일 pin에 더해, 키를 읽은 뒤 Landlock(파일 접근 전부 거부)과 seccomp-bpf(socket·exec 등 거부)로 스스로를 가둔다. 커널이 지원하지 않으면 stderr에 상태 한 줄을 남기고 앞의 격리만으로 계속한다. uid 분리와 네트워크 namespace는 배포 계층에서 한다.
 - **private 클라이언트**: 기기 간 checkpoint 동기화가 없다(단일 checkpoint owner). `state_dir`은 `state.lock`으로 한 클라이언트만 연다.
 - **HA**: PostgreSQL 동기 복제·failover는 지원 표에 없다.
 - 서비스는 클라이언트 쪽 TLS를 하지 않는다. 외부에 노출할 때는 앞단에서 TLS를 종료한다. 서비스에서 저장소로 가는 링크는 TLS를 지원한다: PostgreSQL `database.tls`(원격 호스트는 기본 `verify_full`), Qdrant `https://`와 `qdrant.ca_file`. 원격 호스트로의 평문 `http://`는 명시적으로 허용해야 한다(`docs/SECURITY_MODEL.md` §1).
-- 메트릭 endpoint(`/metrics`)는 없다. 상태는 로그(`QDRANT_SEC_LOG_FORMAT=json`이면 JSON lines)와 `/readyz`로 본다([docs/OPERATIONS.md](docs/OPERATIONS.md) §8).
+- **메트릭**: `listen.metrics`를 주면 별도 리스너가 Prometheus `GET /metrics`를 인증 없이 내보낸다(기본 꺼짐, tenant·collection
+  label 없음). projection 지연은 아직 메트릭이 아니다([docs/OPERATIONS.md](docs/OPERATIONS.md) §8).
 
 ## 라이선스
 

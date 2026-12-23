@@ -4,14 +4,22 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use async_trait::async_trait;
-use sec_ckks::{RecordSource, ScanPlan, SourceRecord, full_scan_top_k, score_to_f32};
+use sec_ckks::{
+    MultiRecordSource, ScanPlan, ScanQuery, SelectedRecord, SourceRecord, multi_scan_top_k,
+    score_to_f32,
+};
 use sec_policy::{CkksQueryPlan, CollectionContext, SearchManagedPlan, SearchTrustedCkksPlan};
 use sec_protocol::ids::{CollectionId, LogicalId, TenantId};
 use sec_protocol::profile::Consistency;
-use sec_protocol::wire::{PublicFields, PublicFilter, SearchHit, SearchResponse};
+use sec_protocol::wire::{
+    PublicFields, PublicFilter, SearchBatchResponse, SearchHit, SearchResponse,
+};
 use sec_protocol::{Digest32, ErrorCode, SecError};
 use sec_qdrant_adapter::{ProjectionQuery, ProjectionTarget};
-use sec_state::{AcquireLeaseInput, LeasePurpose, ProjectionStatus, ScanCursor};
+use sec_state::{
+    AcquireLeaseInput, LeasePurpose, ProjectionStatus, QueryBudget, ReadLease, ReserveQueriesInput,
+    ScanCursor, SingleUseKey,
+};
 use uuid::Uuid;
 
 use super::{CommandOutput, Exec, filter};
@@ -141,7 +149,7 @@ pub(super) async fn managed(
 }
 
 /// Pages the records of one pinned data generation, renewing the read lease per page and
-/// applying the public filter before any record reaches the scorer.
+/// applying the public filter of every query before any record reaches the scorer.
 struct LeaseSource<'a> {
     state: &'a AppState,
     tenant: TenantId,
@@ -150,10 +158,11 @@ struct LeaseSource<'a> {
     generation: u64,
     ttl_ms: u64,
     context_digest: Digest32,
-    filter: Option<&'a PublicFilter>,
+    /// Filter of each query of the scan, in query order.
+    filters: Vec<Option<&'a PublicFilter>>,
     cursor: Option<ScanCursor>,
     done: bool,
-    buffer: VecDeque<SourceRecord>,
+    buffer: VecDeque<SelectedRecord>,
 }
 
 impl LeaseSource<'_> {
@@ -188,9 +197,12 @@ impl LeaseSource<'_> {
                 ));
             }
             for r in page.records {
-                if let Some(f) = self.filter
-                    && !filter::matches(f, &r.content.public)
-                {
+                let queries: Vec<bool> = self
+                    .filters
+                    .iter()
+                    .map(|f| f.is_none_or(|f| filter::matches(f, &r.content.public)))
+                    .collect();
+                if !queries.contains(&true) {
                     continue;
                 }
                 let Some(ct) = r.content.ckks else {
@@ -205,9 +217,12 @@ impl LeaseSource<'_> {
                         "stored ciphertext is bound to another context",
                     ));
                 }
-                self.buffer.push_back(SourceRecord {
-                    logical_id: r.logical_id,
-                    ciphertext: ct.ciphertext,
+                self.buffer.push_back(SelectedRecord {
+                    record: SourceRecord {
+                        logical_id: r.logical_id,
+                        ciphertext: ct.ciphertext,
+                    },
+                    queries,
                 });
             }
             match page.next {
@@ -220,12 +235,12 @@ impl LeaseSource<'_> {
 }
 
 #[async_trait]
-impl RecordSource for LeaseSource<'_> {
+impl MultiRecordSource for LeaseSource<'_> {
     fn revision(&self) -> u64 {
         self.generation
     }
 
-    async fn next_batch(&mut self, max: usize) -> Result<Vec<SourceRecord>, SecError> {
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<SelectedRecord>, SecError> {
         self.fill(max).await?;
         let n = max.min(self.buffer.len());
         Ok(self.buffer.drain(..n).collect())
@@ -253,41 +268,31 @@ pub(super) async fn trusted(
     ctx: &CollectionContext,
     plan: SearchTrustedCkksPlan,
 ) -> Result<CommandOutput, SecError> {
-    let m = ctx.manifest();
-    let ckks = m.ckks.as_ref().ok_or_else(|| {
-        SecError::new(ErrorCode::PolicyMismatch, "collection has no CKKS profile")
-    })?;
-    let backend = x.state.ckks.backend(&plan.context_digest)?;
-    let query_ct = match plan.query {
-        CkksQueryPlan::Plain(v) => {
-            let mut cts = backend.encrypt(&[v]).await?;
-            if cts.len() != 1 {
-                return Err(SecError::internal());
-            }
-            cts.remove(0)
-        }
-        CkksQueryPlan::Cipher {
-            ciphertext,
-            ciphertext_digest,
-            expires_at_unix_ms,
-            ..
-        } => {
-            // An owner-signed query is single-use until it expires (spec §12.3).
-            let key = crate::app::ReplayKey::CkksQuery(
-                x.principal.tenant_id.clone(),
-                ctx.collection_id(),
-                plan.request_id.clone(),
-            );
-            let until = expires_at_unix_ms.saturating_add(x.state.config.policy.max_clock_skew_ms);
-            x.state
-                .replay
-                .lock()
-                .map_err(|_| SecError::internal())?
-                .reserve(key, ciphertext_digest, until, x.now_ms, false)?;
-            ciphertext
-        }
-    };
-    let tenant = x.principal.tenant_id.clone();
+    let mut results = scan(x, ctx, vec![plan]).await?;
+    results
+        .pop()
+        .map(CommandOutput::Search)
+        .ok_or_else(SecError::internal)
+}
+
+pub(super) async fn trusted_batch(
+    x: &mut Exec<'_>,
+    ctx: &CollectionContext,
+    plans: Vec<SearchTrustedCkksPlan>,
+) -> Result<CommandOutput, SecError> {
+    let results = scan(x, ctx, plans).await?;
+    Ok(CommandOutput::SearchBatch(SearchBatchResponse { results }))
+}
+
+/// Answer `plans` (one revision and context, see the policy) from one scan under one read
+/// lease: one response per plan, in order.
+async fn scan(
+    x: &Exec<'_>,
+    ctx: &CollectionContext,
+    plans: Vec<SearchTrustedCkksPlan>,
+) -> Result<Vec<SearchResponse>, SecError> {
+    let first = plans.first().ok_or_else(SecError::internal)?;
+    let tenant = &x.principal.tenant_id;
     let coll = ctx.collection_id();
     let ttl_ms = x
         .state
@@ -295,6 +300,7 @@ pub(super) async fn trusted(
         .ckks
         .as_ref()
         .map_or(60_000, |c| c.scan_lease_ttl_ms);
+    // Pinned before anything is consumed: a revision that is gone costs no authorization.
     let lease = x
         .state
         .store
@@ -302,51 +308,185 @@ pub(super) async fn trusted(
             tenant_id: tenant.clone(),
             collection_id: coll,
             purpose: LeasePurpose::Scan,
-            data_generation: plan.revision,
+            data_generation: first.revision,
             ttl_ms,
             now_ms: x.state.clock.now_ms(),
         })
         .await?;
+    // Scoring takes as long as the queries and records need: the lease is renewed meanwhile, not
+    // only when a page is fetched.
+    let result = tokio::select! {
+        r = scan_pinned(x, ctx, plans, &lease, ttl_ms) => r,
+        e = keep_alive(x, coll, &lease, ttl_ms) => Err(e),
+    };
+    let _ = x
+        .state
+        .store
+        .release_read_lease(tenant, &coll, lease.lease_id)
+        .await;
+    result
+}
+
+/// Renew `lease` until it cannot be renewed any more. Another failure is tried again: the scan
+/// itself checks the lease before it answers.
+async fn keep_alive(x: &Exec<'_>, coll: CollectionId, lease: &ReadLease, ttl_ms: u64) -> SecError {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis((ttl_ms / 3).max(1))).await;
+        let renewed = x
+            .state
+            .store
+            .renew_read_lease(
+                &x.principal.tenant_id,
+                &coll,
+                lease.lease_id,
+                ttl_ms,
+                x.state.clock.now_ms(),
+            )
+            .await;
+        if let Err(e) = renewed
+            && e.code == ErrorCode::LeaseFenced
+        {
+            return e;
+        }
+    }
+}
+
+/// Consume the owner authorizations of `plans` and charge them to the query budget (spec
+/// §12.3): a signed query is single-use until it expires, on every instance.
+async fn reserve(
+    x: &Exec<'_>,
+    coll: CollectionId,
+    plans: &[SearchTrustedCkksPlan],
+) -> Result<(), SecError> {
+    let skew = x.state.config.policy.max_clock_skew_ms;
+    let signed: Vec<SingleUseKey> = plans
+        .iter()
+        .filter_map(|p| match &p.query {
+            CkksQueryPlan::Plain(_) => None,
+            CkksQueryPlan::Cipher {
+                ciphertext_digest,
+                expires_at_unix_ms,
+                ..
+            } => Some(SingleUseKey {
+                key: p.request_id.as_str().as_bytes().to_vec(),
+                digest: *ciphertext_digest,
+                valid_until_ms: expires_at_unix_ms.saturating_add(skew),
+            }),
+        })
+        .collect();
+    let budget = x
+        .state
+        .config
+        .ckks
+        .as_ref()
+        .and_then(|c| c.query_budget.as_ref())
+        .map(|b| QueryBudget {
+            max_queries: b.max_queries,
+            window_ms: b.window_ms,
+        });
+    if signed.is_empty() && budget.is_none() {
+        return Ok(());
+    }
+    x.state
+        .store
+        .reserve_queries(ReserveQueriesInput {
+            tenant_id: x.principal.tenant_id.clone(),
+            collection_id: coll,
+            signed,
+            queries: plans.len() as u32,
+            budget,
+            now_ms: x.now_ms,
+        })
+        .await
+}
+
+async fn scan_pinned(
+    x: &Exec<'_>,
+    ctx: &CollectionContext,
+    mut plans: Vec<SearchTrustedCkksPlan>,
+    lease: &ReadLease,
+    ttl_ms: u64,
+) -> Result<Vec<SearchResponse>, SecError> {
+    let m = ctx.manifest();
+    let ckks = m.ckks.as_ref().ok_or_else(|| {
+        SecError::new(ErrorCode::PolicyMismatch, "collection has no CKKS profile")
+    })?;
+    let context_digest = plans
+        .first()
+        .map(|p| p.context_digest)
+        .ok_or_else(SecError::internal)?;
+    let backend = x.state.ckks.backend(&context_digest)?;
+    let tenant = &x.principal.tenant_id;
+    let coll = ctx.collection_id();
     let generation = lease.data_generation;
-    let result = async {
-        let mut source = LeaseSource {
-            state: x.state,
-            tenant: tenant.clone(),
-            collection: coll,
-            lease_id: lease.lease_id,
-            generation,
-            ttl_ms,
-            context_digest: plan.context_digest,
-            filter: plan.filter.as_ref(),
-            cursor: None,
-            done: false,
-            buffer: VecDeque::new(),
-        };
-        let scan_plan = ScanPlan {
-            operation_id: plan.request_id.as_str().to_owned(),
-            context_digest: plan.context_digest,
+    reserve(x, coll, &plans).await?;
+
+    // Query ciphertexts in plan order; trusted plaintext queries are encrypted together.
+    let mut plain = Vec::new();
+    let mut ciphertexts: Vec<Option<Vec<u8>>> = Vec::with_capacity(plans.len());
+    for p in &mut plans {
+        let empty = CkksQueryPlan::Plain(Vec::new());
+        match std::mem::replace(&mut p.query, empty) {
+            CkksQueryPlan::Plain(v) => {
+                plain.push(v);
+                ciphertexts.push(None);
+            }
+            CkksQueryPlan::Cipher { ciphertext, .. } => ciphertexts.push(Some(ciphertext)),
+        }
+    }
+    if !plain.is_empty() {
+        let encrypted = backend.encrypt(&plain).await?;
+        if encrypted.len() != plain.len() {
+            return Err(SecError::internal());
+        }
+        let mut encrypted = encrypted.into_iter();
+        for c in ciphertexts.iter_mut().filter(|c| c.is_none()) {
+            *c = encrypted.next();
+        }
+    }
+    let scan_plans: Vec<ScanPlan> = plans
+        .iter()
+        .map(|p| ScanPlan {
+            operation_id: p.request_id.as_str().to_owned(),
+            context_digest,
             revision: generation,
             metric: m.distance,
             result_mask: ckks.result_mask,
-        };
-        let batch =
-            (m.limits.ckks_scan_batch as usize).clamp(1, sec_ckks::protocol::MAX_BATCH as usize);
-        let outcome = full_scan_top_k(
-            &mut source,
-            &*backend,
-            &scan_plan,
-            &query_ct,
-            plan.limit as usize,
-            batch,
-        )
-        .await?;
+        })
+        .collect();
+    let mut queries = Vec::with_capacity(plans.len());
+    for ((p, plan), ct) in plans.iter().zip(&scan_plans).zip(&ciphertexts) {
+        queries.push(ScanQuery {
+            plan,
+            query_ct: ct.as_deref().ok_or_else(SecError::internal)?,
+            k: p.limit as usize,
+        });
+    }
+    let mut source = LeaseSource {
+        state: x.state,
+        tenant: tenant.clone(),
+        collection: coll,
+        lease_id: lease.lease_id,
+        generation,
+        ttl_ms,
+        context_digest,
+        filters: plans.iter().map(|p| p.filter.as_ref()).collect(),
+        cursor: None,
+        done: false,
+        buffer: VecDeque::new(),
+    };
+    let batch =
+        (m.limits.ckks_scan_batch as usize).clamp(1, sec_ckks::protocol::MAX_BATCH as usize);
+    let outcomes = multi_scan_top_k(&mut source, &*backend, &queries, batch).await?;
+    let mut results = Vec::with_capacity(plans.len());
+    for (plan, outcome) in plans.iter().zip(outcomes) {
         let mut publics: BTreeMap<LogicalId, PublicFields> = BTreeMap::new();
         if plan.with_public && !outcome.hits.is_empty() {
             let ids: Vec<LogicalId> = outcome.hits.iter().map(|h| h.logical_id.clone()).collect();
             let lookup = x
                 .state
                 .store
-                .get_records(&tenant, &coll, &ids, Some(generation))
+                .get_records(tenant, &coll, &ids, Some(generation))
                 .await?;
             publics.extend(
                 lookup
@@ -368,18 +508,12 @@ pub(super) async fn trusted(
                 public,
             });
         }
-        Ok::<_, SecError>(SearchResponse {
+        results.push(SearchResponse {
             hits,
             consistency: plan.consistency,
             applied_revision: generation,
             scanned: Some(outcome.scanned),
-        })
+        });
     }
-    .await;
-    let _ = x
-        .state
-        .store
-        .release_read_lease(&tenant, &coll, lease.lease_id)
-        .await;
-    Ok(CommandOutput::Search(result?))
+    Ok(results)
 }

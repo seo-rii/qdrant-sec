@@ -516,6 +516,28 @@ pub struct SearchRequest {
     pub revision: Option<u64>,
 }
 
+/// Largest number of searches in one [`SearchBatchRequest`].
+pub const MAX_SEARCH_BATCH: usize = 32;
+
+/// Several searches answered from one scan of one pinned data generation (`trusted_ckks`).
+/// Every search is a complete [`SearchRequest`]: validated, owner-authorized and single-use on
+/// its own. All of them name the batch's tenant and the same `revision`, and their request ids
+/// are distinct. One refused search refuses the batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchBatchRequest {
+    pub tenant_id: TenantId,
+    /// `1..=MAX_SEARCH_BATCH`.
+    pub searches: Vec<SearchRequest>,
+}
+
+/// One response per search, in request order, all at the same `applied_revision`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchBatchResponse {
+    pub results: Vec<SearchResponse>,
+}
+
 /// What an owner signs to authorize decryption of a CKKS query's scores (spec §12.3).
 ///
 /// Version 2 (domain `CKKS_QUERY` = `qdrant-sec/v2/ckks-query/2`) binds the operation graph
@@ -771,8 +793,8 @@ pub struct AbandonSessionRequest {
     pub baseline_revision: u64,
     /// End of the owner authorization (Unix ms, signed); see
     /// [`OpenSessionRequest::expires_at_unix_ms`]. Each signed abandon executes at most once:
-    /// an exact retry answers `abandoned = 0`, the same `request_id` with another message is
-    /// `REPLAY_CONFLICT`.
+    /// an exact retry answers `abandoned = 0` and the windows revealed then, the same
+    /// `request_id` with another message is `REPLAY_CONFLICT`.
     pub expires_at_unix_ms: u64,
     /// Owner signature over [`private_abandon_signing_message`].
     pub owner_signature: Signature,
@@ -823,9 +845,9 @@ pub struct AbandonSessionResponse {
     pub abandoned: u64,
     pub status: CollectionStatus,
     /// Every read window the abandoned operations recorded (their sessions and recovery
-    /// sessions, ascending session then seq; empty on an exact retry). The owner re-randomizes
-    /// the positions behind these leaves before its next search (RECOVERY §7.2), so a later
-    /// query never reveals a leaf the abandoned operation already showed.
+    /// sessions, ascending session then seq; the same windows on an exact retry). The owner
+    /// re-randomizes the positions behind these leaves before its next search (RECOVERY §7.2),
+    /// so a later query never reveals a leaf the abandoned operation already showed.
     #[serde(default)]
     pub revealed_windows: Vec<RecordedWindow>,
 }
@@ -1138,10 +1160,85 @@ pub type OperationResponse = OperationView;
 #[serde(deny_unknown_fields)]
 pub struct CreateExportRequest {
     pub tenant_id: TenantId,
+    /// Idempotency key: an exact retry is answered with the same export, another request under
+    /// it is refused.
     pub request_id: RequestId,
     /// Data generation to pin; default = current head (after private sessions are drained).
     #[serde(default)]
     pub revision: Option<u64>,
+    /// `false`: one response carries every item. `true`: the response carries the signed
+    /// manifest and the first cursor; the items are fetched with [`ExportPageRequest`]s and
+    /// the export ends with a [`FinishExportRequest`] (or when its lease runs out).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paged: bool,
+}
+
+impl CreateExportRequest {
+    /// Digest that identifies the request under its `request_id` (exact retries).
+    pub fn request_digest(&self, collection: &CollectionId) -> Digest32 {
+        let mut w = CanonicalWriter::new(domains::REQUEST);
+        w.str("qdrant-sec/v2/create-export")
+            .str(self.tenant_id.as_str())
+            .uuid(collection.as_uuid())
+            .str(self.request_id.as_str())
+            .opt(self.revision, |w, r| {
+                w.u64(r);
+            })
+            .bool(self.paged);
+        w.digest_sha256()
+    }
+}
+
+/// Position in a paged export: the items after it, in export order. It only selects a part of
+/// an export the caller may read; a client detects skipped or repeated items with the
+/// manifest's `item_count` and `content_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExportCursor {
+    /// Records with a logical id after `after` (`None`: from the first one).
+    Records { after: Option<LogicalId> },
+    /// Buckets of `index` with an id after `after` (`None`: from its first one), then those of
+    /// the following indexes.
+    Buckets {
+        index: IndexName,
+        after: Option<u64>,
+    },
+}
+
+/// Next items of a paged export. The page is as large as the collection's
+/// `max_response_bytes` allows, and fetching it renews the export's lease.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPageRequest {
+    pub tenant_id: TenantId,
+    pub collection_id: CollectionId,
+    pub cursor: ExportCursor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPageResponse {
+    pub export_id: ExportId,
+    pub items: Vec<ExportItem>,
+    /// `None`: this was the last page.
+    pub next: Option<ExportCursor>,
+}
+
+/// How a paged export ended for the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportOutcome {
+    Completed,
+    Aborted,
+}
+
+/// End a paged export: its generation is unpinned and a private collection is unfrozen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishExportRequest {
+    pub tenant_id: TenantId,
+    pub collection_id: CollectionId,
+    pub outcome: ExportOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1195,7 +1292,7 @@ impl CanonicalEncode for ExportManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedExportManifest {
     pub manifest: ExportManifest,
@@ -1297,7 +1394,11 @@ pub fn export_content_digest(item_digests: &[Digest32]) -> Digest32 {
 #[serde(deny_unknown_fields)]
 pub struct ExportResponse {
     pub manifest: SignedExportManifest,
+    /// Every item, in export order (empty for a paged export).
     pub items: Vec<ExportItem>,
+    /// First cursor of a paged export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ExportCursor>,
 }
 
 /// Import always creates a new incarnation (spec §19, §21.1).

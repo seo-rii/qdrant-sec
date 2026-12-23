@@ -30,6 +30,6 @@
 
 - 시험: conformance `history_is_collected_after_retention`, `history_gc_pages_through_a_backlog`, `owner_requests_are_single_use`, `read_lease_lifecycle`(MemStore·PostgreSQL), `crates/sec-private-index/tests/durability.rs` `lost_ack_response_then_collected_operation_completes_recovery`.
 - 지운 관리형 operation과 같은 request_id의 재시도는 멱등 결과 대신 새 요청으로 처리되지만, 그때는 요청 자체가 만료되어 거부된다.
-- committed private operation은 private commit(검색 writeback 포함) 수에 비례해 늘어난다. 이를 줄이려면 스펙이 말하는 클라이언트 durable watermark 기반 GC가 필요하다(미구현, `docs/SECURITY_MODEL.md` §9 할당량 행).
+- committed private operation은 private commit(검색 writeback 포함) 수에 비례해 늘어난다. 이를 줄이려면 스펙이 말하는 클라이언트 durable watermark 기반 GC가 필요하다(미구현). tenant별 보존 operation 수의 상한은 `[quotas]`가 둔다(`docs/OPERATIONS.md` §8.1).
 - 시험(추가): conformance `delete_lifecycle_and_purge`, `losing_builds_are_droppable`, `sec-state/tests/gc_equivalence.rs`(Mem 대 PG 무작위 이력), `pg_locking.rs` `version_gc_is_paged`.
 - GC 규칙은 Rust(`logic.rs`, MemStore)와 SQL(PgStore) 두 곳에 있다. 같은 결과는 conformance 사례와 무작위 이력 비교 시험으로만 보장된다.

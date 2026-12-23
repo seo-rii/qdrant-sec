@@ -64,6 +64,24 @@ pub struct StoreConfig {
     /// forward) cannot expire state that the others still consider live by more than the
     /// bound. The service sets it to `policy.max_clock_skew_ms`.
     pub max_clock_ahead_ms: Option<u64>,
+    /// Per-tenant bounds on what one tenant may keep in the store (spec §18).
+    pub quotas: TenantQuotas,
+}
+
+/// Per-tenant storage quotas (`None`: unlimited). Exceeding one is `BudgetExceeded`; requests
+/// that finish or clean up existing work (exact retries, private commits and recoveries,
+/// aborts, abandons, deletes of collections) are never refused by them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantQuotas {
+    /// Collections whose rows are not purged yet, deleted ones included (their data stays
+    /// until the retention period ends).
+    pub max_collections: Option<u64>,
+    /// Rows of the operations history over all collections of the tenant. Checked before a new
+    /// record write or delete and before a new genesis or search session, outside the write's
+    /// transaction: concurrent requests may exceed it by their number.
+    pub max_retained_operations: Option<u64>,
+    /// Exports being produced (live export lease) at the same time.
+    pub max_concurrent_exports: Option<u64>,
 }
 
 impl Default for StoreConfig {
@@ -78,6 +96,7 @@ impl Default for StoreConfig {
             history_gc_page: 1_000,
             version_gc_page: 1_000,
             max_clock_ahead_ms: None,
+            quotas: TenantQuotas::default(),
         }
     }
 }
@@ -227,8 +246,61 @@ pub struct WriteOp {
     pub manifest_digest: Option<Digest32>,
     /// New executions are refused after this instant; exact retries still get the receipt.
     pub expires_at_ms: u64,
+    /// Request nonce of the client request, consumed in the same transaction as the write
+    /// (spec §11): a nonce another request used is `ReplayConflict`. `None` for writes the
+    /// service derives itself (import batches, key rotation).
+    pub nonce: Option<SingleUseKey>,
     pub mutations: Vec<RecordMutation>,
     pub now_ms: u64,
+}
+
+/// What a single-use key identifies. Keys of different kinds never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SingleUseKind {
+    /// `RequestMeta::request_nonce` of a record write or delete.
+    RequestNonce,
+    /// Request id of an owner-signed CKKS query.
+    CkksQuery,
+}
+
+impl SingleUseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SingleUseKind::RequestNonce => "request_nonce",
+            SingleUseKind::CkksQuery => "ckks_query",
+        }
+    }
+}
+
+/// A key accepted once per collection until `valid_until_ms`, durably (every instance and
+/// every restart sees it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleUseKey {
+    pub key: Vec<u8>,
+    /// What the key was used for (request digest, ciphertext digest).
+    pub digest: Digest32,
+    /// End of the authorization's acceptance window, clock skew included.
+    pub valid_until_ms: u64,
+}
+
+/// Input of [`crate::StateStore::reserve_queries`].
+#[derive(Debug, Clone)]
+pub struct ReserveQueriesInput {
+    pub tenant_id: TenantId,
+    pub collection_id: CollectionId,
+    /// Request ids of the owner-signed queries among them (single use).
+    pub signed: Vec<SingleUseKey>,
+    /// Number of CKKS queries about to be scored (signed or not).
+    pub queries: u32,
+    pub budget: Option<QueryBudget>,
+    pub now_ms: u64,
+}
+
+/// Bound on scored CKKS queries per collection and fixed time window (spec §12.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryBudget {
+    pub max_queries: u64,
+    pub window_ms: u64,
 }
 
 /// A record version visible at some data generation.
@@ -338,7 +410,7 @@ pub struct Retention {
     /// Operations (receipts) other than committed private ones, finished private sessions
     /// with their read windows, finished exports and dropped projection generations, counted
     /// from creation (operations, exports, generations) or session expiry; consumed owner
-    /// replay keys, counted from the end of their acceptance window.
+    /// replay keys and single-use keys, counted from the end of their acceptance window.
     pub history_ms: u64,
 }
 
@@ -352,6 +424,8 @@ pub struct HistoryGcReport {
     pub operations: u64,
     /// Owner open/abandon replay keys past their acceptance window.
     pub owner_requests: u64,
+    /// Single-use keys (request nonces, signed CKKS queries) past their acceptance window.
+    pub single_use_keys: u64,
     pub exports: u64,
     pub projection_generations: u64,
 }
@@ -702,11 +776,33 @@ pub struct ProjectionGeneration {
 pub struct CreateExportInput {
     pub tenant_id: TenantId,
     pub collection_id: CollectionId,
+    /// Id of a new export. A retry (`request`) answers with the id of the original export.
     pub export_id: ExportId,
+    /// Idempotency key; `None` always starts a new export.
+    pub request: Option<ExportRequestKey>,
     /// Data generation to pin; default = current head. Private collections always pin the head.
     pub data_generation: Option<u64>,
     pub ttl_ms: u64,
     pub now_ms: u64,
+}
+
+/// Outcome of [`crate::StateStore::create_export`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedExport {
+    pub pin: ExportPin,
+    /// The export was already being produced for an earlier request, which owns it. `false`:
+    /// this request pinned it (again), so it has to finish or abort it.
+    pub joined: bool,
+}
+
+/// Idempotency key of an export request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRequestKey {
+    pub request_id: RequestId,
+    pub request_digest: Digest32,
+    /// A retry while the export is still being produced joins it (paged exports). Otherwise it
+    /// is `OutcomePending`: another request is producing the single response.
+    pub join: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,6 +850,10 @@ pub struct ExportPin {
     pub freezes_sessions: bool,
     pub status: ExportStatus,
     pub created_at_ms: u64,
+    /// Request that created the export and its digest (retries).
+    pub request: Option<(RequestId, Digest32)>,
+    /// Manifest the export was produced under (`None` for exports made before migration 0006).
+    pub manifest_digest: Option<Digest32>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -770,15 +870,18 @@ pub struct AbandonInput {
     /// (`REPLAY_CONFLICT` for another message under the same id).
     pub request_id: RequestId,
     pub baseline_revision: u64,
-    /// Replay key of the signed abandon: an exact retry answers `abandoned = 0` without
-    /// touching any session; refused from `valid_until_ms` on.
+    /// Replay key of the signed abandon: an exact retry answers `abandoned = 0` and the
+    /// windows the original revealed, without touching any session; refused from
+    /// `valid_until_ms` on.
     pub owner_request: OwnerRequest,
     pub now_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbandonOutcome {
+    /// Sessions this call abandoned (0 for an exact retry).
     pub abandoned: u64,
+    /// Current collection status.
     pub status: CollectionStatus,
     /// Windows the abandoned sessions recorded (see `AbandonSessionResponse`).
     pub revealed: Vec<RecordedWindow>,

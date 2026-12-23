@@ -168,6 +168,7 @@ pub(super) async fn rotate(
                 .clock
                 .now_ms()
                 .saturating_add(x.state.config.policy.max_request_ttl_ms),
+            nonce: None,
             mutations,
             now_ms: x.state.clock.now_ms(),
         };

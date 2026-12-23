@@ -418,6 +418,7 @@ async fn rotate_key_reseals_under_the_new_epoch() {
     store
         .write_records(
             sec_state::WriteOp {
+                nonce: None,
                 tenant_id: tenant(TENANT_A),
                 collection_id: cid,
                 request_id: rid("late-old-epoch-write"),
@@ -809,6 +810,7 @@ async fn response_limit_and_admin_operations() {
             &coll_path(&created, "/exports"),
             TOK_ADMIN,
             &sec_protocol::wire::CreateExportRequest {
+                paged: false,
                 tenant_id: tenant(TENANT_A),
                 request_id: sec_protocol::ids::RequestId::new("big-export").expect("rid"),
                 revision: None,

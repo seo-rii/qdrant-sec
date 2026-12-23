@@ -35,6 +35,9 @@ nonce_floor_path = "/var/lib/qdrant-sec/nonce-floor.jsonl"
 rest = "127.0.0.1:8080"
 # gRPC 리스너(`qdrant_sec.v1.SecService`). 생략하면 gRPC를 열지 않는다.
 grpc = "127.0.0.1:8081"
+# Prometheus 리스너(`GET /metrics`만, 인증 없음). 생략하면 열지 않는다. tenant·collection·id는 나오지 않지만
+# 사용량은 드러나므로 loopback이나 감시 전용 주소에 둔다.
+metrics = "127.0.0.1:9090"
 # SIGTERM·SIGINT 뒤 처리 중인 요청을 기다리는 최대 시간(ms). 지나면 남은 요청을 끊고 종료한다.
 shutdown_grace_ms = 30000
 
@@ -129,8 +132,15 @@ cpu_seconds = 3600
 open_files = 64
 # 평문 fake backend 허용. 시험 전용이며 dev_mode = true가 아니면 시작이 거부된다.
 allow_fake = false
-# trusted CKKS 전체 스캔이 revision을 고정하는 read lease의 TTL(ms). 쪽마다 갱신된다. 0은 거부.
+# trusted CKKS 전체 스캔이 revision을 고정하는 read lease의 TTL(ms). 스캔하는 동안 계속 갱신된다. 0은 거부.
 scan_lease_ttl_ms = 60000
+
+# 컬렉션 하나에서 채점하는 CKKS 질의 수의 상한(search, search:batch의 검색마다 1). 모든 인스턴스를 합쳐 DB에서 세며,
+# 넘으면 창이 끝날 때까지 BUDGET_EXCEEDED. 표를 생략하면 제한이 없다(docs/SECURITY_MODEL.md §2.6).
+[ckks.query_budget]
+max_queries = 100000
+# 고정 창의 길이(ms). 이전 창이 끝난 뒤 첫 질의에서 새로 시작한다.
+window_ms = 3600000
 
 # CKKS context(= worker 키 하나). key_dir은 `openfhe-ckks-worker keygen --profile <이름> --key-dir <dir>`로 만든다.
 # 같은 context를 쓰는 tenant는 worker 키를 공유하고, 그 중 create·write_data·search 권한을 가진 principal은
@@ -175,7 +185,7 @@ nonce_lease_size = 4096
 # export pin(read lease와 private 동결)의 TTL(ms). 끝나지 않은 export는 이 시간 뒤 aborted되고 동결이 풀린다.
 export_ttl_ms = 600000
 # 메모리에 두는 단일 사용 키(요청 nonce, 서명된 CKKS 질의) 수. 넘으면 오래된 키가 만료될 때까지 UNAVAILABLE.
-# 인스턴스(프로세스) 단위다(docs/SECURITY_MODEL.md §4).
+# DB의 예약 앞에 있는 인스턴스 단위 캐시다. 재시작과 여러 인스턴스를 넘는 재사용은 DB가 막는다(docs/SECURITY_MODEL.md §4).
 max_replay_entries = 1048576
 # 위 표에서 한 tenant가 쓸 수 있는 최대 항목 수. 생략하면 max_replay_entries의 3/4.
 max_replay_entries_per_tenant = 786432
@@ -187,6 +197,17 @@ body_read_timeout_ms = 30000
 request_timeout_ms = 300000
 # gRPC 연결 하나의 동시 HTTP/2 stream 수.
 grpc_max_concurrent_streams = 64
+
+# tenant별 저장 할당량. DB에서 모든 인스턴스를 합쳐 검사하며 넘으면 BUDGET_EXCEEDED. 0은 무제한.
+# 재시도, private commit·복구·abort·abandon, collection 삭제는 할당량으로 거부하지 않는다.
+[quotas]
+# 한 tenant의 collection 수. 삭제된 것도 행이 정리될 때까지(sessions.history_retention_ms) 센다.
+max_collections_per_tenant = 10000
+# 한 tenant의 operation 기록 행 수. commit된 private 검색의 기록은 collection이 있는 동안 남으므로, 값을 주면
+# 오래 쓴 private collection의 새 세션이 결국 거부된다(collection을 새로 만들 때까지).
+max_retained_operations_per_tenant = 0
+# 한 tenant가 동시에 진행할 수 있는 export 수.
+max_concurrent_exports_per_tenant = 8
 
 [audit]
 # append-only JSON-lines 감사 로그. 생략하면 감사 이벤트는 tracing 로그(stderr)에만 남는다.
